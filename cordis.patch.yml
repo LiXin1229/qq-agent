@@ -1,0 +1,7 @@
+# Luma —— DSH bundle patch（插件自带的挂载声明）
+#
+# 骨架阶段只挂插件本体：宿主半边 src/host.ts（构建为 dist/host.js）+ 网页半边 client/client.js。
+# 人格（persona preset）等留给后续阶段，见 markdown/design.md 第 6 节。
+- insert:
+    - id: luma
+      name: snowluma-qq-agent
