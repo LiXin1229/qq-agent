@@ -162,6 +162,47 @@
   font: var(--dsw-font-xxs-12);
 }
 
+/* 表单里同一行放开关 / 按钮 + 说明文字 */
+.luma-inline {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  min-width: 0;
+}
+
+.luma-hint {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+/* SnowLuma 看到的 QQ 进程列表 */
+.luma-processes {
+  margin: 10px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 180px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-processes li {
+  padding: 4px 10px;
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
+  word-break: break-all;
+}
+
+.luma-processes li:last-child {
+  border-bottom: none;
+}
+
+/* 机器人号那一行：一眼能认出来 */
+.luma-processes li.bot {
+  color: var(--dsw-alias-state-success-primary);
+}
+
 .luma-switch {
   box-sizing: border-box;
   position: relative;
@@ -450,16 +491,6 @@
 
 /* ---------- 零散文本与链接 ---------- */
 
-.luma-stamp {
-  color: var(--dsw-alias-label-tertiary);
-  font: var(--dsw-font-xxs-12);
-}
-
-.luma-dirty {
-  color: var(--dsw-alias-state-warn-label);
-  font: var(--dsw-font-xxs-12);
-}
-
 .luma-foot {
   margin-top: 12px;
   font: var(--dsw-font-xxs-12);
@@ -467,13 +498,57 @@
 
 .luma-link {
   color: var(--dsw-alias-link);
-  text-decoration: none;
+  text-decoration: underline;
+}
+
+/* 提示条里的动作链接：和说明文字之间留出间隔 */
+.luma-alert-link {
+  margin-left: 10px;
 }
 
 .luma-mono {
   font-family: var(--ds-font-family-code);
   font-size: 12px;
   line-height: 18px;
+}
+
+/* ---------- 问号图标 + 补充说明气泡 ---------- */
+
+/* 图标静息态用最弱的墨色，和 DSH 图标按钮一致；尺寸随组件传入。 */
+.luma-tip {
+  position: relative;
+  display: inline-flex;
+  align-items: center;
+  flex: none;
+  vertical-align: middle;
+  color: var(--dsw-alias-label-caption);
+  cursor: help;
+}
+
+/* 气泡：DSH tooltip 配方（深色底、3px 7px 内边距、13px、r8），默认藏在图标上方。 */
+.luma-tip-bubble {
+  position: absolute;
+  bottom: calc(100% + 6px);
+  left: 50%;
+  z-index: 10;
+  box-sizing: border-box;
+  width: max-content;
+  max-width: min(240px, 60vw);
+  padding: 3px 7px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-tooltip-bg);
+  color: var(--dsw-static-neutral-bluish-00);
+  font: var(--dsw-font-xs-13);
+  white-space: pre-line;
+  overflow-wrap: anywhere;
+  pointer-events: none;
+  opacity: 0;
+  visibility: hidden;
+  transform: translate(-50%, 2px);
+  transition:
+    opacity 120ms var(--ds-ease-in-out),
+    transform 120ms var(--ds-ease-in-out),
+    visibility 120ms var(--ds-ease-in-out);
 }
 
 /* ---------- 交互态（hover 只在有指针时生效） ---------- */
@@ -495,8 +570,14 @@
     color: var(--dsw-alias-label-primary);
   }
 
-  .luma-link:hover {
-    text-decoration: underline;
+  .luma-tip:hover {
+    color: var(--dsw-alias-label-secondary);
+  }
+
+  .luma-tip:hover .luma-tip-bubble {
+    opacity: 1;
+    visibility: visible;
+    transform: translate(-50%, 0);
   }
 }
 
@@ -511,7 +592,8 @@
 
 @media (prefers-reduced-motion: reduce) {
   .luma-switch::after,
-  .luma-toggle::before {
+  .luma-toggle::before,
+  .luma-tip-bubble {
     transition: none;
   }
 }

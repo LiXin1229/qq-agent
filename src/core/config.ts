@@ -5,10 +5,18 @@
 
 import { configFile, readJson, writeJson } from './store.js'
 
-/** SnowLuma 相关的配置（这轮只用到安装目录，启停留给 manager 阶段）。 */
+/** SnowLuma 相关的配置。 */
 export interface SnowLumaConfig {
   /** 主人自己解压出来的 SnowLuma 目录；空 = 还没填。 */
   dir: string
+  /** 插件装载（= 启动 DSH）时顺手启动 SnowLuma；面板上的开关，默认关。 */
+  autoStart: boolean
+  /** SnowLuma 控制台（WebUI）端口：调它的管理接口要用，默认 5099。 */
+  webuiPort: number
+  /** 控制台密码：插件自动生成并保存，用来登录它的管理接口（接入机器人号、同意协议）。 */
+  webuiPassword: string
+  /** 密码是插件自动生成的（面板可以显示出来，主人自己设的则显示为空）。 */
+  passwordAuto: boolean
 }
 
 /** OneBot 网关地址：留空则从 SnowLuma 的配置里自动读。 */
@@ -34,7 +42,7 @@ export interface LumaConfig {
 /** 默认配置：全部为空。空目录 = 没装 SnowLuma，空地址 = 自动读。 */
 export const DEFAULT_CONFIG: LumaConfig = {
   botQQ: '',
-  snowluma: { dir: '' },
+  snowluma: { dir: '', autoStart: false, webuiPort: 5099, webuiPassword: '', passwordAuto: false },
   gateway: { httpUrl: '', wsUrl: '', httpToken: '', wsToken: '' },
 }
 
@@ -45,6 +53,27 @@ export const DEFAULT_CONFIG: LumaConfig = {
  */
 function asString(value: unknown): string {
   return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * 把未知值收窄成布尔（只有真正的 true / false 才算数）。
+ * @param value 外部传进来的值。
+ * @param fallback 不是布尔时用的默认值。
+ * @returns 收窄后的布尔。
+ */
+function asBoolean(value: unknown, fallback: boolean): boolean {
+  return typeof value === 'boolean' ? value : fallback
+}
+
+/**
+ * 把未知值收窄成合法端口号（1–65535）。
+ * @param value 外部传进来的值（数字或数字字符串）。
+ * @param fallback 不合法时用的默认端口。
+ * @returns 收窄后的端口。
+ */
+function asPort(value: unknown, fallback: number): number {
+  const parsed = typeof value === 'number' ? value : typeof value === 'string' ? Number(value) : Number.NaN
+  return Number.isInteger(parsed) && parsed > 0 && parsed < 65536 ? parsed : fallback
 }
 
 /**
@@ -59,7 +88,13 @@ export function normalizeConfig(raw: unknown): LumaConfig {
   const gateway = (src.gateway && typeof src.gateway === 'object' ? src.gateway : {}) as Record<string, unknown>
   return {
     botQQ: asString(src.botQQ),
-    snowluma: { dir: asString(snowluma.dir) },
+    snowluma: {
+      dir: asString(snowluma.dir),
+      autoStart: asBoolean(snowluma.autoStart, DEFAULT_CONFIG.snowluma.autoStart),
+      webuiPort: asPort(snowluma.webuiPort, DEFAULT_CONFIG.snowluma.webuiPort),
+      webuiPassword: asString(snowluma.webuiPassword),
+      passwordAuto: asBoolean(snowluma.passwordAuto, DEFAULT_CONFIG.snowluma.passwordAuto),
+    },
     gateway: {
       httpUrl: asString(gateway.httpUrl),
       wsUrl: asString(gateway.wsUrl),
@@ -81,11 +116,24 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
     const value = obj[key]
     return typeof value === 'string' ? value.trim() : fallback
   }
+  const pickBoolean = (obj: Record<string, unknown>, key: string, fallback: boolean): boolean => {
+    const value = obj[key]
+    return typeof value === 'boolean' ? value : fallback
+  }
+  const pickPort = (obj: Record<string, unknown>, key: string, fallback: number): number => {
+    return asPort(obj[key], fallback)
+  }
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
   const gateway = (src.gateway && typeof src.gateway === 'object' ? src.gateway : {}) as Record<string, unknown>
   return {
     botQQ: pick(src, 'botQQ', base.botQQ),
-    snowluma: { dir: pick(snowluma, 'dir', base.snowluma.dir) },
+    snowluma: {
+      dir: pick(snowluma, 'dir', base.snowluma.dir),
+      autoStart: pickBoolean(snowluma, 'autoStart', base.snowluma.autoStart),
+      webuiPort: pickPort(snowluma, 'webuiPort', base.snowluma.webuiPort),
+      webuiPassword: pick(snowluma, 'webuiPassword', base.snowluma.webuiPassword),
+      passwordAuto: pickBoolean(snowluma, 'passwordAuto', base.snowluma.passwordAuto),
+    },
     gateway: {
       httpUrl: pick(gateway, 'httpUrl', base.gateway.httpUrl),
       wsUrl: pick(gateway, 'wsUrl', base.gateway.wsUrl),

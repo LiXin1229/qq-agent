@@ -137,6 +137,62 @@ async function startGateway() {
 }
 
 /**
+ * 起一个假 SnowLuma 控制台：登录换 token、进程列表、注入 / 撤销注入。
+ * @param {{ processes?: object[], password?: string }} options 进程列表与控制台密码。
+ * @returns {Promise<{ port: number, state: { loaded: number[], unloaded: number[] }, close: () => void }>}
+ */
+async function startFakeWebui(options = {}) {
+  const password = options.password ?? 'Fake-pass-1234'
+  const processes = options.processes ?? []
+  const state = { loaded: [], unloaded: [] }
+  const server = http.createServer((req, res) => {
+    let body = ''
+    req.on('data', (chunk) => {
+      body += chunk
+    })
+    req.on('end', () => {
+      const path = String(req.url || '').split('?')[0]
+      res.setHeader('content-type', 'application/json')
+      if (path === '/api/status') {
+        res.end(JSON.stringify({ success: true }))
+        return
+      }
+      if (path === '/api/login') {
+        const ok = JSON.parse(body || '{}').password === password
+        res.statusCode = ok ? 200 : 401
+        res.end(JSON.stringify(ok ? { success: true, token: 'fake-token' } : { success: false, message: '密码不对' }))
+        return
+      }
+      if (req.headers['x-snowluma-token'] !== 'fake-token') {
+        res.statusCode = 401
+        res.end(JSON.stringify({ message: '需要登录' }))
+        return
+      }
+      if (path === '/api/processes') {
+        res.end(JSON.stringify({ list: processes }))
+        return
+      }
+      const load = /^\/api\/processes\/(\d+)\/load$/.exec(path)
+      if (load) {
+        state.loaded.push(Number(load[1]))
+        res.end(JSON.stringify({ success: true }))
+        return
+      }
+      const unload = /^\/api\/processes\/(\d+)\/unload$/.exec(path)
+      if (unload) {
+        state.unloaded.push(Number(unload[1]))
+        res.end(JSON.stringify({ success: true }))
+        return
+      }
+      res.statusCode = 404
+      res.end(JSON.stringify({ message: '没有这个接口' }))
+    })
+  })
+  await new Promise((resolve) => server.listen(0, '127.0.0.1', resolve))
+  return { port: server.address().port, state, close: () => server.close() }
+}
+
+/**
  * 造一个「主人自己解压的 SnowLuma」目录，config/onebot*.json 里写好端口与 token。
  * @param {{ httpUrl: string, wsUrl: string }} gateway 假网关地址。
  * @returns {string} SnowLuma 目录。
@@ -317,17 +373,18 @@ test('WS 事件按 OneBot 结构解析进日志', async () => {
   }
 })
 
-test('连上的号不是机器人号时给出提示', async () => {
+test('连上的号不是机器人号时断开并给出提示', async () => {
   useDataDir({ botQQ: '20002', snowluma: { dir: snowlumaDir } })
   const host = await mountHost()
   try {
+    // 号不对就不该继续用这条连接：应该自己断开，并在提示里说清楚是哪个号
     const wrong = await waitFor(async () => {
       const status = await call(host.routes, '/luma/api/status')
-      return status.login?.mismatch ? status : null
+      if (status.state !== 'stopped') return null
+      return /不是机器人号 20002/.test(status.problem) ? status : null
     })
-    assert.ok(wrong, '没识别出号不对')
-    assert.equal(wrong.login.uin, String(GATEWAY_UIN))
-    assert.match(wrong.problem, /不是机器人号 20002/)
+    assert.ok(wrong, '没识别出号不对并断开')
+    assert.match(wrong.problem, new RegExp(`上一次连上的是 ${GATEWAY_UIN}`))
   } finally {
     host.dispose()
   }
@@ -363,6 +420,94 @@ test('面板保存配置会落盘并重连，断开立即生效', async () => {
     assert.equal(stopped.state, 'stopped')
   } finally {
     host.dispose()
+  }
+})
+
+test('面板可以打开「自动启动」并手动启动 SnowLuma', async () => {
+  const dataDir = useDataDir({ botQQ: String(GATEWAY_UIN), snowluma: { dir: snowlumaDir } })
+  const host = await mountHost()
+  try {
+    const saved = await call(host.routes, '/luma/api/config', {
+      method: 'POST',
+      body: { snowluma: { autoStart: true } },
+    })
+    assert.equal(saved.config.snowluma.autoStart, true)
+    const disk = JSON.parse(readFileSync(join(dataDir, 'config.json'), 'utf8'))
+    assert.equal(disk.snowluma.autoStart, true, '开关没写到数据目录')
+
+    // 假网关已经在监听：不该再 spawn 第二个实例，直接报告在运行
+    const started = await call(host.routes, '/luma/api/snowluma/start', { method: 'POST' })
+    assert.equal(started.ok, true)
+    assert.match(started.message, /已经在运行|已启动/)
+
+    const running = await waitFor(async () => {
+      const status = await call(host.routes, '/luma/api/status')
+      return status.snowluma.running ? status : null
+    })
+    assert.ok(running, '状态里没显示 SnowLuma 在运行')
+    assert.equal(running.snowluma.autoStart, true)
+    assert.equal(running.snowluma.starting, false)
+  } finally {
+    host.dispose()
+  }
+})
+
+test('接入只给机器人号注入，主人的主号不碰', async () => {
+  const webui = await startFakeWebui({
+    password: 'fake-pw',
+    processes: [
+      { pid: 11, name: 'QQ.exe', injected: false, connected: false, loggedIn: true, account: { uin: '20002', nickname: '主人的号' } },
+      { pid: 22, name: 'QQ.exe', injected: false, connected: false, loggedIn: true, account: { uin: String(GATEWAY_UIN), nickname: GATEWAY_NICK } },
+      { pid: 33, name: 'QQ.exe', injected: false, connected: false, loggedIn: true, account: null },
+    ],
+  })
+  useDataDir({
+    botQQ: String(GATEWAY_UIN),
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: 'fake-pw' },
+  })
+  const host = await mountHost()
+  try {
+    const result = await call(host.routes, '/luma/api/snowluma/attach', { method: 'POST' })
+    assert.equal(result.ok, true, result.message)
+    assert.deepEqual(webui.state.loaded, [22], '注入的应该只有机器人号那个进程')
+
+    const list = await call(host.routes, '/luma/api/snowluma/processes')
+    assert.equal(list.ok, true)
+    assert.equal(list.list.length, 3)
+    assert.equal(list.list.find((item) => item.pid === 22).uin, String(GATEWAY_UIN))
+  } finally {
+    host.dispose()
+    webui.close()
+  }
+})
+
+test('认不出号的进程连上后不是机器人号：撤销注入并断开', async () => {
+  const webui = await startFakeWebui({
+    password: 'fake-pw',
+    processes: [{ pid: 33, name: 'QQ.exe', injected: false, connected: false, loggedIn: true, account: null }],
+  })
+  useDataDir({
+    botQQ: '20002',
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: 'fake-pw' },
+  })
+  const host = await mountHost()
+  try {
+    const attached = await call(host.routes, '/luma/api/snowluma/attach', { method: 'POST' })
+    assert.equal(attached.ok, true, attached.message)
+    assert.deepEqual(webui.state.loaded, [33], '认不出号时也只注入那一个候选进程')
+
+    const undone = await waitFor(() => (webui.state.unloaded.length ? webui.state.unloaded : null))
+    assert.deepEqual(undone, [33], '核对发现不是机器人号就该撤销注入')
+
+    const status = await waitFor(async () => {
+      const next = await call(host.routes, '/luma/api/status')
+      return next.state === 'stopped' ? next : null
+    })
+    assert.ok(status, '号不对时应该断开连接')
+    assert.match(status.problem, /不是机器人号 20002/)
+  } finally {
+    host.dispose()
+    webui.close()
   }
 })
 

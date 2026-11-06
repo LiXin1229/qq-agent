@@ -121,16 +121,19 @@ DSH 宿主服务的类型（`ctx.webServer` / `ctx.timer` / `ctx.agents` …）�
 ```
 snowluma-qq-agent/
 ├── src/
-│   ├── host.ts               DSH 连接层入口（apply(ctx)）
+│   ├── host.ts               DSH 连接层入口（apply(ctx)，只做装配）
 │   ├── types/
 │   │   └── host-context.ts   DSH 宿主服务的最小类型声明（type-only，不产出代码）
+│   ├── host/
+│   │   ├── control.ts        连接控制面：状态机 / 地址解析 / 登录核对 / 状态快照（不认 HTTP）
+│   │   └── routes.ts         /luma/api/* 的 HTTP 语义（只转发给 control，不做业务判断）
 │   ├── onebot/
 │   │   ├── types.ts          OneBot v11 事件 / 消息段的纯类型
 │   │   ├── client.ts         OneBot v11 客户端
 │   │   ├── events.ts         事件 / 消息段的解析（纯函数，无依赖）
 │   │   └── snowluma/
-│   │       ├── detect.ts     安装检测 / 读 OneBot 端口与 token
-│   │       └── manager.ts    启停 / 注入 / EULA 同意
+│   │       ├── detect.ts     安装检测 / 读 OneBot 端口与 token / 探活
+│   │       └── manager.ts    启停 / 注入 / EULA 同意（未实现）
 │   ├── chat/
 │   │   ├── hub.ts            聊天中枢
 │   │   ├── types.ts          聊天层内部结构（会话键、待发消息等）
@@ -148,8 +151,14 @@ snowluma-qq-agent/
 │   │   ├── logger.ts         日志（面板可见）
 │   │   ├── redact.ts         敏感信息脱敏
 │   │   └── net.ts            图片下载 / 附件取字节
-│   └── client/
-│       └── index.tsx         网页面板源码（不是产物目录）
+│   └── client/               网页面板源码（不是产物目录）
+│       ├── index.tsx         面板注册入口
+│       ├── page.tsx          面板容器：取数、保存、模块路由
+│       ├── panels/           各模块界面（connect.tsx / chat.tsx）
+│       ├── api.ts            /luma/api 传输层与类型
+│       ├── advice.ts         状态 → 一句话文案（逻辑阶段搬到宿主）
+│       ├── ui.tsx            公共 UI 组件
+│       └── styles.css        样式（由 esbuild 以 text loader 打进产物）
 ├── dist/host.js              构建产物（提交）
 ├── client/client.js          构建产物（提交）
 ├── scripts/
@@ -205,10 +214,10 @@ snowluma-qq-agent/
 ## 10. 实施顺序
 
 0. **构建管线迁移**：`src/host.js` → `src/host.ts`，加 `scripts/build-host.mjs` 与 `scripts/dev.mjs`，拆三份 tsconfig，`package.json` 的 `main` / `exports` / `files` / scripts 改指向 `dist/host.js`，补 `@types/node`。完成标志：`npm run build` 出 `dist/host.js` 且产物里无 `deepseek-ai` 残留、插件仍能被 DSH 挂载。
-1. 骨架：`package.json` + `cordis.patch.yml` + 三层目录 + `host.ts` 最小 apply。（已完成，待随第 0 步改扩展名）
-2. OneBot 服务层：`client.ts` + `events.ts` + 最小 SnowLuma 检测 / 连接。
-3. 聊天中枢：`inbound` → `access` → `hub`（私聊先通，再群聊）。
-4. 面板：最小状态页 → 连接向导 → 设置。
+1. 骨架：`package.json` + `cordis.patch.yml` + 三层目录 + `host.ts` 最小 apply。（已完成）
+2. OneBot 服务层：`client.ts` + `events.ts` + 最小 SnowLuma 检测 / 连接。（已完成：连接可按配置自动建立与重连，事件已解析进日志，尚未投给聊天层）
+3. 聊天中枢：`inbound` → `access` → `hub`（私聊先通，再群聊）。← 当前进度
+4. 面板：最小状态页 → 连接向导 → 设置。（连接页已完成；聊天页待接）
 5. 命令、图片、语音转文字等增强。
 6. 测试：假 DSH 宿主 + 模拟 OneBot 端到端。
 

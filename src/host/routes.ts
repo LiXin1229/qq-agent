@@ -130,4 +130,24 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   route('/disconnect', () => control.disconnect())
 
   route('/logs', (req) => control.logs(logLimit(req)))
+
+  route('/snowluma/check', (req) => {
+    let dir = ''
+    try {
+      dir = new URL(req.url ?? '/', 'http://x').searchParams.get('dir') ?? ''
+    } catch {
+      // URL 不合法就按空目录检查（返回「还没填」）
+    }
+    return control.checkDir(dir)
+  })
+
+  route('/snowluma/start', () => control.snowlumaStart())
+
+  route('/snowluma/attach', () => control.snowlumaAttach())
+
+  route('/snowluma/processes', () => control.snowlumaProcesses())
+
+  route('/snowluma/reset-password', () => control.snowlumaResetPassword())
+
+  route('/snowluma/password', () => control.snowlumaPassword())
 }

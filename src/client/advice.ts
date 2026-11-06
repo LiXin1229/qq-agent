@@ -13,23 +13,42 @@ export interface Advice {
   badge: string
   /** 一句话说清原因（含该做什么）；已连接、连接中时为空。 */
   reason: string
+  /** 原因里带「去下载 SnowLuma」这个动作（目录里没找到时面板会在提示条后加下载链接）。 */
+  download?: boolean
+}
+
+/** 输入框里这个目录的即时检查结果（还没保存的新值也能判）。 */
+export interface DirCheck {
+  /** 检查的是哪个目录。 */
+  dir: string
+  /** 目录里有没有 index.mjs。 */
+  installed: boolean
 }
 
 /**
  * 把 /status 的字段翻译成状态区内容。
  * @param status 状态响应。
+ * @param dirty 表单是否有未保存的修改（有修改时要提示「请重新连接」）。
+ * @param dirCheck 输入框目录的即时检查结果；没有就退回状态里已保存的目录。
  * @returns 状态区内容。
  */
-export function adviceOf(status: StatusPayload): Advice {
+export function adviceOf(status: StatusPayload, dirty = false, dirCheck: DirCheck | null = null): Advice {
   const { state, login, botQQ, snowluma, endpoint } = status
+  /** 目录以输入框为准（可能是还没保存的新值）。 */
+  const dir = dirCheck ? dirCheck.dir : snowluma.dir
+  /** 这个目录里有没有 SnowLuma。 */
+  const installed = dirCheck ? dirCheck.installed : snowluma.installed
 
   // 什么都没填：首次使用的降级形态（未来向导接管这一步）
-  if (!botQQ && !snowluma.dir && !endpoint.wsUrl) {
+  if (!botQQ && !dir && !endpoint.wsUrl) {
     return { tone: 'idle', badge: '未配置', reason: '还没配置，填好下面两项就能连上' }
   }
   if (state === 'connected') {
     if (login?.mismatch) {
       return { tone: 'warn', badge: '号不对', reason: `连上的是 ${login.uin}，不是机器人号 ${botQQ}` }
+    }
+    if (dirty) {
+      return { tone: 'warn', badge: '配置已修改', reason: '配置被修改，请重新连接' }
     }
     return { tone: 'ok', badge: '已连接', reason: '' }
   }
@@ -40,11 +59,11 @@ export function adviceOf(status: StatusPayload): Advice {
     return { tone: 'bad', badge: '未连接', reason: '还没填机器人 QQ 号' }
   }
   if (!endpoint.wsUrl) {
-    if (!snowluma.dir) {
+    if (!dir) {
       return { tone: 'bad', badge: '未连接', reason: '还没填 SnowLuma 目录' }
     }
-    if (!snowluma.installed) {
-      return { tone: 'bad', badge: '未连接', reason: '这个目录里没有 SnowLuma' }
+    if (!installed) {
+      return { tone: 'bad', badge: '未连接', reason: `在 ${dir} 里没找到 index.mjs`, download: true }
     }
     return { tone: 'bad', badge: '未连接', reason: `SnowLuma 里还没接入 ${botQQ}，确认这个号已登录` }
   }

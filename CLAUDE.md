@@ -34,3 +34,7 @@ DeepSeek Harness（DSH）插件。
 - 使用 typescript
 - 每个函数要有注释，解释其作用
 - 当开发者说 `总结本次修改内容` 时，结合上下文和 [开发历史文档](./markdown/dev-history.md)，更新 [开发历史文档](./markdown/dev-history.md)
+
+### UI规范
+- 使用 [dsh UI风格 skill](./deepseek-harness/.agents/skills/dsh-ui-style)
+- button 不要使用 title 属性

@@ -4,6 +4,7 @@
 //   page.tsx          面板容器：取数、模块路由、常驻头部（头像 / 状态 / 总开关）
 //   panels/connect.tsx 「连接」模块页
 //   panels/chat.tsx    「聊天」模块页（占位）
+//   components/help-tip.tsx 问号图标 + 悬停补充说明气泡
 //   ui.tsx            样式表、图标、警示条、模块导航
 //   api.ts            宿主接口调用与类型
 //   advice.ts         状态语义（一句话说明）

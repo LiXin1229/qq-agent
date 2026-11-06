@@ -23,6 +23,36 @@ export interface LoginInfo {
   mismatch: boolean
 }
 
+/** SnowLuma 控制台里的一个 QQ 进程。 */
+export interface SnowLumaProcess {
+  /** 进程号。 */
+  pid: number
+  /** 进程名（一般是 QQ.exe）。 */
+  name: string
+  /** 已经注入 hook。 */
+  injected: boolean
+  /** 注入后的连接正常。 */
+  connected: boolean
+  /** 这个进程里的 QQ 已登录。 */
+  loggedIn: boolean
+  /** 控制台给的状态文字。 */
+  status: string
+  /** 控制台给的错误（没有就是空串）。 */
+  error: string
+  /** 登录的 QQ 号；认不出来是空串。 */
+  uin: string
+  /** 昵称。 */
+  nickname: string
+}
+
+/** 最近一次「接入机器人号」的结论。 */
+export interface AttachResult {
+  /** 毫秒时间戳；0 = 还没接入过。 */
+  at: number
+  ok: boolean
+  message: string
+}
+
 /** /luma/api/status 的响应。 */
 export interface StatusPayload {
   ok: boolean
@@ -32,24 +62,112 @@ export interface StatusPayload {
   login: LoginInfo | null
   problem: string
   endpoint: { httpUrl: string; wsUrl: string; httpTokenSet: boolean; wsTokenSet: boolean; manual: boolean }
-  snowluma: { dir: string; installed: boolean; reason: string; version: string; endpointFound: boolean; httpUrl: string; wsUrl: string }
+  snowluma: {
+    dir: string
+    installed: boolean
+    reason: string
+    version: string
+    endpointFound: boolean
+    httpUrl: string
+    wsUrl: string
+    /** 现在有没有在运行。 */
+    running: boolean
+    /** 刚点了「启动」，还在等结果。 */
+    starting: boolean
+    /** 每次启动 DSH 时自动启动（面板开关）。 */
+    autoStart: boolean
+    /** 是不是插件自己启动的这个进程。 */
+    owns: boolean
+    /** 控制台（WebUI）这一侧。 */
+    webui: {
+      url: string
+      loggedIn: boolean
+      message: string
+      passwordAuto: boolean
+    }
+    /** 最近一次接入的结论。 */
+    attach: AttachResult
+  }
   configFile: string
   downloadPage: string
   logs: LogEntry[]
 }
 
-/** 连接配置（面板里可编辑的那几个字段）。 */
+/**
+ * 连接配置（面板里可编辑的那几个字段）。
+ * 不含 gateway：一键地址一律由宿主从 SnowLuma 配置里读，面板不参与覆盖。
+ */
 export interface ConfigDraft {
   botQQ: string
-  snowluma: { dir: string }
-  gateway: { httpUrl: string; wsUrl: string; httpTokenSet?: boolean; wsTokenSet?: boolean; httpToken?: string; wsToken?: string }
+  snowluma: {
+    /** SnowLuma 目录。 */
+    dir: string
+    /** 每次启动 DSH 时自动启动 SnowLuma。 */
+    autoStart: boolean
+  }
+}
+
+/** /luma/api/snowluma/check 的响应：目录里有没有 index.mjs。 */
+export interface SnowLumaDirCheck {
+  ok: boolean
+  installed: boolean
+  reason: string
+  version: string
+}
+
+/**
+ * 校验一个 SnowLuma 目录（输入框边上的即时检查，不动已保存的配置）。
+ * @param dir 待检查的目录。
+ * @returns 检查结果；接口没响应时按「没装」处理。
+ */
+export function checkSnowLumaDir(dir: string): Promise<SnowLumaDirCheck> {
+  return callApi<SnowLumaDirCheck>(`/snowluma/check?dir=${encodeURIComponent(dir)}`)
+}
+
+/**
+ * 让宿主在后台启动 SnowLuma（不会弹窗口）。
+ * @returns 启动结果与一句话说明；宿主等到端口开始监听才回。
+ */
+export function startSnowLuma(): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/snowluma/start', { method: 'POST' })
+}
+
+/**
+ * 只给机器人号注入 SnowLuma（别的号不碰）。注入成功后宿主会顺手重连网关。
+ * @returns 接入结果与一句话说明。
+ */
+export function attachSnowLuma(): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/snowluma/attach', { method: 'POST' })
+}
+
+/**
+ * 读 SnowLuma 看到的 QQ 进程列表（面板「看看有哪些 QQ 进程」）。
+ * @returns 进程列表；控制台登不上时 ok=false + 原因。
+ */
+export function listSnowLumaProcesses(): Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }> {
+  return callApi<{ ok: boolean; message?: string; list: SnowLumaProcess[] }>('/snowluma/processes')
+}
+
+/**
+ * 重置 SnowLuma 控制台密码（会重启 SnowLuma，机器人号需要重新接入）。
+ * @returns 结果与一句话说明。
+ */
+export function resetSnowLumaPassword(): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/snowluma/reset-password', { method: 'POST' })
+}
+
+/**
+ * 看插件现在存的控制台密码（只在本机面板里看得到）。
+ * @returns 密码与来源（自动生成 / 主人自己设的）。
+ */
+export function readSnowLumaPassword(): Promise<{ ok: boolean; password: string; auto: boolean }> {
+  return callApi<{ ok: boolean; password: string; auto: boolean }>('/snowluma/password')
 }
 
 /** 空配置：接口还没回来时先用它占位。 */
 export const EMPTY_DRAFT: ConfigDraft = {
   botQQ: '',
-  snowluma: { dir: '' },
-  gateway: { httpUrl: '', wsUrl: '', httpToken: '', wsToken: '' },
+  snowluma: { dir: '', autoStart: false },
 }
 
 /**
@@ -59,15 +177,35 @@ export const EMPTY_DRAFT: ConfigDraft = {
  * @returns 解析后的响应体。
  */
 export async function callApi<T extends { ok?: boolean; message?: string }>(path: string, init?: RequestInit): Promise<T> {
+  let response: Response
   try {
-    const response = await fetch(API + path, {
+    response = await fetch(API + path, {
       headers: { 'content-type': 'application/json' },
       cache: 'no-store',
       ...init,
     })
-    return (await response.json()) as T
   } catch (error) {
-    return { ok: false, message: `宿主接口没响应：${(error as Error).message}` } as T
+    return { ok: false, message: `宿主接口 ${path} 没响应：${(error as Error).message}` } as T
+  }
+  let text = ''
+  try {
+    text = await response.text()
+  } catch (error) {
+    return { ok: false, message: `宿主接口 ${path} 的响应读不出来：${(error as Error).message}` } as T
+  }
+  // 空响应基本只有一个原因：宿主里跑的还是旧版插件，这个路径根本没注册（404 没有 body）
+  if (!text) {
+    return {
+      ok: false,
+      message: response.status === 404
+        ? `宿主没有 ${path} 这个接口（HTTP 404）：插件还是旧版本，重启一下 DSH 再试`
+        : `宿主接口 ${path} 返回了空响应（HTTP ${response.status}）`,
+    } as T
+  }
+  try {
+    return JSON.parse(text) as T
+  } catch {
+    return { ok: false, message: `宿主接口 ${path} 返回的不是 JSON（HTTP ${response.status}）` } as T
   }
 }
 
