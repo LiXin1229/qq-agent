@@ -1,0 +1,567 @@
+/*
+ * Luma 面板样式，按 deepseek-harness 的 dsh-ui-style 规范编写：
+ * - 只用 --dsw-* / --dsh-* / --ds-* 语义变量，不写字面色值
+ * - 圆角只取 4 / 8 / 12 / 16 / 20 / 28 六档
+ * - 中性描边 0.5px；卡片用 settings-card 材质，不加阴影
+ * - 字重不超过 500；hover 收在 (hover: hover) 里
+ * 这份文件由 esbuild 以 text loader 打进 client.js，再由页面注入 <style>。
+ */
+
+/* ---------- 页面外壳 ---------- */
+
+.luma-root {
+  box-sizing: border-box;
+  height: 100%;
+  overflow: auto;
+  padding: var(--dsh-frame-top-clearance, 24px) 0 48px;
+  background: var(--dsw-alias-bg-base);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-s-14);
+}
+
+.luma-wrap {
+  max-width: 960px;
+  margin-inline: auto;
+  padding-inline: clamp(24px, 4vw, 40px);
+}
+
+/* DSH 设置页同款骨架：左侧 188px 导航轨，右侧内容区。 */
+.luma-layout {
+  display: grid;
+  grid-template-columns: 188px minmax(0, 1fr);
+  column-gap: 24px;
+  align-items: start;
+  margin-top: 16px;
+}
+
+.luma-side {
+  position: sticky;
+  top: 0;
+  align-self: start;
+}
+
+.luma-main {
+  min-width: 0;
+}
+
+/* 内容区第一张卡紧贴顶部，和左轨第一项对齐（头部卡片已经占掉了上间距）。 */
+.luma-main > .luma-card:first-child {
+  margin-top: 0;
+}
+
+/* ---------- 卡片 ---------- */
+
+.luma-card {
+  box-sizing: border-box;
+  margin-top: 16px;
+  padding: 16px;
+  border-radius: var(--dsw-radius-xl);
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-settings-card-stroke);
+  background: var(--dsw-alias-settings-card-fill);
+}
+
+.luma-card:first-child {
+  margin-top: 0;
+}
+
+.luma-card h2 {
+  margin: 0;
+  font: var(--dsw-font-s-strong-14);
+}
+
+/* ---------- 头部：头像 / 状态 / 总开关 ---------- */
+
+.luma-hero {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+}
+
+.luma-avatar {
+  box-sizing: border-box;
+  width: 40px;
+  height: 40px;
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  overflow: hidden;
+  border-radius: 50%;
+  corner-shape: round;
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l2);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-caption);
+}
+
+.luma-avatar img {
+  width: 100%;
+  height: 100%;
+  display: block;
+  object-fit: cover;
+}
+
+.luma-hero-main {
+  flex: 1;
+  min-width: 0;
+}
+
+.luma-hero-main h2 {
+  margin: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  font: var(--dsw-font-s-strong-14);
+}
+
+.luma-hero-sub {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 4px 10px;
+  margin-top: 2px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.luma-state {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.luma-dot {
+  width: 8px;
+  height: 8px;
+  flex: none;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-state-idle-primary);
+}
+
+.luma-dot.ok {
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.luma-dot.warn {
+  background: var(--dsw-alias-state-warn-primary);
+}
+
+.luma-dot.err {
+  background: var(--dsw-alias-state-error-primary);
+}
+
+.luma-hero-side {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: none;
+}
+
+.luma-switch-label {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-switch {
+  box-sizing: border-box;
+  position: relative;
+  flex: none;
+  width: 36px;
+  height: 20px;
+  padding: 2px;
+  border: 0;
+  border-radius: 999px;
+  corner-shape: round;
+  background: var(--dsw-alias-border-l3);
+  cursor: pointer;
+}
+
+.luma-switch::after {
+  content: '';
+  display: block;
+  width: 16px;
+  height: 16px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-switch-thumb);
+  transition: transform 120ms var(--ds-ease-in-out);
+}
+
+.luma-switch[aria-checked='true'] {
+  background: var(--dsw-alias-brand-primary);
+}
+
+.luma-switch[aria-checked='true']::after {
+  transform: translateX(16px);
+  background: var(--dsw-alias-label-primary-foreground);
+}
+
+.luma-switch[disabled] {
+  cursor: default;
+}
+
+/* ---------- 模块导航（分段控件） ---------- */
+
+.luma-nav {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  padding-right: 12px;
+}
+
+/* 设置页 nav cell：40px 高、r12、图标 16 + 文字 14/22。 */
+.luma-tab {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  width: 100%;
+  height: 40px;
+  padding: 9px 16px 9px 12px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font-family: inherit;
+  font-size: 14px;
+  line-height: 22px;
+  font-weight: 400;
+  text-align: left;
+  cursor: pointer;
+}
+
+.luma-tab.on {
+  background: var(--dsw-specific-sidebar-nav-item-active);
+}
+
+.luma-tab-icon {
+  display: flex;
+  flex: none;
+  width: 16px;
+  height: 16px;
+}
+
+.luma-tab-label {
+  flex: 1;
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* ---------- 按钮 ---------- */
+
+.luma-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+}
+
+.luma-btn {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 4px;
+  height: 28px;
+  padding: 0 10px;
+  border: 0;
+  border-radius: var(--dsw-radius-sm);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xxs-strong-12);
+  cursor: pointer;
+}
+
+.luma-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+.luma-btn.primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+}
+
+/* ---------- 表单 ---------- */
+
+.luma-form {
+  display: grid;
+  gap: 12px;
+  margin-top: 14px;
+}
+
+.luma-field {
+  display: grid;
+  grid-template-columns: 96px 1fr;
+  align-items: center;
+  gap: 12px;
+}
+
+.luma-field > span {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.luma-input {
+  box-sizing: border-box;
+  width: 100%;
+  height: 32px;
+  padding: 0 8px;
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-s-14);
+}
+
+.luma-input::placeholder {
+  color: var(--dsw-alias-label-dimmed);
+}
+
+/* 与 DSH 的输入框一致：聚焦只把 0.5px 描边换成 business 蓝，不再额外画一圈 outline。 */
+.luma-input:focus {
+  outline: none;
+  border-color: var(--dsw-alias-state-business-primary);
+}
+
+/* ---------- 提示与警示 ---------- */
+
+.luma-alert {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-md);
+  background: color-mix(in srgb, var(--dsw-alias-state-warn-primary) 10%, transparent);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+  overflow-wrap: anywhere;
+}
+
+.luma-alert > svg {
+  flex: none;
+  margin-top: 2px;
+  color: var(--dsw-alias-state-warn-primary);
+}
+
+.luma-alert.idle {
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-alert.idle > svg {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.luma-sub {
+  margin: 6px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xs-13);
+}
+
+/* ---------- 详情 / 折叠 ---------- */
+
+.luma-rows {
+  display: grid;
+  grid-template-columns: 64px 1fr;
+  gap: 6px 12px;
+  margin: 12px 0 0;
+}
+
+.luma-rows dt {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.luma-rows dd {
+  margin: 0;
+  word-break: break-all;
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-toggle {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 0;
+  border: 0;
+  background: transparent;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  cursor: pointer;
+}
+
+.luma-toggle::before {
+  content: '▸';
+  font-size: 11px;
+  transition: transform 120ms var(--ds-ease-in-out);
+}
+
+.luma-toggle.open::before {
+  transform: rotate(90deg);
+}
+
+.luma-toggle:focus-visible {
+  outline-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-width: var(--dsw-focus-ring-width);
+  border-radius: var(--dsw-radius-xs);
+}
+
+/* ---------- 日志 ---------- */
+
+.luma-logs {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 260px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+  font: var(--dsw-font-markdown-code-block);
+}
+
+.luma-logs li {
+  padding: 4px 10px;
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
+  white-space: pre-wrap;
+  word-break: break-all;
+}
+
+.luma-logs li:last-child {
+  border-bottom: none;
+}
+
+.luma-logs .lv-warn {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.luma-logs .lv-error {
+  color: var(--dsw-alias-state-error-primary);
+}
+
+.luma-logs .lv-debug {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* ---------- 零散文本与链接 ---------- */
+
+.luma-stamp {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-dirty {
+  color: var(--dsw-alias-state-warn-label);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-foot {
+  margin-top: 12px;
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-link {
+  color: var(--dsw-alias-link);
+  text-decoration: none;
+}
+
+.luma-mono {
+  font-family: var(--ds-font-family-code);
+  font-size: 12px;
+  line-height: 18px;
+}
+
+/* ---------- 交互态（hover 只在有指针时生效） ---------- */
+
+@media (hover: hover) {
+  .luma-btn:hover:not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .luma-btn.primary:hover:not(:disabled) {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+
+  .luma-tab:hover:not(.on) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .luma-toggle:hover {
+    color: var(--dsw-alias-label-primary);
+  }
+
+  .luma-link:hover {
+    text-decoration: underline;
+  }
+}
+
+/* ---------- 焦点与动效 ---------- */
+
+/* 只覆盖 ring 的颜色和粗细，形状交给浏览器默认的 auto，和 DSH 全局 :focus-visible 一致。 */
+.luma-btn:focus-visible,
+.luma-tab:focus-visible {
+  outline-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-width: var(--dsw-focus-ring-width);
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .luma-switch::after,
+  .luma-toggle::before {
+    transition: none;
+  }
+}
+
+/* ---------- 窄屏 ---------- */
+
+/* 窄窗口把左轨折成顶部横向条（设置页在同宽度下也是这么处理的）。 */
+@media (max-width: 767px) {
+  .luma-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .luma-side {
+    position: static;
+  }
+
+  .luma-nav {
+    flex-direction: row;
+    gap: 4px;
+    padding: 0 0 8px;
+    overflow-x: auto;
+    scrollbar-width: none;
+  }
+
+  .luma-tab {
+    flex: 1 0 auto;
+    width: auto;
+    justify-content: center;
+    min-width: 108px;
+    padding: 0 14px;
+  }
+
+  .luma-tab-label {
+    flex: none;
+  }
+}
+
+@media (max-width: 640px) {
+  .luma-field {
+    grid-template-columns: 1fr;
+    gap: 6px;
+  }
+
+  .luma-hero {
+    gap: 10px;
+  }
+}
+
+@media (pointer: coarse) {
+  .luma-input {
+    font-size: 16px;
+  }
+}

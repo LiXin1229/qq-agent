@@ -1,24 +1,55 @@
 // Luma · 宿主半边（DSH 插件入口）
 //
-// 骨架阶段这里只声明插件身份，不启动任何服务：
-//   - 不连 OneBot、不建会话、不注册 HTTP 接口
-// 后续按 markdown/design.md 的分层顺序往上加：
-//   OneBot 服务层（src/onebot/）→ 聊天中枢（src/chat/）→ 面板接口 /luma/api/*
+// 只做装配：建日志器 → 建连接控制面 → 挂面板路由 → 接插件生命周期。
+// 具体分层：
+//   - host/control.ts：连接状态机、地址解析、登录核对、状态快照（不认 HTTP）
+//   - host/routes.ts：/luma/api/* 的 HTTP 语义（不做业务判断）
+//   - onebot/：OneBot v11 协议；core/：配置与落盘
+// 还没做的：聊天中枢（chat/）、SnowLuma 进程管理（onebot/snowluma/manager.ts）、发消息。
 //
-// 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs
-// 打出来的 dist/host.js。改完必须 `npm run build:host` 并重启 DSH。
+// 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
+// 改完必须 `npm run build:host` 并重启 DSH。
 
+import { createLogger } from './core/logger.js'
+import { createControl } from './host/control.js'
+import { registerRoutes } from './host/routes.js'
 import type { HostContext } from './types/host-context.js'
 
 /** 插件名：与 cordis.patch.yml 里的 id 一致，日志和面板里都按这个名字找它。 */
 export const name = 'luma'
 
+/** 需要的宿主服务：面板接口要用 webServer；没有它就只跑后台连接。 */
+export const inject = ['webServer']
+
+/** 面板接口前缀，网页半边写死同一个值。 */
+const PREFIX = '/luma/api'
+
 /**
  * 插件挂载入口，由 DSH 在激活该插件时调用。
- * 骨架阶段没有任何服务要做，留空即可；后续所有初始化都写在这里。
  * @param ctx DSH 宿主上下文（用到的服务见 src/types/host-context.ts）。
  */
 export function apply(ctx: HostContext): void {
-  // 骨架阶段不用 ctx，显式引用一次，避免「声明了却没用」的类型噪音。
-  void ctx
+  const logger = createLogger({ dsh: ctx })
+  const log = logger.child('core')
+  const control = createControl(logger)
+
+  const webServer = ctx.webServer
+  if (!webServer) {
+    log.warn('宿主没有 webServer 服务，面板接口不注册（后台连接照常）')
+  } else {
+    registerRoutes({
+      webServer,
+      effect: (install, label) => ctx.effect(install, label),
+      prefix: PREFIX,
+      control,
+    })
+  }
+
+  ctx.effect(() => {
+    // 上次用过的配置里已经有地址：插件一启动就接着连（没有地址就等主人在面板里填）
+    control.start()
+    return () => {
+      control.stop()
+    }
+  }, 'luma: QQ 网关连接')
 }

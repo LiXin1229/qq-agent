@@ -65,6 +65,9 @@ const options = {
   target: ['chrome110'],
   // classic 转换：产出 React.createElement，不引入 react/jsx-runtime（模块表里只有 react）。
   jsx: 'transform',
+  // CSS 当文本导入：样式集中在 src/client/styles.css，由页面注入 <style>，
+  // 这样 DSH 仍然只加载 client.js 一个文件，不额外产出 .css。
+  loader: { '.css': 'text' },
   external: ['react'],
   write: false,
   sourcemap: 'inline',
