@@ -291,7 +291,7 @@ export function createControl(logger: Logger): LumaControl {
     save(patch: unknown): { ok: true; config: LumaConfig; status: PanelStatus } {
       cfg = saveConfig(mergeConfig(cfg, patch))
       syncSecrets()
-      log.info('配置已保存')
+      log.info(`配置已保存：${JSON.stringify(cfg)}`)
       return { ok: true, config: cfg, status: status() }
     },
     logs(limit = 200): { ok: true; logs: LogEntry[] } {

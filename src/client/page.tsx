@@ -17,18 +17,20 @@ import {
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
+import { WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
 import { ChatGlyph, NavBar } from './ui'
 import type { NavItem } from './ui'
 
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly NavItem[] = [
+  { id: 'wizard', label: '设置向导' },
   { id: 'connect', label: '连接' },
   { id: 'chat', label: '聊天' },
 ]
 
 /** 当前选中的模块。 */
-type ModuleId = 'connect' | 'chat'
+type ModuleId = 'wizard' | 'connect' | 'chat'
 
 /** 输入框里这个目录的即时检查结果（还没保存的新值也能判）。 */
 interface DirCheck {
@@ -73,6 +75,20 @@ function toneDot(tone: Badge['tone']): string {
 }
 
 /**
+ * 读上次停留的模块；没记录（或记录坏了）就落在「设置向导」。
+ * @returns 合法的模块 id。
+ */
+function readTab(): ModuleId {
+  try {
+    const saved = localStorage.getItem('luma.tab')
+    if (saved === 'wizard' || saved === 'connect' || saved === 'chat') return saved
+  } catch {
+    // 隐私模式下读不到 localStorage，按默认模块走
+  }
+  return 'wizard'
+}
+
+/**
  * 面板主体。
  * @returns 头部 + 导航 + 当前模块。
  */
@@ -92,7 +108,7 @@ export function LumaPage(): React.ReactElement {
   const [processesNote, setProcessesNote] = React.useState('')
   /** 点「显示密码」后拿到的控制台密码（空 = 收起）。 */
   const [webuiPassword, setWebuiPassword] = React.useState('')
-  const [tab, setTab] = React.useState<ModuleId>('connect')
+  const [tab, setTab] = React.useState<ModuleId>(readTab)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
   /** 机器人号（头像和标题都要用，提前取出来）。 */
@@ -159,12 +175,12 @@ export function LumaPage(): React.ReactElement {
   const dirty = JSON.stringify(draft) !== savedSnapshot
 
   /**
-   * 保存表单里的设置（目录 / 机器人号 / 自动启动）。
-   * @returns 无。
+   * 保存表单里的设置（目录 / 机器人号 / 主人号 / 自动启动）。
+   * @returns 是否保存成功。
    */
-  const save = async (): Promise<void> => {
+  const save = async (): Promise<boolean> => {
     setBusy(true)
-    const result = await callApi<{ ok: boolean; config?: ConfigDraft }>('/config', {
+    const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config', {
       method: 'POST',
       body: JSON.stringify(draft),
     })
@@ -174,6 +190,7 @@ export function LumaPage(): React.ReactElement {
     }
     await refresh()
     setBusy(false)
+    return result.ok !== false
   }
 
   /**
@@ -186,36 +203,39 @@ export function LumaPage(): React.ReactElement {
 
   /**
    * 启动 SnowLuma：宿主等到控制台回话才返回，按钮这期间显示「正在启动」。
-   * @returns 无。
+   * @returns 启动结果与一句话说明。
    */
-  const launchSnowLuma = async (): Promise<void> => {
+  const launchSnowLuma = async (): Promise<{ ok: boolean; message: string }> => {
     setAwaitingSnowLuma(true)
     await saveIfDirty()
-    await startSnowLuma()
+    const result = await startSnowLuma()
     await refresh()
     setAwaitingSnowLuma(false)
+    return result
   }
 
   /**
    * 只给机器人号注入 SnowLuma。
-   * @returns 无。
+   * @returns 接入结果与一句话说明。
    */
-  const attach = async (): Promise<void> => {
+  const attach = async (): Promise<{ ok: boolean; message: string }> => {
     setAttaching(true)
     await saveIfDirty()
-    await attachSnowLuma()
+    const result = await attachSnowLuma()
     await refresh()
     setAttaching(false)
+    return result
   }
 
   /**
    * 看看 SnowLuma 现在能看到哪些 QQ 进程（只读，不注入）。
-   * @returns 无。
+   * @returns 进程列表与一句话说明。
    */
-  const listProcesses = async (): Promise<void> => {
+  const listProcesses = async (): Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }> => {
     const result = await listSnowLumaProcesses()
     setProcesses(result.list ?? [])
     setProcessesNote(result.message ?? '')
+    return result
   }
 
   /**
@@ -229,6 +249,15 @@ export function LumaPage(): React.ReactElement {
     }
     const result = await readSnowLumaPassword()
     setWebuiPassword(result.password || '')
+  }
+
+  /**
+   * 读一次控制台密码（向导里用来显示 / 复制）。
+   * @returns 密码；还没生成时是空串。
+   */
+  const readPassword = async (): Promise<string> => {
+    const result = await readSnowLumaPassword()
+    return result.password || ''
   }
 
   /**
@@ -273,12 +302,36 @@ export function LumaPage(): React.ReactElement {
   }
 
   /**
+   * 改主人号。
+   * @param value 新值。
+   * @returns 无。
+   */
+  const setUserQQ = (value: string): void => {
+    setDraft((prev) => ({ ...prev, userQQ: value }))
+  }
+
+  /**
    * 改 SnowLuma 目录。
    * @param value 新值。
    * @returns 无。
    */
   const setSnowLumaDir = (value: string): void => {
     setDraft((prev) => ({ ...prev, snowluma: { ...prev.snowluma, dir: value } }))
+  }
+
+  /**
+   * 切换模块：校验 id 后记进 localStorage，刷新后回到同一页。
+   * @param id 导航项 id。
+   * @returns 无。
+   */
+  const selectTab = (id: string): void => {
+    const next: ModuleId = id === 'chat' ? 'chat' : id === 'wizard' ? 'wizard' : 'connect'
+    setTab(next)
+    try {
+      localStorage.setItem('luma.tab', next)
+    } catch {
+      // 隐私模式下写不进去，不影响本次切换
+    }
   }
 
   const badge = badgeOf(status, dirCheck, dir)
@@ -325,12 +378,27 @@ export function LumaPage(): React.ReactElement {
 
         <div className="luma-layout">
           <aside className="luma-side">
-            <NavBar items={MODULES} current={tab} onSelect={(id) => setTab(id === 'chat' ? 'chat' : 'connect')} />
+            <NavBar items={MODULES} current={tab} onSelect={selectTab} />
           </aside>
 
           <div className="luma-main">
             {tab === 'chat' ? (
               <ChatPanel snowlumaRunning={snowlumaRunning} />
+            ) : tab === 'wizard' ? (
+              <WizardPanel
+                status={status}
+                draft={draft}
+                onBotQQ={setBotQQ}
+                onOwnerQQ={setUserQQ}
+                onDir={setSnowLumaDir}
+                onSave={save}
+                onStartSnowLuma={launchSnowLuma}
+                onAttach={attach}
+                onListProcesses={listProcesses}
+                onReadPassword={readPassword}
+                onRefresh={() => void refresh()}
+                onFinish={() => selectTab('connect')}
+              />
             ) : (
               <ConnectPanel
                 status={status}
@@ -344,6 +412,7 @@ export function LumaPage(): React.ReactElement {
                 processesNote={processesNote}
                 webuiPassword={webuiPassword}
                 onBotQQ={setBotQQ}
+                onUserQQ={setUserQQ}
                 onDir={setSnowLumaDir}
                 onAutoStart={(value) => void setAutoStart(value)}
                 onSave={() => void save()}

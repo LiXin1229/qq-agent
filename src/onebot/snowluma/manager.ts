@@ -95,6 +95,11 @@ export interface SnowLumaManager {
 const START_TIMEOUT = 20000
 const START_INTERVAL = 500
 
+/** 转发 SnowLuma 输出时保留的行：告警/错误、接入流程（Hook）、OneBot 状态与启动标记。 */
+const RELAY_KEEP = /\b(?:WARN|ERROR|FATAL)\b|\[Hook\]|\[OneBot[.\]]|SnowLuma starting/
+/** 群成员预热只在失败时保留：failed=0 是例行统计，没有排障价值。 */
+const RELAY_WARMUP_FAILED = /member warmup completed.*failed=[1-9]/
+
 /**
  * 等一下。
  * @param ms 毫秒。
@@ -163,7 +168,8 @@ export function pickBotProcess(
   if (unknown.length > 1) {
     return {
       proc: null,
-      reason: 'SnowLuma 认不出这几个 QQ 进程登录的是哪个号，为安全起见不注入。只开着机器人号那个 QQ 再点一次「接入机器人号」',
+      reason:
+        'SnowLuma 认不出这几个 QQ 进程登录的是哪个号，为安全起见不注入。只开着机器人号那个 QQ 再点一次「接入机器人号」',
     }
   }
   return { proc: null, reason: `没找到登录机器人号 ${bot || '（还没填）'} 的 QQ 进程` }
@@ -215,9 +221,13 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
     const inst = detectInstall(dir())
     if (!inst.installed) return 0
     const out = await new Promise<string>((resolve) => {
-      execFile('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true }, (error, stdout) => resolve(String(stdout || '')))
+      execFile('netstat', ['-ano', '-p', 'TCP'], { windowsHide: true }, (error, stdout) =>
+        resolve(String(stdout || '')),
+      )
     })
-    const line = out.split(/\r?\n/).find((item) => new RegExp(`127\\.0\\.0\\.1:${port()}\\s+\\S+\\s+LISTENING`).test(item))
+    const line = out
+      .split(/\r?\n/)
+      .find((item) => new RegExp(`127\\.0\\.0\\.1:${port()}\\s+\\S+\\s+LISTENING`).test(item))
     const pid = Number(line ? line.trim().split(/\s+/).pop() : 0)
     if (!pid) return 0
     const exePath = await new Promise<string>((resolve) => {
@@ -273,7 +283,7 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       if (!pw) {
         pw = generatePassword()
         options.savePassword(pw, true)
-        log.info('已为 SnowLuma 控制台自动生成密码（存在本机配置里，面板上能看）')
+        log.info('已为 SnowLuma 控制台自动生成密码')
       }
       env.SNOWLUMA_WEBUI_BOOTSTRAP_PASSWORD = pw
     }
@@ -293,7 +303,7 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
     // 换进程了，旧 token 一律作废
     webui.resetToken()
     /**
-     * 转发子进程输出：凭据和聊天明细不进日志。
+     * 转发子进程输出：只留排障需要的告警与关键状态；凭据、聊天明细和例行统计不进日志。
      * @param chunk 一段输出。
      * @returns 无。
      */
@@ -303,7 +313,15 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
         if (!text) continue
         if (/密码|password|credential|凭据|token/i.test(text)) continue
         if (text.includes('[Event]') || text.includes('[Bridge.Action]')) continue
-        log.debug(text.slice(0, 400))
+        // 白名单：告警/错误、接入流程、OneBot 状态与启动标记；联系人缓存等例行统计直接丢掉。
+        if (text.includes('rkeys loaded')) continue
+        const important = RELAY_KEEP.test(text) || RELAY_WARMUP_FAILED.test(text)
+        if (!important) continue
+        const cut = text.slice(0, 400)
+        // 把 SnowLuma 自带的级别带过来，面板按级别过滤时告警不会被 debug 淹没。
+        if (/\b(ERROR|FATAL)\b/.test(text)) log.error(cut)
+        else if (/\bWARN\b/.test(text)) log.warn(cut)
+        else log.debug(cut)
       }
     }
     proc.stdout?.on('data', relay)
@@ -316,12 +334,12 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       log.warn('启动 SnowLuma 出错：', error.message)
       if (child === proc) child = null
     })
-    log.info(`已在后台启动 SnowLuma（pid ${proc.pid ?? '?'}，不弹窗口）`)
+    log.info(`已在后台启动 SnowLuma（pid ${proc.pid ?? '?'}）`)
 
     for (let waited = 0; waited < START_TIMEOUT; waited += START_INTERVAL) {
       await sleep(START_INTERVAL)
       if (await webui.running()) {
-        log.info(`SnowLuma 控制台已起来（${webui.base()}）`)
+        log.info(`SnowLuma 控制台已启动（${webui.base()}）`)
         return { ok: true, message: '已启动' }
       }
       if (!alive()) return { ok: false, message: 'SnowLuma 启动后马上退出了（看日志里的 snowluma 段）' }
@@ -372,7 +390,10 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       }
       try {
         const result = await webui.load(proc.pid)
-        return record(result.ok, result.ok ? `已给 QQ 进程（pid ${proc.pid}）注入${note}` : `注入失败：${result.message}`)
+        return record(
+          result.ok,
+          result.ok ? `已给 QQ 进程（pid ${proc.pid}）注入${note}` : `注入失败：${result.message}`,
+        )
       } catch (error) {
         return record(false, `注入失败：${(error as Error).message}`)
       }

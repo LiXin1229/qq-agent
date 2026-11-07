@@ -1,0 +1,9 @@
+node_modules/
+dist/
+client/client.js
+deepseek-harness/
+dsh-aurabot-qq/
+package-lock.json
+.screenshots/
+imgs/
+*.md

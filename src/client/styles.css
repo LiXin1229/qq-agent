@@ -313,6 +313,7 @@
   background: transparent;
   color: var(--dsw-alias-label-primary);
   font: var(--dsw-font-xxs-strong-12);
+  text-decoration: none;
   cursor: pointer;
 }
 
@@ -342,6 +343,10 @@
 }
 
 .luma-field > span {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  white-space: nowrap;
   color: var(--dsw-alias-label-secondary);
   font: var(--dsw-font-xs-13);
 }
@@ -512,6 +517,333 @@
   line-height: 18px;
 }
 
+/* ---------- 设置向导 ---------- */
+
+.luma-wiz-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 4px 10px;
+}
+
+.luma-wiz-head h2 {
+  margin: 0;
+}
+
+/* 步骤条：横向五段，已完成的可以点回去。 */
+.luma-wiz-bar {
+  display: grid;
+  grid-template-columns: repeat(5, minmax(0, 1fr));
+  gap: 6px;
+  margin-top: 14px;
+}
+
+.luma-wiz-seg {
+  box-sizing: border-box;
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+  text-align: left;
+  cursor: pointer;
+}
+
+.luma-wiz-seg:disabled {
+  cursor: default;
+}
+
+.luma-wiz-seg.on {
+  background: var(--dsw-specific-sidebar-nav-item-active);
+  color: var(--dsw-alias-label-primary);
+}
+
+.luma-wiz-seg.done {
+  color: var(--dsw-alias-label-secondary);
+}
+
+.luma-wiz-num {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  flex: none;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-border-l3);
+  color: var(--dsw-alias-label-primary-foreground);
+  font: var(--dsw-font-xxs-strong-12);
+}
+
+.luma-wiz-seg.on .luma-wiz-num {
+  background: var(--dsw-alias-brand-primary);
+}
+
+.luma-wiz-seg.done .luma-wiz-num {
+  background: var(--dsw-alias-state-success-primary);
+}
+
+.luma-wiz-name {
+  min-width: 0;
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+}
+
+/* 五个步骤叠在同一个网格单元里：隐藏的只去掉可见性，容器高度始终取最高的那一步，切步骤时下面的按钮不会跳。 */
+.luma-wiz-body {
+  display: grid;
+  min-height: 220px;
+  margin-top: 14px;
+}
+
+.luma-wiz-step {
+  grid-area: 1 / 1;
+}
+
+.luma-wiz-step[aria-hidden='true'] {
+  visibility: hidden;
+}
+
+.luma-wiz-lead {
+  margin: 0 0 12px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.luma-wiz-note {
+  margin: 4px 0 0;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-wiz-note.err {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.luma-wiz-note.ok {
+  color: var(--dsw-alias-state-success-primary);
+}
+
+/* 第 2 步的「下载 / 解压」清单 */
+.luma-wiz-list {
+  display: grid;
+  gap: 12px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  counter-reset: wiz;
+}
+
+.luma-wiz-list > li {
+  position: relative;
+  padding-left: 26px;
+  counter-increment: wiz;
+}
+
+.luma-wiz-list > li::before {
+  content: counter(wiz);
+  position: absolute;
+  left: 0;
+  top: 1px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  width: 18px;
+  height: 18px;
+  border-radius: 50%;
+  corner-shape: round;
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-strong-12);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-wiz-list > li.done::before {
+  content: '✓';
+  background: var(--dsw-alias-state-success-primary);
+  color: var(--dsw-alias-label-primary-foreground);
+  box-shadow: none;
+}
+
+.luma-wiz-list b {
+  font: var(--dsw-font-s-strong-14);
+}
+
+/* 步骤清单标题里的问号图标：和左侧文案留 6px 间距。 */
+.luma-wiz-list b .luma-tip {
+  margin-left: 6px;
+}
+
+/* 气泡里的指引缩略图：整块可点，点开看大图。 */
+.luma-guide-thumb {
+  display: block;
+  margin: 4px;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  font: inherit;
+  text-align: center;
+  cursor: zoom-in;
+}
+
+.luma-guide-thumb img {
+  display: block;
+  width: 200px;
+  height: auto;
+  border-radius: var(--dsw-radius-sm);
+}
+
+.luma-guide-thumb span {
+  display: block;
+  margin-top: 4px;
+  font-size: 12px;
+  opacity: 0.8;
+}
+
+/* 指引图放大层：铺满视口，点任意位置关闭。 */
+.luma-guide-viewer {
+  position: fixed;
+  inset: 0;
+  z-index: 100;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 24px;
+  background: rgb(0 0 0 / 72%);
+  cursor: zoom-out;
+}
+
+.luma-guide-viewer img {
+  max-width: 92vw;
+  max-height: 88vh;
+  border-radius: var(--dsw-radius-lg);
+  box-shadow: 0 8px 32px rgb(0 0 0 / 40%);
+}
+
+.luma-wiz-list .luma-inline {
+  margin-top: 8px;
+}
+
+/* 向导里的输入框和按钮同一行：输入框吃掉剩余宽度，按钮不被挤到下一行。 */
+.luma-wiz-body .luma-inline > .luma-input {
+  flex: 1 1 220px;
+  width: auto;
+  min-width: 0;
+}
+
+/* 协议勾选 */
+.luma-wiz-consent {
+  margin: 14px 0;
+  padding: 12px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-wiz-consent.done {
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-state-success-primary);
+}
+
+.luma-wiz-consent-text {
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-wiz-consent-text b {
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+}
+
+.luma-wiz-consent-text ul {
+  margin: 6px 0 0;
+  padding-left: 18px;
+}
+
+.luma-wiz-consent-text li {
+  margin-top: 3px;
+}
+
+.luma-wiz-consent .luma-inline {
+  margin-top: 10px;
+}
+
+.luma-check {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+  cursor: pointer;
+}
+
+.luma-check input {
+  width: 14px;
+  height: 14px;
+  margin: 0;
+  accent-color: var(--dsw-alias-brand-primary);
+}
+
+/* 底部按钮栏 */
+.luma-wiz-foot {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 16px;
+  padding-top: 12px;
+  border-top: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l2);
+}
+
+.luma-wiz-spacer {
+  flex: 1;
+}
+
+/* 底部提示气泡 */
+.luma-toast {
+  position: fixed;
+  left: 50%;
+  bottom: 32px;
+  z-index: 100;
+  box-sizing: border-box;
+  max-width: min(420px, calc(100vw - 48px));
+  padding: 8px 12px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-tooltip-bg);
+  color: var(--dsw-static-neutral-bluish-00);
+  font: var(--dsw-font-xs-13);
+  transform: translateX(-50%);
+  overflow-wrap: anywhere;
+}
+
+.luma-toast.err {
+  box-shadow: inset 3px 0 0 var(--dsw-alias-state-error-primary);
+}
+
+@media (hover: hover) {
+  .luma-wiz-seg:hover:not(.on):not(:disabled) {
+    background: var(--dsw-alias-interactive-bg-hover);
+    color: var(--dsw-alias-label-secondary);
+  }
+}
+
+@media (max-width: 640px) {
+  .luma-wiz-seg {
+    justify-content: center;
+    padding: 6px 4px;
+  }
+
+  .luma-wiz-name {
+    display: none;
+  }
+}
+
 /* ---------- 问号图标 + 补充说明气泡 ---------- */
 
 /* 图标静息态用最弱的墨色，和 DSH 图标按钮一致；尺寸随组件传入。 */
@@ -522,7 +854,7 @@
   flex: none;
   vertical-align: middle;
   color: var(--dsw-alias-label-caption);
-  cursor: help;
+  cursor: default;
 }
 
 /* 气泡：DSH tooltip 配方（深色底、3px 7px 内边距、13px、r8），默认藏在图标上方。 */
@@ -541,7 +873,8 @@
   font: var(--dsw-font-xs-13);
   white-space: pre-line;
   overflow-wrap: anywhere;
-  pointer-events: none;
+  /* 气泡里可能有可点击内容（如指引图），所以允许指针进入；鼠标停在气泡上时也不会消失。 */
+  pointer-events: auto;
   opacity: 0;
   visibility: hidden;
   transform: translate(-50%, 2px);
@@ -549,6 +882,16 @@
     opacity 120ms var(--ds-ease-in-out),
     transform 120ms var(--ds-ease-in-out),
     visibility 120ms var(--ds-ease-in-out);
+}
+
+/* 图标与气泡之间留了 6px 空隙：用一块透明区域桥接，鼠标移向气泡时不会中断 hover。 */
+.luma-tip-bubble::after {
+  content: '';
+  position: absolute;
+  top: 100%;
+  left: 0;
+  right: 0;
+  height: 8px;
 }
 
 /* ---------- 交互态（hover 只在有指针时生效） ---------- */

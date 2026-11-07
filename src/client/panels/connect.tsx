@@ -32,6 +32,8 @@ export interface ConnectPanelProps {
   webuiPassword: string
   /** 改机器人号。 */
   onBotQQ: (value: string) => void
+  /** 改主人号。 */
+  onUserQQ: (value: string) => void
   /** 改 SnowLuma 目录。 */
   onDir: (value: string) => void
   /** 改「每次启动 DSH 时自动启动 SnowLuma」。 */
@@ -114,7 +116,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
           <label className="luma-field">
             <span>用户 QQ</span>
             <input className="luma-input luma-mono" placeholder="用户QQ号，机器人只听该用户的" value={draft.userQQ}
-              onChange={(event) => props.onBotQQ(event.target.value)} />
+              onChange={(event) => props.onUserQQ(event.target.value)} />
           </label>
           <div className="luma-field">
             <span>接入</span>

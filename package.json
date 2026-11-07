@@ -17,8 +17,11 @@
     "build:host": "node scripts/build-host.mjs",
     "build:client": "node scripts/build-client.mjs",
     "dev": "node scripts/dev.mjs",
-    "test": "npm run build:host && node --test test/snowluma.test.mjs",
-    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.client.json --noEmit"
+    "test:snowluma": "npm run build:host && node --test test/snowluma.test.mjs",
+    "test:wizard": "npm run build:host && node --test test/wizard.test.mjs",
+    "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.client.json --noEmit",
+    "format": "prettier --write .",
+    "format:check": "prettier --check ."
   },
   "dsh": {
     "bundle": {
@@ -57,6 +60,7 @@
     "@types/node": "^22.20.5",
     "@types/react": "^19.0.0",
     "esbuild": "^0.28.2",
+    "prettier": "^3.9.10",
     "typescript": "^5.7.0"
   }
 }

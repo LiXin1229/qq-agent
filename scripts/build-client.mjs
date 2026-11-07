@@ -67,7 +67,8 @@ const options = {
   jsx: 'transform',
   // CSS 当文本导入：样式集中在 src/client/styles.css，由页面注入 <style>，
   // 这样 DSH 仍然只加载 client.js 一个文件，不额外产出 .css。
-  loader: { '.css': 'text' },
+  // 图片打成 data URI，同样内联进 client.js，避免插件再带额外静态资源。
+  loader: { '.css': 'text', '.png': 'dataurl' },
   external: ['react'],
   write: false,
   sourcemap: 'inline',

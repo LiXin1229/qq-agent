@@ -23,12 +23,15 @@ export interface SnowLumaConfig {
 export interface LumaConfig {
   /** 机器人 QQ 号；用来在 SnowLuma 里认出该注入哪个 QQ 进程。 */
   botQQ: string
+  /** 主人 QQ 号；权限判断用，插件只服务这个号。 */
+  userQQ: string
   snowluma: SnowLumaConfig
 }
 
 /** 默认配置：全部为空。空目录 = 没装 SnowLuma。 */
 export const DEFAULT_CONFIG: LumaConfig = {
   botQQ: '',
+  userQQ: '',
   snowluma: { dir: '', autoStart: false, webuiPort: 5099, webuiPassword: '', passwordAuto: false },
 }
 
@@ -73,6 +76,7 @@ export function normalizeConfig(raw: unknown): LumaConfig {
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
   return {
     botQQ: asString(src.botQQ),
+    userQQ: asString(src.userQQ),
     snowluma: {
       dir: asString(snowluma.dir),
       autoStart: asBoolean(snowluma.autoStart, DEFAULT_CONFIG.snowluma.autoStart),
@@ -105,6 +109,7 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
   return {
     botQQ: pick(src, 'botQQ', base.botQQ),
+    userQQ: pick(src, 'userQQ', base.userQQ),
     snowluma: {
       dir: pick(snowluma, 'dir', base.snowluma.dir),
       autoStart: pickBoolean(snowluma, 'autoStart', base.snowluma.autoStart),

@@ -3,3 +3,9 @@ declare module '*.css' {
   const text: string
   export default text
 }
+
+// esbuild 用 loader: 'dataurl' 把 .png 打成 data URI 字符串，同样让 TypeScript 认识。
+declare module '*.png' {
+  const url: string
+  export default url
+}

@@ -7,8 +7,10 @@ import * as React from 'react'
 export interface HelpTipProps {
   /** 气泡内容（插槽）：一句话补充说明，文本或简单节点都可以。 */
   children: React.ReactNode
-  /** 问号图标边长，默认 14px，和 13px 正文并排时最协调。 */
+  /** 问号图标边长，默认 16px。 */
   size?: number
+  /** 根节点样式，常用来设置 margin（图标与相邻文字之间的间距）。 */
+  style?: React.CSSProperties
 }
 
 /**
@@ -17,10 +19,10 @@ export interface HelpTipProps {
  * @param props 见 HelpTipProps。
  * @returns 图标与气泡；气泡通过 aria-describedby 关联到外层容器。
  */
-export function HelpTip({ children, size = 14 }: HelpTipProps): React.ReactElement {
+export function HelpTip({ children, size = 16, style }: HelpTipProps): React.ReactElement {
   const id = React.useId()
   return (
-    <span className="luma-tip" aria-describedby={id}>
+    <span className="luma-tip" aria-describedby={id} style={style}>
       {/* 问号圆圈沿用 heroicons 的 path，颜色交给 CSS 的 currentColor。 */}
       <svg className="luma-tip-icon" width={size} height={size} viewBox="0 0 24 24" fill="none"
         stroke="currentColor" strokeWidth={1.6} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
