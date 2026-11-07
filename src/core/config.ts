@@ -19,31 +19,17 @@ export interface SnowLumaConfig {
   passwordAuto: boolean
 }
 
-/** OneBot 网关地址：留空则从 SnowLuma 的配置里自动读。 */
-export interface GatewayConfig {
-  /** OneBot v11 HTTP 接口地址，例如 http://127.0.0.1:3000。 */
-  httpUrl: string
-  /** OneBot v11 正向 WS 地址，例如 ws://127.0.0.1:3001。收事件必须靠它。 */
-  wsUrl: string
-  /** HTTP 接口的 access token。 */
-  httpToken: string
-  /** WS 的 access token。 */
-  wsToken: string
-}
-
 /** 插件全部配置。 */
 export interface LumaConfig {
-  /** 机器人 QQ 号；用来核对网关连上的到底是不是机器人。 */
+  /** 机器人 QQ 号；用来在 SnowLuma 里认出该注入哪个 QQ 进程。 */
   botQQ: string
   snowluma: SnowLumaConfig
-  gateway: GatewayConfig
 }
 
-/** 默认配置：全部为空。空目录 = 没装 SnowLuma，空地址 = 自动读。 */
+/** 默认配置：全部为空。空目录 = 没装 SnowLuma。 */
 export const DEFAULT_CONFIG: LumaConfig = {
   botQQ: '',
   snowluma: { dir: '', autoStart: false, webuiPort: 5099, webuiPassword: '', passwordAuto: false },
-  gateway: { httpUrl: '', wsUrl: '', httpToken: '', wsToken: '' },
 }
 
 /**
@@ -85,7 +71,6 @@ function asPort(value: unknown, fallback: number): number {
 export function normalizeConfig(raw: unknown): LumaConfig {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
-  const gateway = (src.gateway && typeof src.gateway === 'object' ? src.gateway : {}) as Record<string, unknown>
   return {
     botQQ: asString(src.botQQ),
     snowluma: {
@@ -94,12 +79,6 @@ export function normalizeConfig(raw: unknown): LumaConfig {
       webuiPort: asPort(snowluma.webuiPort, DEFAULT_CONFIG.snowluma.webuiPort),
       webuiPassword: asString(snowluma.webuiPassword),
       passwordAuto: asBoolean(snowluma.passwordAuto, DEFAULT_CONFIG.snowluma.passwordAuto),
-    },
-    gateway: {
-      httpUrl: asString(gateway.httpUrl),
-      wsUrl: asString(gateway.wsUrl),
-      httpToken: asString(gateway.httpToken),
-      wsToken: asString(gateway.wsToken),
     },
   }
 }
@@ -124,7 +103,6 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
     return asPort(obj[key], fallback)
   }
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
-  const gateway = (src.gateway && typeof src.gateway === 'object' ? src.gateway : {}) as Record<string, unknown>
   return {
     botQQ: pick(src, 'botQQ', base.botQQ),
     snowluma: {
@@ -133,12 +111,6 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
       webuiPort: pickPort(snowluma, 'webuiPort', base.snowluma.webuiPort),
       webuiPassword: pick(snowluma, 'webuiPassword', base.snowluma.webuiPassword),
       passwordAuto: pickBoolean(snowluma, 'passwordAuto', base.snowluma.passwordAuto),
-    },
-    gateway: {
-      httpUrl: pick(gateway, 'httpUrl', base.gateway.httpUrl),
-      wsUrl: pick(gateway, 'wsUrl', base.gateway.wsUrl),
-      httpToken: pick(gateway, 'httpToken', base.gateway.httpToken),
-      wsToken: pick(gateway, 'wsToken', base.gateway.wsToken),
     },
   }
 }

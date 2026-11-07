@@ -1,31 +1,23 @@
-// Luma · 「连接」模块页：改配置、看连接详情和日志。
+// Luma · 「连接」模块页：SnowLuma 目录、启动、接入机器人号、日志。
 // 状态与动作都由 page.tsx 通过 props 传进来；这一层只排布界面。
+// 注意：QQ 网关的连接 UI 已移除（等重写这一块之后再放回来）。
 
 import * as React from 'react'
 
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
 import { DOWNLOAD_PAGE, formatClock } from '../api'
-import type { Advice } from '../advice'
 import { Alert } from '../ui'
 
 /** 「连接」模块需要的全部输入。 */
 export interface ConnectPanelProps {
   /** 宿主返回的最新状态；还没回来时是 null。 */
   status: StatusPayload | null
-  /** 状态区的一句话说明（已连接时为空）。 */
-  advice: Advice | null
   /** 表单当前内容。 */
   draft: ConfigDraft
-  /** 表单和已保存的配置不一致：点「连接 / 重新连接」会先保存。 */
+  /** 表单和已保存的配置不一致：点「保存设置」才会落盘。 */
   dirty: boolean
   /** 有请求在飞。 */
   busy: boolean
-  /** 刚点了「连接」、还没等到宿主状态：按钮立即显示「正在连接」。 */
-  awaiting: boolean
-  /** 刚点了「断开」：提示条换成「已手动断开连接」。 */
-  manualOff: boolean
-  /** 网关已连上（决定「断开」能不能点）。 */
-  connected: boolean
   /** SnowLuma 现在是否在运行（「启动」按钮显示「已在运行」）。 */
   snowlumaRunning: boolean
   /** 刚点了「启动」还没等到宿主状态：按钮立即显示「正在启动」。 */
@@ -44,6 +36,8 @@ export interface ConnectPanelProps {
   onDir: (value: string) => void
   /** 改「每次启动 DSH 时自动启动 SnowLuma」。 */
   onAutoStart: (value: boolean) => void
+  /** 保存表单里的设置。 */
+  onSave: () => void
   /** 启动 SnowLuma（后台运行，不弹窗口）。 */
   onStartSnowLuma: () => void
   /** 只给机器人号注入 SnowLuma。 */
@@ -54,31 +48,20 @@ export interface ConnectPanelProps {
   onShowPassword: () => void
   /** 重置控制台密码（之前手动设过、插件登不上时用）。 */
   onResetPassword: () => void
-  /** 连接：有未保存的修改就先落盘再连，否则直接按已保存的配置连。 */
-  onConnect: () => void
-  /** 断开网关。 */
-  onDisconnect: () => void
 }
 
 /**
  * 「连接」模块页。
  * @param props 见 ConnectPanelProps。
- * @returns 连接设置 / 连接详情 / 日志三张卡。
+ * @returns 连接设置 / 日志两张卡。
  */
 export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
   const {
-    status, advice, draft, dirty, busy, awaiting, manualOff, connected,
-    snowlumaRunning, snowlumaStarting, attaching, processes, processesNote, webuiPassword,
+    status, draft, dirty, busy, snowlumaRunning, snowlumaStarting,
+    attaching, processes, processesNote, webuiPassword,
   } = props
-  const [showDetails, setShowDetails] = React.useState(false)
   const [showLogs, setShowLogs] = React.useState(false)
   const logs = React.useMemo(() => (status?.logs ? [...status.logs].reverse() : []), [status?.logs])
-  /** 正在连接：刚点过按钮（还没等到宿主状态）或宿主报告 connecting。 */
-  const connecting = awaiting || status?.state === 'connecting'
-  /** 按钮文字只由连接状态决定：连接 → 正在连接 → 已连接，有未保存修改则变「重新连接」。 */
-  const connectText = connecting ? '正在连接' : connected ? (dirty ? '重新连接' : '已连接') : '连接'
-  /** 能不能点：忙着 / 连接中不行；已连上且没有未保存修改也不行（没有可做的事）。 */
-  const canConnect = !busy && !connecting && (!connected || dirty)
   /** 「启动 SnowLuma」按钮文字：启动中 → 已在运行 → 启动（没有「取消」这一步）。 */
   const startText = snowlumaStarting ? '正在启动' : snowlumaRunning ? '已在运行' : '启动 SnowLuma'
   /** 已经在启动 / 已经在跑就不用再点了。 */
@@ -125,7 +108,12 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
           </div>
           <label className="luma-field">
             <span>机器人 QQ</span>
-            <input className="luma-input luma-mono" placeholder="用来核对连的是不是它" value={draft.botQQ}
+            <input className="luma-input luma-mono" placeholder="只给这个号注入 SnowLuma" value={draft.botQQ}
+              onChange={(event) => props.onBotQQ(event.target.value)} />
+          </label>
+          <label className="luma-field">
+            <span>用户 QQ</span>
+            <input className="luma-input luma-mono" placeholder="用户QQ号，机器人只听该用户的" value={draft.userQQ}
               onChange={(event) => props.onBotQQ(event.target.value)} />
           </label>
           <div className="luma-field">
@@ -142,14 +130,19 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
             </div>
           </div>
         </div>
-        <div className="luma-actions">
-          <button className="luma-btn primary" disabled={!canConnect}
-            title={connected && dirty ? '先保存修改，再按新配置重连' : dirty ? '先保存修改，再连接' : '按已保存的配置连一次'}
-            onClick={() => props.onConnect()}>
-            {connectText}
+        {/* <div className="luma-actions">
+          <button className="luma-btn primary" disabled={busy || !dirty}
+            title={dirty ? '把目录 / 机器人号存到本机配置' : '没有需要保存的修改'}
+            onClick={() => props.onSave()}>
+            {dirty ? '保存设置' : '已保存'}
           </button>
-          <button className="luma-btn" disabled={busy || !connected} onClick={() => props.onDisconnect()}>断开</button>
-        </div>
+        </div> */}
+        {status && !status.snowluma.installed && status.snowluma.reason ? (
+          <p className="luma-hint" style={{ marginTop: 8, color: 'var(--dsw-alias-state-warn-label)' }}>
+            {status.snowluma.reason}
+            <a className="luma-link luma-alert-link" href={status.downloadPage || DOWNLOAD_PAGE} target="_blank" rel="noreferrer">下载 SnowLuma</a>
+          </p>
+        ) : null}
         {attach && attach.at ? (
           <p className="luma-hint" style={{ marginTop: 8, color: attach.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-label)' }}>
             {`${formatClock(attach.at)} ${attach.message}`}
@@ -178,38 +171,6 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
               {webuiPassword ? <span className="luma-mono">{webuiPassword}</span> : null}
             </div>
           </>
-        ) : null}
-        {manualOff ? (
-          <Alert tone="idle">已手动断开连接</Alert>
-        ) : advice && advice.reason ? (
-          <Alert tone={advice.tone === 'idle' ? 'idle' : 'warn'}>
-            {advice.reason}
-            {advice.download ? (
-              <a className="luma-link luma-alert-link" href={status?.downloadPage || DOWNLOAD_PAGE} target="_blank" rel="noreferrer">下载 SnowLuma</a>
-            ) : null}
-          </Alert>
-        ) : null}
-      </div>
-
-      <div className="luma-card">
-        <button className={`luma-toggle${showDetails ? ' open' : ''}`} onClick={() => setShowDetails((prev) => !prev)}>
-          连接详情
-        </button>
-        {showDetails ? (
-          <dl className="luma-rows">
-            <dt>WS</dt>
-            <dd className="luma-mono">{status?.endpoint.wsUrl || '—'}</dd>
-            <dt>HTTP</dt>
-            <dd className="luma-mono">{status?.endpoint.httpUrl || '—'}</dd>
-            <dt>状态</dt>
-            <dd className="luma-mono">{`${status?.state || '—'}${status?.stateDetail ? `（${status.stateDetail}）` : ''}`}</dd>
-            <dt>登录</dt>
-            <dd className="luma-mono">
-              {status?.login ? `${status.login.uin}${status.login.nickname ? `（${status.login.nickname}）` : ''}` : '—'}
-            </dd>
-            <dt>配置</dt>
-            <dd className="luma-mono">{status?.configFile || '—'}</dd>
-          </dl>
         ) : null}
       </div>
 

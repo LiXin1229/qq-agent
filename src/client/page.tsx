@@ -1,5 +1,6 @@
-// Luma · 面板容器：持有页面状态，渲染常驻头部（头像 / 状态 / 总开关）、模块导航和当前模块。
+// Luma · 面板容器：持有页面状态，渲染常驻头部（头像 / SnowLuma 状态）、模块导航和当前模块。
 // 各模块的界面在 panels/ 下，这里只负责取数、保存和路由。
+// 注意：QQ 网关的连接逻辑已移除（等重写），这一层不再有连接状态。
 
 import * as React from 'react'
 
@@ -8,15 +9,12 @@ import {
   callApi,
   checkSnowLumaDir,
   EMPTY_DRAFT,
-  formatClock,
   listSnowLumaProcesses,
   readSnowLumaPassword,
   resetSnowLumaPassword,
   startSnowLuma,
 } from './api'
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
-import { adviceOf, toneDot } from './advice'
-import type { DirCheck } from './advice'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
 import CSS from './styles.css'
@@ -32,6 +30,48 @@ const MODULES: readonly NavItem[] = [
 /** 当前选中的模块。 */
 type ModuleId = 'connect' | 'chat'
 
+/** 输入框里这个目录的即时检查结果（还没保存的新值也能判）。 */
+interface DirCheck {
+  /** 检查的是哪个目录。 */
+  dir: string
+  /** 目录里有没有 index.mjs。 */
+  installed: boolean
+}
+
+/** 头部徽标：一句状态 + 配色。 */
+interface Badge {
+  tone: 'ok' | 'warn' | 'bad' | 'idle'
+  label: string
+}
+
+/**
+ * 把 SnowLuma 的状态翻译成头部徽标（页面里唯一的状态文案出口）。
+ * @param status 宿主状态；还没回来时是 null。
+ * @param dirCheck 输入框目录的即时检查结果。
+ * @param dir 输入框里的目录。
+ * @returns 徽标；状态没回来时给 null。
+ */
+function badgeOf(status: StatusPayload | null, dirCheck: DirCheck | null, dir: string): Badge | null {
+  if (!status) return null
+  const installed = dirCheck && dirCheck.dir === dir ? dirCheck.installed : status.snowluma.installed
+  if (!dir) return { tone: 'idle', label: '未配置' }
+  if (!installed) return { tone: 'bad', label: '没找到 SnowLuma' }
+  if (status.snowluma.running) return { tone: 'ok', label: 'SnowLuma 运行中' }
+  return { tone: 'bad', label: 'SnowLuma 未运行' }
+}
+
+/**
+ * 状态点配色：正常绿、进行中黄、失败红、未配置灰。
+ * @param tone 徽标语气。
+ * @returns 状态点的修饰类名。
+ */
+function toneDot(tone: Badge['tone']): string {
+  if (tone === 'ok') return 'ok'
+  if (tone === 'warn') return 'warn'
+  if (tone === 'bad') return 'err'
+  return ''
+}
+
 /**
  * 面板主体。
  * @returns 头部 + 导航 + 当前模块。
@@ -42,10 +82,6 @@ export function LumaPage(): React.ReactElement {
   /** 已落盘的配置快照，用来判断输入框里有没有还没保存的修改。 */
   const [savedSnapshot, setSavedSnapshot] = React.useState('')
   const [busy, setBusy] = React.useState(false)
-  /** 刚点了「连接」还没等到宿主状态：按钮立即显示「正在连接」的桥接标记。 */
-  const [awaiting, setAwaiting] = React.useState(false)
-  /** 刚点了「断开」：连接卡片要给一句「已手动断开连接」（刷新页面就没了）。 */
-  const [manualOff, setManualOff] = React.useState(false)
   /** 刚点了「启动 SnowLuma」还没等到宿主返回：按钮立即显示「正在启动」。 */
   const [awaitingSnowLuma, setAwaitingSnowLuma] = React.useState(false)
   /** 刚点了「接入机器人号」，还没等到结果。 */
@@ -57,11 +93,8 @@ export function LumaPage(): React.ReactElement {
   /** 点「显示密码」后拿到的控制台密码（空 = 收起）。 */
   const [webuiPassword, setWebuiPassword] = React.useState('')
   const [tab, setTab] = React.useState<ModuleId>('connect')
-  /** 本次页面会话里「最近一次连上」的时刻（0 表示还没连上过）。 */
-  const [connectedAt, setConnectedAt] = React.useState(0)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
-  const previousState = React.useRef('')
   /** 机器人号（头像和标题都要用，提前取出来）。 */
   const botQQ = status?.botQQ || ''
   /** 输入框里的 SnowLuma 目录（已保存的配置可能还是旧值，所以要实时问宿主）。 */
@@ -117,96 +150,59 @@ export function LumaPage(): React.ReactElement {
     return () => window.clearInterval(timer)
   }, [loadConfig, refresh])
 
-  // 每次从「非已连接」进入「已连接」时记下时间；连上了就不再算「手动断开」
-  React.useEffect(() => {
-    const next = status?.state ?? ''
-    if (next === 'connected') {
-      setManualOff(false)
-      if (previousState.current !== 'connected') setConnectedAt(Date.now())
-    }
-    previousState.current = next
-  }, [status?.state])
-
   // 换了机器人号就重新尝试拉头像
   React.useEffect(() => {
     setAvatarBroken(false)
   }, [botQQ])
 
-  /** 输入框内容是否和已保存的配置不一致：不一致时点「连接 / 重新连接」会先保存。 */
+  /** 输入框内容是否和已保存的配置不一致。 */
   const dirty = JSON.stringify(draft) !== savedSnapshot
 
   /**
-   * 连接网关：有未保存的修改就先落盘（宿主发现配置变了会自己按新配置重连），
-   * 否则直接按已保存的配置连一次。
+   * 保存表单里的设置（目录 / 机器人号 / 自动启动）。
    * @returns 无。
    */
-  const connect = async (): Promise<void> => {
+  const save = async (): Promise<void> => {
     setBusy(true)
-    setAwaiting(true)
-    setManualOff(false)
-    if (dirty) {
-      const before = savedSnapshot
-      const saved = await callApi<{ ok: boolean; config?: ConfigDraft }>('/config', {
-        method: 'POST',
-        body: JSON.stringify(draft),
-      })
-      if (saved.config) {
-        setDraft(saved.config)
-        setSavedSnapshot(JSON.stringify(saved.config))
-      }
-      if (!saved.ok) {
-        setAwaiting(false)
-        await refresh()
-        setBusy(false)
-        return
-      }
-      // 配置真的变了：宿主已经按新地址重连，不用再发一次 /connect
-      // 只被规范化掉了（例如多了空格）：宿主不会重连，手动发起
-      if (JSON.stringify(saved.config) === before) {
-        const result = await callApi<{ ok: boolean }>('/connect', { method: 'POST' })
-        if (!result.ok) setAwaiting(false)
-      }
-    } else {
-      const result = await callApi<{ ok: boolean }>('/connect', { method: 'POST' })
-      if (!result.ok) setAwaiting(false)
+    const result = await callApi<{ ok: boolean; config?: ConfigDraft }>('/config', {
+      method: 'POST',
+      body: JSON.stringify(draft),
+    })
+    if (result.config) {
+      setDraft(result.config)
+      setSavedSnapshot(JSON.stringify(result.config))
     }
     await refresh()
-    // 到这里宿主状态已经是 connecting / connected，按钮文字交给轮询接管
-    setAwaiting(false)
     setBusy(false)
   }
 
   /**
-   * 断开网关。
+   * 有未保存的修改就先落盘（宿主那边用的是已保存的目录 / 机器人号）。
    * @returns 无。
    */
-  const disconnect = async (): Promise<void> => {
-    setBusy(true)
-    setAwaiting(false)
-    setManualOff(true)
-    const result = await callApi<{ ok: boolean }>('/disconnect', { method: 'POST' })
-    if (!result.ok) setManualOff(false)
-    await refresh()
-    setBusy(false)
+  const saveIfDirty = async (): Promise<void> => {
+    if (JSON.stringify(draft) !== savedSnapshot) await save()
   }
 
   /**
-   * 启动 SnowLuma：宿主等到网关端口开始监听才返回，按钮这期间显示「正在启动」。
+   * 启动 SnowLuma：宿主等到控制台回话才返回，按钮这期间显示「正在启动」。
    * @returns 无。
    */
   const launchSnowLuma = async (): Promise<void> => {
     setAwaitingSnowLuma(true)
+    await saveIfDirty()
     await startSnowLuma()
     await refresh()
     setAwaitingSnowLuma(false)
   }
 
   /**
-   * 只给机器人号注入 SnowLuma；注入成功后宿主会顺手重连网关。
+   * 只给机器人号注入 SnowLuma。
    * @returns 无。
    */
   const attach = async (): Promise<void> => {
     setAttaching(true)
+    await saveIfDirty()
     await attachSnowLuma()
     await refresh()
     setAttaching(false)
@@ -248,7 +244,7 @@ export function LumaPage(): React.ReactElement {
   }
 
   /**
-   * 改「每次启动 DSH 时自动启动 SnowLuma」：开关立即生效，不跟「连接」按钮一起提交
+   * 改「每次启动 DSH 时自动启动 SnowLuma」：开关立即生效，不跟「保存设置」一起提交
    * （只提交这一个字段，输入框里还没保存的目录不会被顺手写进配置）。
    * @param value 勾选后的值。
    * @returns 无。
@@ -285,16 +281,15 @@ export function LumaPage(): React.ReactElement {
     setDraft((prev) => ({ ...prev, snowluma: { ...prev.snowluma, dir: value } }))
   }
 
-  const advice = status ? adviceOf(status, dirty, dirCheck && dirCheck.dir === dir ? dirCheck : null) : null
-  const connected = status?.state === 'connected'
+  const badge = badgeOf(status, dirCheck, dir)
   /** SnowLuma 是否在运行（「启动」按钮显示「已在运行」）。 */
   const snowlumaRunning = status?.snowluma.running === true
   /** 刚点过「启动」或宿主还在拉起：按钮显示「正在启动」。 */
   const snowlumaStarting = awaitingSnowLuma || status?.snowluma.starting === true
   /** 机器人号的 QQ 头像（纯前端取图，不走宿主接口）。 */
   const avatarUrl = botQQ ? `https://q1.qlogo.cn/g?b=qq&nk=${botQQ}&s=100` : ''
-  /** 头像是谁：有昵称显示昵称，否则显示机器人号。 */
-  const heroName = status?.login?.nickname || (botQQ ? `QQ ${botQQ}` : 'QQ 网关')
+  /** 头像是谁：有机器人号就显示号，否则显示占位名。 */
+  const heroName = botQQ ? `QQ ${botQQ}` : 'QQ 智能体'
 
   return (
     <div className="luma-root">
@@ -311,15 +306,14 @@ export function LumaPage(): React.ReactElement {
           <div className="luma-hero-main">
             <h2>{heroName}</h2>
             <div className="luma-hero-sub">
-              {advice ? (
+              {badge ? (
                 <span className="luma-state">
-                  <i className={`luma-dot ${toneDot(advice.tone)}`} />
-                  {advice.badge}
+                  <i className={`luma-dot ${toneDot(badge.tone)}`} />
+                  {badge.label}
                 </span>
               ) : (
                 <span>正在读取状态…</span>
               )}
-              {connected && connectedAt ? <span>{formatClock(connectedAt)} 连上</span> : null}
             </div>
           </div>
           <div className="luma-hero-side">
@@ -336,17 +330,13 @@ export function LumaPage(): React.ReactElement {
 
           <div className="luma-main">
             {tab === 'chat' ? (
-              <ChatPanel connected={connected} />
+              <ChatPanel snowlumaRunning={snowlumaRunning} />
             ) : (
               <ConnectPanel
                 status={status}
-                advice={advice}
                 draft={draft}
                 dirty={dirty}
                 busy={busy}
-                awaiting={awaiting}
-                manualOff={manualOff}
-                connected={connected}
                 snowlumaRunning={snowlumaRunning}
                 snowlumaStarting={snowlumaStarting}
                 attaching={attaching}
@@ -356,13 +346,12 @@ export function LumaPage(): React.ReactElement {
                 onBotQQ={setBotQQ}
                 onDir={setSnowLumaDir}
                 onAutoStart={(value) => void setAutoStart(value)}
+                onSave={() => void save()}
                 onStartSnowLuma={() => void launchSnowLuma()}
                 onAttach={() => void attach()}
                 onListProcesses={() => void listProcesses()}
                 onShowPassword={() => void togglePassword()}
                 onResetPassword={() => void resetPassword()}
-                onConnect={() => void connect()}
-                onDisconnect={() => void disconnect()}
               />
             )}
           </div>

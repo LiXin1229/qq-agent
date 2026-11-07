@@ -1,5 +1,5 @@
 // Luma · 面板与宿主接口的传输层：fetch、类型、格式化。
-// 不含业务判断：状态语义在 advice.ts，页面状态在 page.tsx。
+// 不含业务判断：页面状态在 page.tsx，界面在 panels/。
 
 /** 宿主半边暴露的接口前缀（与 src/host.ts 的 PREFIX 一致）。 */
 export const API = '/luma/api'
@@ -14,13 +14,6 @@ export interface LogEntry {
   level: string
   area: string
   text: string
-}
-
-/** 登录信息：网关实际登录的号。 */
-export interface LoginInfo {
-  uin: string
-  nickname: string
-  mismatch: boolean
 }
 
 /** SnowLuma 控制台里的一个 QQ 进程。 */
@@ -56,12 +49,7 @@ export interface AttachResult {
 /** /luma/api/status 的响应。 */
 export interface StatusPayload {
   ok: boolean
-  state: string
-  stateDetail: string
   botQQ: string
-  login: LoginInfo | null
-  problem: string
-  endpoint: { httpUrl: string; wsUrl: string; httpTokenSet: boolean; wsTokenSet: boolean; manual: boolean }
   snowluma: {
     dir: string
     installed: boolean
@@ -93,12 +81,10 @@ export interface StatusPayload {
   logs: LogEntry[]
 }
 
-/**
- * 连接配置（面板里可编辑的那几个字段）。
- * 不含 gateway：一键地址一律由宿主从 SnowLuma 配置里读，面板不参与覆盖。
- */
+/** 面板里可编辑的那几个字段。 */
 export interface ConfigDraft {
   botQQ: string
+  userQQ: string
   snowluma: {
     /** SnowLuma 目录。 */
     dir: string
@@ -167,6 +153,7 @@ export function readSnowLumaPassword(): Promise<{ ok: boolean; password: string;
 /** 空配置：接口还没回来时先用它占位。 */
 export const EMPTY_DRAFT: ConfigDraft = {
   botQQ: '',
+  userQQ: '',
   snowluma: { dir: '', autoStart: false },
 }
 

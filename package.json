@@ -17,7 +17,7 @@
     "build:host": "node scripts/build-host.mjs",
     "build:client": "node scripts/build-client.mjs",
     "dev": "node scripts/dev.mjs",
-    "test": "npm run build:host && node --test test/connection.test.mjs",
+    "test": "npm run build:host && node --test test/snowluma.test.mjs",
     "typecheck": "tsc -p tsconfig.node.json --noEmit && tsc -p tsconfig.client.json --noEmit"
   },
   "dsh": {

@@ -125,10 +125,6 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
     return control.save(await readBody(req))
   })
 
-  route('/connect', () => control.connect())
-
-  route('/disconnect', () => control.disconnect())
-
   route('/logs', (req) => control.logs(logLimit(req)))
 
   route('/snowluma/check', (req) => {
