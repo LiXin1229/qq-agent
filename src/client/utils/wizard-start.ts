@@ -1,4 +1,4 @@
-// Luma · 设置向导第三步的纯逻辑：启动按钮能不能点、协议同意是否记住。
+// Luma · 设置向导第 1 步的纯逻辑：启动按钮能不能点、协议同意是否记住。
 // 抽成独立文件是为了脱离 React / 浏览器跑单测（test/wizard.test.mjs）。
 
 /** 协议同意记录的 localStorage key。 */
@@ -51,22 +51,29 @@ export function rememberConsent(storage: ConsentStorage | null): void {
 }
 
 /**
- * 第三步的「下一步」能不能点：SnowLuma 已运行，且用户本人已勾选同意协议。
+ * 第 1 步的「下一步」能不能点：目录可用、SnowLuma 已运行，且用户本人已勾选同意协议。
+ * @param installed 目录是否可用。
  * @param running SnowLuma 是否在运行。
  * @param consented 是否已同意协议。
  * @returns 是否放行。
  */
-export function canLeaveStartStep(running: boolean, consented: boolean): boolean {
-  return running && consented
+export function canLeaveLaunchStep(installed: boolean, running: boolean, consented: boolean): boolean {
+  return installed && running && consented
 }
 
 /**
- * 「启动 SnowLuma」按钮能不能点：目录可用、没在运行、也不在启动中。
+ * 「启动 SnowLuma」按钮能不能点：目录可用、已同意协议、没在运行、也不在启动中。
  * @param installed 目录是否可用。
  * @param running 是否已在运行。
  * @param starting 是否正在启动。
+ * @param consented 是否已同意协议。
  * @returns 是否可点。
  */
-export function canStartSnowLuma(installed: boolean, running: boolean, starting: boolean): boolean {
-  return installed && !running && !starting
+export function canStartSnowLuma(
+  installed: boolean,
+  running: boolean,
+  starting: boolean,
+  consented: boolean,
+): boolean {
+  return installed && consented && !running && !starting
 }

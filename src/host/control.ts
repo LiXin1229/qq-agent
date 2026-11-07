@@ -21,6 +21,8 @@ import type { SnowLumaProcess } from '../onebot/snowluma/webui.js'
 export interface PanelStatus {
   ok: true
   botQQ: string
+  /** 机器人号的昵称（从进程列表里认到的；还没认到就是空串）。 */
+  botNickname: string
   snowluma: {
     dir: string
     installed: boolean
@@ -77,8 +79,10 @@ export interface LumaControl {
   checkDir(dir: string): { ok: true; installed: boolean; reason: string; version: string }
   /** 启动 SnowLuma（面板「启动 SnowLuma」按钮）。 */
   snowlumaStart(): Promise<{ ok: boolean; message: string }>
-  /** 只给机器人号注入 hook（面板「接入机器人号」按钮）。 */
-  snowlumaAttach(): Promise<{ ok: boolean; message: string }>
+  /** 只给机器人号注入 hook（面板「接入机器人号」按钮）。传 pid 时只注入这一个进程。 */
+  snowlumaAttach(pid?: number): Promise<{ ok: boolean; message: string }>
+  /** 撤销注入。 */
+  snowlumaUnload(pid?: number): Promise<{ ok: boolean; message: string }>
   /** 读 QQ 进程列表（面板「看看有哪些 QQ 进程」）。 */
   snowlumaProcesses(): Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }>
   /** 让机器人号给管理员发一条自测消息（向导第 5 步）。 */
@@ -186,6 +190,7 @@ export function createControl(logger: Logger): LumaControl {
     return {
       ok: true,
       botQQ: cfg.botQQ,
+      botNickname: snowluma.botNickname,
       snowluma: {
         dir: cfg.snowluma.dir,
         installed: inst.installed,
@@ -225,12 +230,21 @@ export function createControl(logger: Logger): LumaControl {
 
   /**
    * 面板点「接入机器人号」：只给机器人号注入。
+   * @param pid 指定要注入的进程号（向导逐行注入时传）。
    * @returns 接入结果与一句话说明。
    */
-  async function snowlumaAttach(): Promise<{ ok: boolean; message: string }> {
-    const result = await snowluma.attachBot()
-    if (result.ok) snowluma.clearRejected()
+  async function snowlumaAttach(pid?: number): Promise<{ ok: boolean; message: string }> {
+    const result = await snowluma.attachBot(pid)
     return { ok: result.ok, message: result.message }
+  }
+
+  /**
+   * 撤销某个进程的注入。
+   * @param pid 指定进程号；不传时撤销最近一次注入。
+   * @returns 撤销结果与一句话说明。
+   */
+  async function snowlumaUnload(pid?: number): Promise<{ ok: boolean; message: string }> {
+    return snowluma.unloadLast(pid)
   }
 
   /**
@@ -251,15 +265,19 @@ export function createControl(logger: Logger): LumaControl {
    * @returns 发送结果与一句话说明。
    */
   async function snowlumaTestSend(): Promise<{ ok: boolean; message: string }> {
-    if (!cfg.botQQ) return { ok: false, message: '还没填机器人 QQ 号' }
-    if (!cfg.userQQ) return { ok: false, message: '还没填管理员 QQ 号' }
+    const bot = cfg.botQQ.trim()
+    const owner = cfg.userQQ.trim()
+    if (!/^\d{5,11}$/.test(bot)) return { ok: false, message: '机器人 QQ 号要 5~11 位纯数字' }
+    if (!/^\d{5,11}$/.test(owner)) return { ok: false, message: '管理员 QQ 号要 5~11 位纯数字' }
+    if (bot === owner) return { ok: false, message: '管理员 QQ 号和机器人 QQ 号不能相同' }
     const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
     if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先在第 3 步启动它' }
     const result = await sendPrivateMessage(
       snowlumaEndpoint(),
-      cfg.userQQ,
+      owner,
       '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
+      { log },
     )
     if (result.ok) log.info('自测消息已发到管理员 QQ')
     else log.warn(`自测消息没发出去：${result.message}`)
@@ -310,6 +328,7 @@ export function createControl(logger: Logger): LumaControl {
     },
     snowlumaStart,
     snowlumaAttach,
+    snowlumaUnload,
     snowlumaProcesses,
     snowlumaTestSend,
     snowlumaResetPassword,

@@ -69,12 +69,12 @@ export interface SnowLumaManager {
   start(): Promise<SnowLumaResult>
   /** 读 QQ 进程列表（面板「看看有哪些 QQ 进程」）。 */
   processes(): Promise<SnowLumaProcess[]>
-  /** 只给机器人号注入；别的号不碰。 */
-  attachBot(): Promise<AttachResult>
-  /** 连上之后核对登录的号：不是机器人号就撤销那次注入，并记住这个进程。 */
+  /** 只给机器人号注入；别的号不碰。传 pid 时只注入这一个进程（向导逐行注入用）。 */
+  attachBot(pid?: number): Promise<AttachResult>
+  /** 撤销最近一次（或指定 pid）的注入。 */
+  unloadLast(pid?: number): Promise<SnowLumaResult>
+  /** 连上之后核对登录的号：不是机器人号就撤销那次注入。 */
   confirmLogin(uin: string): Promise<boolean>
-  /** 手动重试时清掉「核对失败过」的记录。 */
-  clearRejected(): void
   /** 最近一次已知的控制台登录结论（只读缓存，不会触发登录）。 */
   loginState(): { ok: boolean; message: string; code: string }
   /** 现在存的控制台密码（面板「显示密码」用，只在本机面板里看得到）。 */
@@ -87,6 +87,8 @@ export interface SnowLumaManager {
   readonly ownsProcess: boolean
   /** 最近一次接入的结论。 */
   readonly lastAttach: AttachResult
+  /** 最近一次从进程列表里认到的机器人号昵称（还没认到就是空串）。 */
+  readonly botNickname: string
   /** 控制台地址（面板「打开控制台」用）。 */
   readonly webuiUrl: string
 }
@@ -142,25 +144,19 @@ export function generatePassword(): string {
  *
  * 有的机器上 SnowLuma 认不出进程登录的号（account: null）。这时如果**只有一个**认不出号的 QQ 进程，
  * 就把它当候选返回并标 `unverified`：注入后必须用 OneBot 的 get_login_info 核对，不是机器人号就撤销。
- * 已经认出是别的号的进程永远不碰；核对失败过的进程（exclude）也不再试。
+ * 已经认出是别的号的进程永远不碰。
  * @param list 控制台给的进程列表。
  * @param botUin 机器人 QQ 号。
- * @param options.exclude 别再试的进程号。
  * @returns 选中的进程与说明。
  */
-export function pickBotProcess(
-  list: readonly SnowLumaProcess[],
-  botUin: string,
-  options: { exclude?: readonly number[] } = {},
-): BotProcessPick {
+export function pickBotProcess(list: readonly SnowLumaProcess[], botUin: string): BotProcessPick {
   const bot = String(botUin || '').trim()
   const all = [...list]
   const mine = all.filter((item) => item.uin === bot)
   if (mine.length > 1) return { proc: null, reason: '有多个进程声称是机器人号，为安全起见不注入' }
   const only = mine[0]
   if (only) return { proc: only, reason: '' }
-  const skip = new Set((options.exclude ?? []).map(Number))
-  const unknown = all.filter((item) => !item.uin && !skip.has(Number(item.pid)))
+  const unknown = all.filter((item) => !item.uin)
   if (unknown.length === 1) {
     const [proc] = unknown
     if (proc) return { proc, reason: '', unverified: true }
@@ -191,8 +187,27 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
   let lastAttach: AttachResult = { at: 0, ok: false, message: '' }
   /** 认不出号、靠事后核对才注入的进程。 */
   let pendingVerify: number | null = null
-  /** 核对发现不是机器人号的进程号：以后不再碰。 */
-  const rejected = new Set<number>()
+  /** 本次由我们注入的那个进程号（切换助理号、撤销注入时用）。 */
+  let lastInjectedPid: number | null = null
+  /** 缓存里的机器人号昵称（/status 是同步拼的，只能读缓存）。 */
+  let botNickname = ''
+  /** 这个昵称对应的是哪个机器人号；换了号就作废旧昵称。 */
+  let botNicknameFor = ''
+
+  /**
+   * 从进程列表里认一遍机器人号的昵称，写进缓存。
+   * @param list SnowLuma 看到的 QQ 进程列表。
+   * @returns 无。
+   */
+  function rememberBotNickname(list: SnowLumaProcess[]): void {
+    const bot = botQQ()
+    if (botNicknameFor !== bot) {
+      botNickname = ''
+      botNicknameFor = bot
+    }
+    const found = list.find((item) => item.uin === bot && item.nickname)
+    if (found) botNickname = found.nickname
+  }
 
   /**
    * 插件启动的那个进程还活着吗。
@@ -371,9 +386,12 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
     },
     start: startOnce,
     processes(): Promise<SnowLumaProcess[]> {
-      return webui.processes()
+      return webui.processes().then((list) => {
+        rememberBotNickname(list)
+        return list
+      })
     },
-    async attachBot(): Promise<AttachResult> {
+    async attachBot(pid?: number): Promise<AttachResult> {
       const bot = botQQ()
       if (!bot) return record(false, '还没填机器人 QQ 号')
       let list: SnowLumaProcess[]
@@ -382,22 +400,90 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       } catch (error) {
         return record(false, `读不到 QQ 进程列表：${(error as Error).message}`)
       }
-      const { proc, reason, unverified } = pickBotProcess(list, bot, { exclude: [...rejected] })
+      let proc: SnowLumaProcess | null = null
+      let reason = ''
+      let unverified = false
+      if (typeof pid === 'number' && pid > 0) {
+        // 向导逐行注入：只认用户点的那一个进程，不再按号重新挑
+        const found = list.find((item) => item.pid === pid)
+        if (!found) return record(false, `进程 ${pid} 已经不在了，刷新列表再试`)
+        if (!found.uin) return record(false, '这个进程认不出登录的号；先登录助理号，等 SnowLuma 识别后再试')
+        if (found.uin !== bot) return record(false, `这个进程登录的是 ${found.uin}，不是助理号 ${bot}`)
+        proc = found
+      } else {
+        const pick = pickBotProcess(list, bot)
+        proc = pick.proc
+        reason = pick.reason
+        unverified = pick.unverified === true
+      }
       if (!proc) return record(false, reason)
-      if (unverified) pendingVerify = proc.pid
+      rememberBotNickname([proc])
+      // 同一时间只保留一个注入：注入前先撤销除目标进程外所有已注入的进程
+      const stale = new Set<number>()
+      for (const item of list) {
+        if ((item.injected || item.connected) && item.pid !== proc.pid) stale.add(item.pid)
+      }
+      for (const oldPid of stale) {
+        try {
+          const undone = await webui.unload(oldPid)
+          if (!undone.ok) {
+            return record(
+              false,
+              `切换助理号失败：撤销 pid ${oldPid} 的注入没成功（${undone.message}），本次没有注入新号`,
+            )
+          }
+          if (pendingVerify === oldPid) pendingVerify = null
+          if (lastInjectedPid === oldPid) lastInjectedPid = null
+          log.info(`切换助理号：已撤销 pid ${oldPid} 的注入`)
+        } catch (error) {
+          return record(
+            false,
+            `切换助理号失败：撤销 pid ${oldPid} 的注入出错（${(error as Error).message}），本次没有注入新号`,
+          )
+        }
+      }
+      pendingVerify = unverified ? proc.pid : null
       const note = unverified ? '（SnowLuma 没报账号，连上后会核对是不是机器人号，不是就立刻断开）' : ''
       if (proc.injected && proc.connected) {
+        lastInjectedPid = proc.pid
         lastAttach = { at: Date.now(), ok: true, message: `机器人号（pid ${proc.pid}）已接入${note}` }
         return lastAttach
       }
       try {
         const result = await webui.load(proc.pid)
-        return record(
-          result.ok,
-          result.ok ? `已给 QQ 进程（pid ${proc.pid}）注入${note}` : `注入失败：${result.message}`,
-        )
+        if (result.ok) lastInjectedPid = proc.pid
+        else pendingVerify = null
+        return record(result.ok, result.ok ? `已接入 QQ 进程（pid ${proc.pid}）${note}` : `注入失败：${result.message}`)
       } catch (error) {
+        pendingVerify = null
         return record(false, `注入失败：${(error as Error).message}`)
+      }
+    },
+    async unloadLast(pid?: number): Promise<SnowLumaResult> {
+      let target = typeof pid === 'number' && pid > 0 ? pid : lastInjectedPid
+      if (!target) {
+        // 没有本次记录（比如是上次会话注入的）：按机器人号找那个已注入的进程
+        try {
+          const list = await webui.processes()
+          const bot = botQQ()
+          const found = list.find((item) => item.uin === bot && (item.injected || item.connected))
+          target = found?.pid ?? 0
+        } catch (error) {
+          return { ok: false, message: `读不到 QQ 进程列表：${(error as Error).message}` }
+        }
+      }
+      if (!target) return { ok: false, message: '没有可撤销的注入：先在第 3 步接入助理号' }
+      try {
+        const result = await webui.unload(target)
+        if (result.ok) {
+          pendingVerify = null
+          if (lastInjectedPid === target) lastInjectedPid = null
+          lastAttach = { at: Date.now(), ok: false, message: `已撤销 pid ${target} 的注入` }
+          log.info(lastAttach.message)
+        }
+        return result
+      } catch (error) {
+        return { ok: false, message: `撤销注入失败：${(error as Error).message}` }
       }
     },
     async confirmLogin(uin: string): Promise<boolean> {
@@ -414,7 +500,7 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       pendingVerify = null
       let undone = false
       if (pend !== null) {
-        rejected.add(pend)
+        if (lastInjectedPid === pend) lastInjectedPid = null
         try {
           undone = (await webui.unload(pend)).ok
         } catch (error) {
@@ -423,9 +509,6 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       }
       const tail = pend === null ? '' : undone ? '，并撤销了注入' : `；pid ${pend} 的注入撤不掉，重启那个 QQ 就没了`
       return record(false, `连上的是 ${uin || '未知号'}，不是机器人号 ${bot}，已断开不用${tail}`).ok
-    },
-    clearRejected(): void {
-      rejected.clear()
     },
     loginState(): { ok: boolean; message: string; code: string } {
       return webui.loginState()
@@ -478,6 +561,9 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
     },
     get lastAttach(): AttachResult {
       return lastAttach
+    },
+    get botNickname(): string {
+      return botNickname
     },
     get webuiUrl(): string {
       return `${webui.base()}/`

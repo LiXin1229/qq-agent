@@ -68,6 +68,17 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   }
 
   /**
+   * 从请求体里取进程号；没给或不是正整数就返回 undefined。
+   * @param body 解析后的请求体。
+   * @returns 合法的 pid 或 undefined。
+   */
+  function pidOf(body: unknown): number | undefined {
+    const src = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+    const value = typeof src.pid === 'number' ? src.pid : Number(src.pid)
+    return Number.isInteger(value) && value > 0 ? value : undefined
+  }
+
+  /**
    * 执行处理函数并把结果写成 JSON；异常也包成 200 + ok:false（面板统一处理）。
    * @param res 响应对象。
    * @param handler 处理函数。
@@ -139,7 +150,8 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
 
   route('/snowluma/start', () => control.snowlumaStart())
 
-  route('/snowluma/attach', () => control.snowlumaAttach())
+  route('/snowluma/attach', async (req) => control.snowlumaAttach(pidOf(await readBody(req))))
+  route('/snowluma/unload', async (req) => control.snowlumaUnload(pidOf(await readBody(req))))
 
   route('/snowluma/processes', () => control.snowlumaProcesses())
 

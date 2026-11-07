@@ -50,6 +50,8 @@ export interface AttachResult {
 export interface StatusPayload {
   ok: boolean
   botQQ: string
+  /** 机器人号的昵称（宿主从进程列表里认到的；还没认到就是空串）。 */
+  botNickname: string
   snowluma: {
     dir: string
     installed: boolean
@@ -123,10 +125,26 @@ export function startSnowLuma(): Promise<{ ok: boolean; message: string }> {
 
 /**
  * 只给机器人号注入 SnowLuma（别的号不碰）。注入成功后宿主会顺手重连网关。
+ * @param pid 指定要注入的 QQ 进程号（向导逐行注入时传；不传则由宿主按机器人号挑）。
  * @returns 接入结果与一句话说明。
  */
-export function attachSnowLuma(): Promise<{ ok: boolean; message: string }> {
-  return callApi<{ ok: boolean; message: string }>('/snowluma/attach', { method: 'POST' })
+export function attachSnowLuma(pid?: number): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/snowluma/attach', {
+    method: 'POST',
+    body: JSON.stringify(pid ? { pid } : {}),
+  })
+}
+
+/**
+ * 撤销某个进程的注入。
+ * @param pid 指定进程号；不传时撤销最近一次注入。
+ * @returns 撤销结果与一句话说明。
+ */
+export function unloadSnowLuma(pid?: number): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/snowluma/unload', {
+    method: 'POST',
+    body: JSON.stringify(pid ? { pid } : {}),
+  })
 }
 
 /**

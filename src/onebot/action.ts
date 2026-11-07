@@ -3,6 +3,7 @@
 // 这里不建 WebSocket 连接（事件订阅还没重写），只做「调一次动作、看返回值」这一件事。
 // 地址与 token 来自 SnowLuma 的配置（见 snowluma/detect.ts 的 readOneBotEndpoint）。
 
+import type { LogSink } from '../core/logger.js'
 import type { OneBotEndpoint } from './types.js'
 
 /** 一次动作调用的结果：给面板的一句话。 */
@@ -56,18 +57,31 @@ function failText(json: Record<string, unknown>): string {
 }
 
 /**
+ * 把原始错误拼成一行可读文本：带错误类型、消息和 cause（fetch 的真实原因藏在 cause 里）。
+ * @param error catch 到的任意值。
+ * @returns 一行说明。
+ */
+function errorDetail(error: unknown): string {
+  if (!(error instanceof Error)) return String(error)
+  const cause = (error as { cause?: unknown }).cause
+  const causeText = cause instanceof Error ? cause.message : cause ? String(cause) : ''
+  return causeText ? `${error.name}: ${error.message}（原因：${causeText}）` : `${error.name}: ${error.message}`
+}
+
+/**
  * 用机器人号给某个 QQ 发一条私聊消息。
  * @param endpoint 网关地址（没有 httpUrl 时直接返回失败）。
  * @param userId 接收者的 QQ 号。
  * @param message 消息正文（纯文本）。
  * @param options.timeoutMs 超时（默认 5 秒）。
+ * @param options.log 日志出口（传了就把连不上的原始错误记进去）。
  * @returns 发送结果与一句话说明。
  */
 export async function sendPrivateMessage(
   endpoint: OneBotEndpoint,
   userId: string,
   message: string,
-  options: { timeoutMs?: number } = {},
+  options: { timeoutMs?: number; log?: LogSink } = {},
 ): Promise<ActionResult> {
   if (!endpoint.httpUrl) {
     return { ok: false, message: 'SnowLuma 配置里没读到 OneBot HTTP 地址：在 SnowLuma 控制台里给它开一个 HTTP 服务' }
@@ -84,6 +98,8 @@ export async function sendPrivateMessage(
       options.timeoutMs ?? 5000,
     )
   } catch (error) {
+    // 面板只显示一句话，这里把原始错误（含 fetch 的 cause）进日志，方便排障
+    options.log?.error(`send_private_msg 请求失败：${errorDetail(error)}`)
     return { ok: false, message: `没连上 QQ 网关：${(error as Error).message}` }
   }
 

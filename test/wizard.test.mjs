@@ -1,4 +1,4 @@
-// 设置向导第一步（QQ 号）/ 第二步（QQ 网关）的单测：只测纯逻辑，不碰 React / 浏览器。
+// 设置向导第 1 步（启动 SnowLuma）/ 第 2 步（接入助手 QQ 号）/ 第 3 步（完成）的单测：只测纯逻辑，不碰 React / 浏览器。
 //
 // 跑法：npm test
 // 源码是 TypeScript，这里先用 esbuild 打包成临时 ESM 再 import，
@@ -39,8 +39,8 @@ async function loadUtil(name) {
 
 const { checkQQ } = await loadUtil('wizard-validate')
 const { describeGatewayCheck, isGatewayInstalled } = await loadUtil('wizard-gateway')
-const { canLeaveStartStep, canStartSnowLuma, readConsent, rememberConsent } = await loadUtil('wizard-start')
-const { canOperateAttachStep, describeProcess, isBotProcess } = await loadUtil('wizard-attach')
+const { canLeaveLaunchStep, canStartSnowLuma, readConsent, rememberConsent } = await loadUtil('wizard-start')
+const { canInjectProcess, describeProcess, isBotProcess, isKnownQQ } = await loadUtil('wizard-attach')
 
 test('两个合法且不同的号：可以进下一步', () => {
   assert.deepEqual(checkQQ('123456789', '987654321'), {
@@ -102,9 +102,9 @@ test('前导 0 仍然算合法数字', () => {
   assert.equal(checkQQ('00001', '00002').ok, true)
 })
 
-// ---------- 第二步：接 QQ 网关 ----------
+// ---------- 第 1 步：目录 ----------
 
-test('目录检查通过且是当前目录：第二步放行', () => {
+test('目录检查通过且是当前目录：第 1 步放行', () => {
   const check = { dir: 'C:\\Aurabot\\snowluma', installed: true, reason: '', version: '1.2.3' }
   assert.equal(isGatewayInstalled(check.dir, check, false), true)
 })
@@ -160,7 +160,7 @@ test('空目录：检查结果直接提示先填目录', () => {
   assert.deepEqual(describeGatewayCheck('', check), { tone: 'err', text: '先填 SnowLuma 目录' })
 })
 
-// ---------- 第三步：启动并同意协议 ----------
+// ---------- 第 1 步：协议同意 ----------
 
 /**
  * 建一个最小的假 localStorage。
@@ -178,18 +178,19 @@ function fakeStorage(initial = {}) {
   }
 }
 
-test('已启动且已同意：第三步才能进下一步', () => {
-  assert.equal(canLeaveStartStep(true, true), true)
-  assert.equal(canLeaveStartStep(true, false), false)
-  assert.equal(canLeaveStartStep(false, true), false)
-  assert.equal(canLeaveStartStep(false, false), false)
+test('目录可用、已启动且已同意：第 1 步才能进下一步', () => {
+  assert.equal(canLeaveLaunchStep(true, true, true), true)
+  assert.equal(canLeaveLaunchStep(true, true, false), false)
+  assert.equal(canLeaveLaunchStep(true, false, true), false)
+  assert.equal(canLeaveLaunchStep(false, true, true), false)
 })
 
-test('启动按钮：已安装、未运行、不在启动中才可点', () => {
-  assert.equal(canStartSnowLuma(true, false, false), true)
-  assert.equal(canStartSnowLuma(false, false, false), false)
-  assert.equal(canStartSnowLuma(true, true, false), false)
-  assert.equal(canStartSnowLuma(true, false, true), false)
+test('启动按钮：目录可用、已同意、未运行、不在启动中才可点', () => {
+  assert.equal(canStartSnowLuma(true, false, false, true), true)
+  assert.equal(canStartSnowLuma(true, false, false, false), false)
+  assert.equal(canStartSnowLuma(false, false, false, true), false)
+  assert.equal(canStartSnowLuma(true, true, false, true), false)
+  assert.equal(canStartSnowLuma(true, false, true, true), false)
 })
 
 test('协议同意：只认记录过的 1', () => {
@@ -226,7 +227,7 @@ test('记住协议同意：写入失败不抛错', () => {
   assert.doesNotThrow(() => rememberConsent(broken))
 })
 
-// ---------- 第四步：连上机器人号 ----------
+// ---------- 第 2 步：接入助手 QQ 号 ----------
 
 test('只有 uin 等于机器人号才算机器人进程', () => {
   assert.equal(isBotProcess({ uin: '123456789' }, '123456789'), true)
@@ -236,34 +237,52 @@ test('只有 uin 等于机器人号才算机器人进程', () => {
   assert.equal(isBotProcess({ uin: '   ' }, '   '), false)
 })
 
-test('机器人号进程：整行标注「机器人号」', () => {
+test('助理号进程：整行显示 pid / 进程 / 号（昵称）', () => {
   const line = describeProcess(
     { pid: 1234, name: 'QQ.exe', uin: '123456789', nickname: '小鱼', error: '' },
     '123456789',
   )
-  assert.deepEqual(line, { bot: true, text: 'pid 1234 · QQ.exe · 123456789（小鱼） · 机器人号' })
+  assert.deepEqual(line, { bot: true, text: 'pid 1234 · QQ.exe · 123456789（小鱼）' })
 })
 
-test('别的号进程：整行标注「不会碰」', () => {
+test('别的号进程：整行不额外标注', () => {
   const line = describeProcess(
     { pid: 5678, name: 'QQ.exe', uin: '987654321', nickname: '', error: '' },
     '123456789',
   )
-  assert.deepEqual(line, { bot: false, text: 'pid 5678 · QQ.exe · 987654321 · 不会碰' })
+  assert.deepEqual(line, { bot: false, text: 'pid 5678 · QQ.exe · 987654321' })
+})
+
+test('还没选助理号：不把其他进程标成管理员号', () => {
+  const line = describeProcess(
+    { pid: 5678, name: 'QQ.exe', uin: '987654321', nickname: '', error: '' },
+    '',
+  )
+  assert.deepEqual(line, { bot: false, text: 'pid 5678 · QQ.exe · 987654321' })
 })
 
 test('认不出号的进程：不标注会碰 / 不会碰', () => {
   const line = describeProcess({ pid: 9, name: '', uin: '', nickname: '', error: '' }, '123456789')
-  assert.deepEqual(line, { bot: false, text: 'pid 9 · QQ · 认不出登录的号' })
+  assert.deepEqual(line, { bot: false, text: 'pid 9 · QQ · 未登录的QQ号' })
 })
 
 test('进程行的错误信息附在最后', () => {
   const line = describeProcess({ pid: 9, name: 'QQ.exe', uin: '', nickname: '', error: '读取失败' }, '123456789')
-  assert.equal(line.text, 'pid 9 · QQ.exe · 认不出登录的号 · 读取失败')
+  assert.equal(line.text, 'pid 9 · QQ.exe · 未登录的QQ号 · 读取失败')
 })
 
-test('接入 / 查看进程按钮：已运行且不在操作中才可点', () => {
-  assert.equal(canOperateAttachStep(true, false), true)
-  assert.equal(canOperateAttachStep(false, false), false)
-  assert.equal(canOperateAttachStep(true, true), false)
+test('只有 5~11 位纯数字的 uin 才能设为助理号', () => {
+  assert.equal(isKnownQQ('12345'), true)
+  assert.equal(isKnownQQ('12345678901'), true)
+  assert.equal(isKnownQQ('1234'), false)
+  assert.equal(isKnownQQ('123456789012'), false)
+  assert.equal(isKnownQQ(''), false)
+  assert.equal(isKnownQQ('0'), false)
+})
+
+test('注入按钮：已运行、不在操作中且 uin 可识别才可点', () => {
+  assert.equal(canInjectProcess({ uin: '123456789' }, true, false), true)
+  assert.equal(canInjectProcess({ uin: '' }, true, false), false)
+  assert.equal(canInjectProcess({ uin: '123456789' }, false, false), false)
+  assert.equal(canInjectProcess({ uin: '123456789' }, true, true), false)
 })

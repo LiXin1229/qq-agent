@@ -290,7 +290,8 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
         .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
         .map((item) => {
           const account = (item.account && typeof item.account === 'object' ? item.account : {}) as Record<string, unknown>
-          const uin = account.uin ?? item.uin ?? ''
+          // SnowLuma 认不出号时可能给 null / '' / '0'：统一按空串处理，别当成真实账号
+          const rawUin = String(account.uin ?? item.uin ?? '').trim()
           return {
             pid: Number(item.pid) || 0,
             name: typeof item.name === 'string' ? item.name : '',
@@ -299,7 +300,7 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
             loggedIn: item.loggedIn === true,
             status: typeof item.status === 'string' ? item.status : '',
             error: typeof item.error === 'string' ? item.error : '',
-            uin: uin === 0 ? '' : String(uin ?? '').trim(),
+            uin: rawUin === '0' ? '' : rawUin,
             nickname: typeof account.nickname === 'string' ? account.nickname : '',
           }
         })

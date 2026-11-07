@@ -44,12 +44,13 @@ async function waitFor(probe, timeoutMs = 6000) {
 
 /**
  * 起一个假 SnowLuma 控制台：登录换 token、进程列表、注入 / 撤销注入。
- * @param {{ processes?: object[], password?: string }} options 进程列表与控制台密码。
+ * @param {{ processes?: object[], password?: string, failUnload?: number[] }} options 进程列表、控制台密码与撤销会失败的 pid。
  * @returns {Promise<{ port: number, state: { loaded: number[], unloaded: number[] }, close: () => void }>}
  */
 async function startFakeWebui(options = {}) {
   const password = options.password ?? WEBUI_PASSWORD
   const processes = options.processes ?? []
+  const failUnload = new Set(options.failUnload ?? [])
   const state = { loaded: [], unloaded: [], logins: 0 }
   const server = http.createServer((req, res) => {
     let body = ''
@@ -87,7 +88,12 @@ async function startFakeWebui(options = {}) {
       }
       const unload = /^\/api\/processes\/(\d+)\/unload$/.exec(path)
       if (unload) {
-        state.unloaded.push(Number(unload[1]))
+        const pid = Number(unload[1])
+        if (failUnload.has(pid)) {
+          res.end(JSON.stringify({ success: false, message: '撤销失败' }))
+          return
+        }
+        state.unloaded.push(pid)
         res.end(JSON.stringify({ success: true }))
         return
       }
@@ -272,6 +278,53 @@ test('接入只给机器人号注入，主人的主号不碰', async () => {
     assert.equal(list.ok, true)
     assert.equal(list.list.length, 3)
     assert.equal(list.list.find((item) => item.pid === 22).uin, BOT_UIN)
+  } finally {
+    host.dispose()
+    webui.close()
+  }
+})
+
+test('切到另一个助理号：先撤销旧注入，再注入新号', async () => {
+  const webui = await startFakeWebui({
+    processes: [
+      { pid: 51, name: 'QQ.exe', injected: true, connected: true, loggedIn: true, account: { uin: '30003', nickname: '旧助理' } },
+      { pid: 52, name: 'QQ.exe', injected: false, connected: false, loggedIn: true, account: { uin: BOT_UIN, nickname: '新助理' } },
+    ],
+  })
+  useDataDir({
+    botQQ: BOT_UIN,
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: WEBUI_PASSWORD },
+  })
+  const host = await mountHost()
+  try {
+    const result = await call(host.routes, '/luma/api/snowluma/attach', { method: 'POST', body: { pid: 52 } })
+    assert.equal(result.ok, true, result.message)
+    assert.deepEqual(webui.state.unloaded, [51], '应该先撤销旧助理号的注入')
+    assert.deepEqual(webui.state.loaded, [52], '再注入新助理号')
+  } finally {
+    host.dispose()
+    webui.close()
+  }
+})
+
+test('切换时撤销旧注入失败：中止本次注入', async () => {
+  const webui = await startFakeWebui({
+    failUnload: [51],
+    processes: [
+      { pid: 51, name: 'QQ.exe', injected: true, connected: true, loggedIn: true, account: { uin: '30003', nickname: '旧助理' } },
+      { pid: 52, name: 'QQ.exe', injected: false, connected: false, loggedIn: true, account: { uin: BOT_UIN, nickname: '新助理' } },
+    ],
+  })
+  useDataDir({
+    botQQ: BOT_UIN,
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: WEBUI_PASSWORD },
+  })
+  const host = await mountHost()
+  try {
+    const result = await call(host.routes, '/luma/api/snowluma/attach', { method: 'POST', body: { pid: 52 } })
+    assert.equal(result.ok, false)
+    assert.match(result.message, /撤销 pid 51/)
+    assert.deepEqual(webui.state.loaded, [], '撤销失败时不能再注入新号')
   } finally {
     host.dispose()
     webui.close()

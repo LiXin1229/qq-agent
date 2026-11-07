@@ -20,6 +20,21 @@ export function ChatGlyph({ size }: { size: number }): React.ReactElement {
 }
 
 /**
+ * 返回图标：向左的箭头，颜色沿用 currentColor。
+ * @param props.size 边长，默认 14px。
+ * @returns 装饰性 SVG。
+ */
+export function BackGlyph({ size = 14 }: { size?: number }): React.ReactElement {
+  return (
+    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
+      strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+      <path d="M19 12H5" />
+      <path d="m11 6-6 6 6 6" />
+    </svg>
+  )
+}
+
+/**
  * 警示图标：三角感叹号，颜色由父级 CSS 控制。
  * @param props.size 边长，默认 14px。
  * @returns 装饰性 SVG。

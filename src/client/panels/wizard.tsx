@@ -1,4 +1,4 @@
-// Luma · 「设置向导」模块页：五步走完首次配置。
+// Luma · 「设置向导」模块页：四步走完首次配置。
 // 这一层只排布界面与交互（步骤推进、输入校验、进度记忆），
 // 配置与宿主动作都由 page.tsx 通过 props 提供，不在这里直接发请求。
 
@@ -6,27 +6,27 @@ import * as React from 'react'
 
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
 import { DOWNLOAD_PAGE, checkSnowLumaDir, formatClock } from '../api'
-import { Alert } from '../ui'
+import { Alert, BackGlyph } from '../ui'
 import { HelpTip } from '../components/help-tip'
 import { checkQQ } from '../utils/wizard-validate'
 import type { GatewayDirCheck } from '../utils/wizard-gateway'
 import { describeGatewayCheck, isGatewayInstalled } from '../utils/wizard-gateway'
 import {
-  canLeaveStartStep,
+  canLeaveLaunchStep,
   canStartSnowLuma,
   getConsentStorage,
   readConsent,
   rememberConsent,
 } from '../utils/wizard-start'
-import { canOperateAttachStep, describeProcess } from '../utils/wizard-attach'
+import { canInjectProcess, describeProcess, isKnownQQ } from '../utils/wizard-attach'
 // 解压后的目录长什么样：气泡里的缩略图，点开看大图。
 import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 
-/** 五个步骤的标题，顺序就是向导的推进顺序。 */
-const STEPS = ['填写 QQ 号', '接入 QQ 网关', '启动并同意协议', '接入助手 QQ 号', '完成'] as const
+/** 三个步骤的标题，顺序就是向导的推进顺序。 */
+const STEPS = ['启动 SnowLuma', '接入助手 QQ 号', '完成'] as const
 
 /** 当前步骤存在这里：刷新页面后回到同一步。 */
-const STEP_KEY = 'luma.wizard.step'
+const STEP_KEY = 'luma.wizard.step.v3'
 
 /** 正在进行的操作：用来禁用按钮并显示进行中的文字。 */
 type Pending = '' | 'save' | 'check' | 'start' | 'password' | 'attach' | 'processes' | 'test'
@@ -43,9 +43,7 @@ export interface WizardPanelProps {
   status: StatusPayload | null
   /** 表单当前内容。 */
   draft: ConfigDraft
-  /** 改机器人号。 */
-  onBotQQ: (value: string) => void
-  /** 改主人号。 */
+  /** 改管理员号。 */
   onOwnerQQ: (value: string) => void
   /** 改 SnowLuma 目录。 */
   onDir: (value: string) => void
@@ -53,8 +51,10 @@ export interface WizardPanelProps {
   onSave: () => Promise<boolean>
   /** 后台启动 SnowLuma。 */
   onStartSnowLuma: () => Promise<{ ok: boolean; message: string }>
-  /** 只给机器人号注入。 */
-  onAttach: () => Promise<{ ok: boolean; message: string }>
+  /** 把某一行的 uin 存成助理号，并只注入这个进程。 */
+  onAttachProcess: (pid: number, uin: string) => Promise<{ ok: boolean; message: string }>
+  /** 撤销某个进程的注入。 */
+  onUnload: (pid?: number) => Promise<{ ok: boolean; message: string }>
   /** 读 SnowLuma 看到的 QQ 进程列表。 */
   onListProcesses: () => Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }>
   /** 让机器人号给管理员发一条自测消息。 */
@@ -93,7 +93,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [agreed, setAgreed] = React.useState(false)
   /** 点「显示密码」后拿到的控制台密码（空 = 收起）。 */
   const [password, setPassword] = React.useState('')
-  /** 点「看看有哪些 QQ 进程」后的列表；null = 还没点过。 */
+  /** 进程列表；null = 还没读过。 */
   const [processes, setProcesses] = React.useState<SnowLumaProcess[] | null>(null)
   /** 进程列表旁边的一句话（出错原因 / 空列表提示）。 */
   const [processNote, setProcessNote] = React.useState('')
@@ -103,9 +103,13 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [guideOpen, setGuideOpen] = React.useState(false)
   /** 是否点过下载页链接：点过就把「下载 SnowLuma」这一步标为完成。 */
   const [downloaded, setDownloaded] = React.useState(false)
+  /** 自测消息是否发送成功：成功后把「自测」这一步标为完成。 */
+  const [testOk, setTestOk] = React.useState(false)
   const [pending, setPending] = React.useState<Pending>('')
   const [toast, setToast] = React.useState<Toast | null>(null)
   const toastTimer = React.useRef<number | null>(null)
+  /** 进入第 2 步时只自动读一次进程列表，避免每次渲染都请求。 */
+  const autoLoaded = React.useRef(false)
 
   /**
    * 弹一条底部提示，3.2 秒后自动收起。
@@ -114,6 +118,8 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
    * @returns 无。
    */
   const showToast = (text: string, err = false): void => {
+    // 空文本没有内容可显示，直接忽略，避免弹出空白提示条
+    if (!text) return
     setToast({ text, err })
     if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
     toastTimer.current = window.setTimeout(() => setToast(null), 3200)
@@ -131,7 +137,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const botQQ = props.draft.botQQ.trim()
   const ownerQQ = props.draft.userQQ.trim()
   const dir = props.draft.snowluma.dir.trim()
-  /** 第 1 步的校验结果：两个号都合法且不相同才放行。 */
+  /** 最后一步的校验结果：管理员号必填、5~11 位、且不能和助理号相同。 */
   const qqCheck = checkQQ(props.draft.botQQ, props.draft.userQQ)
   /** 目录能不能用：优先用刚检查的结果，其次用宿主已保存的状态。 */
   const installed = isGatewayInstalled(dir, dirCheck, sl?.installed === true)
@@ -139,21 +145,12 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const dirHint = describeGatewayCheck(dir, dirCheck)
   const running = sl?.running === true
   const attach = sl?.attach
-  /** 机器人号是否已接入并核对通过（内核还没暴露 onebot 状态，先用最近一次接入结论）。 */
+  /** 助理号是否已接入并核对通过（内核还没暴露 onebot 状态，先用最近一次接入结论）。 */
   const verified = attach?.ok === true
   const downloadPage = props.status?.downloadPage || DOWNLOAD_PAGE
 
   /** 当前步骤能不能点「下一步」：由前一阶段的真实状态决定，不能跳步。 */
-  const canNext =
-    step === 0
-      ? qqCheck.ok
-      : step === 1
-        ? installed
-        : step === 2
-          ? canLeaveStartStep(running, consented)
-          : step === 3
-            ? verified
-            : true
+  const canNext = step === 0 ? canLeaveLaunchStep(installed, running, consented) : step === 1 ? verified : true
 
   /**
    * 跳到某一步并记进 localStorage（只允许往回跳，往前只能走「下一步」）。
@@ -171,7 +168,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 第 2 步点「检查」：即时校验目录，通过就顺手保存配置。
+   * 第 1 步点「检查」：即时校验目录，通过就顺手保存配置。
    * @returns 无。
    */
   const doCheck = async (): Promise<void> => {
@@ -196,11 +193,21 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 第 3 步点「启动 SnowLuma」：后台拉起进程。
+   * 第 1 步点「启动 SnowLuma」：先把目录写进配置，保存失败就停下，再后台拉起进程。
    * @returns 无。
    */
   const doStart = async (): Promise<void> => {
+    if (!consented) {
+      showToast('先勾选并同意上面的协议', true)
+      return
+    }
     setPending('start')
+    const saved = await props.onSave()
+    if (!saved) {
+      setPending('')
+      showToast('保存配置失败，先停在这一步', true)
+      return
+    }
     const result = await props.onStartSnowLuma()
     props.onRefresh()
     setPending('')
@@ -240,30 +247,18 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 用户勾选协议后点「同意」：记到本地，下一步才放行。
+   * 用户勾选协议复选框：立刻记到本地，下一步才放行。
    * @returns 无。
    */
   const doConsent = (): void => {
-    if (!agreed) return
+    setAgreed(true)
     setConsented(true)
     rememberConsent(getConsentStorage())
-    showToast('已记录同意')
+    showToast('已记录协议')
   }
 
   /**
-   * 第 4 步点「接入机器人号」：只给机器人号注入。
-   * @returns 无。
-   */
-  const doAttach = async (): Promise<void> => {
-    setPending('attach')
-    const result = await props.onAttach()
-    props.onRefresh()
-    setPending('')
-    showToast(result.message, !result.ok)
-  }
-
-  /**
-   * 读 SnowLuma 现在能看到哪些 QQ 进程（只读，不注入）。
+   * 刷新 QQ 进程列表（只读，不注入）。
    * @returns 无。
    */
   const doListProcesses = async (): Promise<void> => {
@@ -276,48 +271,99 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 「测试连接」：刷新状态，按最近一次接入结论给一句话。
+   * 点某一行的「设为助理号并注入」：存号 + 只注入这个进程，然后刷新列表。
+   * @param proc 用户点的那一行。
    * @returns 无。
    */
-  const doTest = (): void => {
+  const doInject = async (proc: SnowLumaProcess): Promise<void> => {
+    if (!isKnownQQ(proc.uin)) {
+      showToast('这个进程认不出登录的号，先登录助理号并刷新列表', true)
+      return
+    }
+    setPending('attach')
+    const result = await props.onAttachProcess(proc.pid, proc.uin)
+    const list = await props.onListProcesses()
+    setProcesses(list.list ?? [])
+    setProcessNote(list.message || '')
     props.onRefresh()
-    showToast(verified ? '连接正常' : '还没接上，先点「接入机器人号」', !verified)
+    setPending('')
+    showToast(result.message, !result.ok)
   }
 
   /**
-   * 第 5 步的自测消息：让机器人号给管理员发一条，结果用底部提示反馈。
+   * 点某一行的「取消接入」：撤销这个进程的注入，并清空当前的助理号。
+   * @param proc 用户点的那一行。
+   * @returns 无。
+   */
+  const doCancelInject = async (proc: SnowLumaProcess): Promise<void> => {
+    setPending('attach')
+    const result = await props.onUnload(proc.pid)
+    const list = await props.onListProcesses()
+    setProcesses(list.list ?? [])
+    setProcessNote(list.message || '')
+    props.onRefresh()
+    setPending('')
+    showToast(result.message, !result.ok)
+  }
+
+  /**
+   * 最后一步发现助理号填成了管理员号：撤销注入，清空助理号并回第 2 步重选。
+   * @returns 无。
+   */
+  const doRollback = async (): Promise<void> => {
+    setPending('save')
+    const result = await props.onUnload()
+    props.onRefresh()
+    setPending('')
+    if (!result.ok) {
+      showToast(result.message, true)
+      return
+    }
+    autoLoaded.current = false
+    setProcesses(null)
+    setProcessNote('')
+    showToast('已撤销注入，重新选择助理号')
+    go(1)
+  }
+
+  /**
+   * 最后一步的自测消息：让机器人号给管理员发一条，结果用底部提示反馈。
    * @returns 无。
    */
   const doTestSend = async (): Promise<void> => {
+    if (!qqCheck.ok) {
+      showToast(qqCheck.same ? '管理员号和助理号不能相同' : '管理员号要 5~11 位纯数字', true)
+      return
+    }
     setPending('test')
     const result = await props.onTestSend()
     setPending('')
+    setTestOk(result.ok)
     showToast(result.message || (result.ok ? '自测消息已发出' : '自测消息没发出去'), !result.ok)
   }
 
   /**
-   * 点「下一步」：第 1、2 步先保存配置，保存失败就停在原地。
+   * 点「下一步」：目录检查和启动前都已经保存过配置，这里只推进步骤。
    * @returns 无。
    */
   const next = async (): Promise<void> => {
-    if (step === 0 || step === 1) {
-      setPending('save')
-      const saved = await props.onSave()
-      setPending('')
-      if (!saved) {
-        showToast('保存失败，先停在这一步', true)
-        return
-      }
-    }
     go(step + 1)
     props.onRefresh()
   }
 
   /**
-   * 点「完成」：保存后清掉向导进度，切回面板。
+   * 点「完成」：先校验管理员号必填且与助理号不同，保存后清掉向导进度，切回面板。
    * @returns 无。
    */
   const finish = async (): Promise<void> => {
+    if (!botQQ) {
+      showToast('还没接入助理号：先回到第 2 步选一个 QQ 进程', true)
+      return
+    }
+    if (!qqCheck.ok) {
+      showToast(qqCheck.same ? '管理员号和助理号不能相同' : '管理员号要 5~11 位纯数字', true)
+      return
+    }
     setPending('save')
     const saved = await props.onSave()
     setPending('')
@@ -334,65 +380,18 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 第 1 步内容：两个 QQ 号。
-   * @returns 表单与校验提示。
+   * 第 1 步内容：准备目录、同意协议并启动 SnowLuma。
+   * @returns 下载 / 目录检查、协议勾选、启动按钮与密码。
    */
-  const stepQQ = (
-    <>
-      <p className="luma-wiz-lead">机器人助手需要使用一个 QQ 号（建议小号）, 并且需要知道管理员的 QQ 号（大号）。</p>
-      <div className="luma-form">
-        <div className="luma-field">
-          <span>
-            助手 QQ 号<HelpTip>强烈建议用小号：非官方 QQ 工具有被限制的风险。</HelpTip>
-          </span>
-          <div>
-            <input
-              className="luma-input luma-mono"
-              aria-label="助手 QQ 号"
-              inputMode="numeric"
-              maxLength={11}
-              placeholder="例如 123456789"
-              value={props.draft.botQQ}
-              onChange={(event) => props.onBotQQ(event.target.value.replace(/\D/g, ''))}
-            />
-          </div>
-        </div>
-        <div className="luma-field">
-          <span>
-            管理员 QQ 号<HelpTip>助手仅听从管理员的指令。</HelpTip>
-          </span>
-          <div>
-            <input
-              className="luma-input luma-mono"
-              aria-label="管理员 QQ 号"
-              inputMode="numeric"
-              maxLength={11}
-              placeholder="你的大号"
-              value={props.draft.userQQ}
-              onChange={(event) => props.onOwnerQQ(event.target.value.replace(/\D/g, ''))}
-            />
-          </div>
-        </div>
-      </div>
-      {botQQ && !qqCheck.botOk ? <p className="luma-wiz-note err">机器人号要 5~11 位纯数字。</p> : null}
-      {ownerQQ && !qqCheck.ownerOk ? <p className="luma-wiz-note err">主人号要 5~11 位纯数字。</p> : null}
-      {qqCheck.same ? <Alert tone="warn">机器人号和主人号不能是同一个。</Alert> : null}
-    </>
-  )
-
-  /**
-   * 第 2 步内容：准备 SnowLuma 网关。
-   * @returns 下载 / 解压清单与目录检查。
-   */
-  const stepGateway = (
+  const stepLaunch = (
     <>
       <p className="luma-wiz-lead">
-        SnowLuma 是让插件可以收发 QQ 消息的第三方软件。它的协议不允许别的程序自动下载安装，所以这一步要手动操作。
+        SnowLuma 是让插件可以收发 QQ 消息的第三方软件。它的协议不允许别的程序自动下载安装，所以要先手动下载。
       </p>
       <ol className="luma-wiz-list">
         <li className={downloaded || installed ? 'done' : ''}>
           <b>
-            下载 SnowLuma
+            下载
             <HelpTip>
               下载 Windows x64 版本
               <br />
@@ -408,15 +407,15 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
               rel="noreferrer"
               onClick={() => setDownloaded(true)}
             >
-              打开下载页 ↗
+              跳转到 SnowLuma 下载页 ↗
             </a>
           </div>
         </li>
         <li className={installed ? 'done' : ''}>
           <b>
-            SnowLuma 所在目录
+            填写 SnowLuma 目录
             <HelpTip>
-              该目录路径建议纯英文，打开该目录里能直接看到 index.mjs。
+              该目录路径建议纯英文，打开该目录里能直接看到 index.mjs
               <button type="button" className="luma-guide-thumb" onClick={() => setGuideOpen(true)}>
                 <img src={guideImage} alt="SnowLuma 目录示例，根目录里能看到 index.mjs" />
               </button>
@@ -433,144 +432,222 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
               {pending === 'check' ? '检查中' : '检查'}
             </button>
           </div>
-          {dirHint ? <p className={`luma-wiz-note ${dirHint.tone}`}>{dirHint.text}</p> : null}
+          <p className={`luma-wiz-note${dirHint ? ` ${dirHint.tone}` : ''}`}>{dirHint ? dirHint.text : '\u00A0'}</p>
+        </li>
+        <li className={consented ? 'done' : ''}>
+          <b>
+            同意协议
+            <HelpTip>阅读并同意下面的协议后再启动</HelpTip>
+          </b>
+          <div className={`luma-wiz-consent${consented ? ' done' : ''}`}>
+            <div className="luma-wiz-consent-text">
+              <b>使用前请阅读</b>
+              <ul>
+                <li>SnowLuma 属于第三方 QQ 网关，使用非官方客户端存在账号被限制的风险，建议只用小号</li>
+                <li>插件只给助理号注入，不会登录、操作你的大号</li>
+                <li>协议与风险由你本人阅读并判断，勾选同意表示你已知悉</li>
+              </ul>
+            </div>
+            {consented ? (
+              <p className="luma-wiz-note ok">✓ 已同意</p>
+            ) : (
+              <div className="luma-inline">
+                <label className="luma-check">
+                  <input
+                    type="checkbox"
+                    checked={agreed}
+                    onChange={(event) => {
+                      if (event.target.checked) doConsent()
+                    }}
+                  />
+                  <span>我已阅读并同意上述说明</span>
+                </label>
+              </div>
+            )}
+          </div>
+        </li>
+        <li className={running ? 'done' : ''}>
+          <b>启动</b>
+          <div className="luma-inline">
+            <button
+              className="luma-btn primary"
+              disabled={!canStartSnowLuma(installed, running, pending === 'start', consented)}
+              onClick={() => void doStart()}
+            >
+              {running ? '已在运行' : pending === 'start' ? '正在启动' : '启动 SnowLuma'}
+            </button>
+            <button className="luma-btn" disabled={pending === 'password'} onClick={() => void togglePassword()}>
+              {password ? '收起密码' : '显示密码'}
+              <HelpTip>控制台密码由插件自动生成和保存，仅用于登录 SnowLuma 控制台（基本用不上）</HelpTip>
+            </button>
+            {password ? <span className="luma-mono">{password}</span> : null}
+            {password ? (
+              <button className="luma-btn" onClick={() => void copyPassword()}>
+                复制
+              </button>
+            ) : null}
+          </div>
         </li>
       </ol>
     </>
   )
 
   /**
-   * 第 3 步内容：启动 SnowLuma 并同意协议。
-   * @returns 启动按钮、密码与协议勾选。
-   */
-  const stepStart = (
-    <>
-      {/* <p className="luma-wiz-lead">点启动后它在后台运行（不弹窗口），控制台密码由插件自动生成和保存，你不用记。</p> */}
-      <p className="luma-wiz-lead">阅读并同意协议，然后点击启动按钮运行 SnowLuma</p>
-      <div className={`luma-wiz-consent${consented ? ' done' : ''}`}>
-        <div className="luma-wiz-consent-text">
-          <b>使用前请确认</b>
-          <ul>
-            <li>SnowLuma 属于第三方 QQ 网关，使用非官方客户端存在账号被限制的风险，建议只用小号。</li>
-            <li>插件只给机器人号注入，不会登录、操作你的大号。</li>
-            <li>协议与风险由你本人阅读并判断，点「同意」表示你已知悉。</li>
-          </ul>
-        </div>
-        {consented ? (
-          <p className="luma-wiz-note ok">✓ 已同意</p>
-        ) : (
-          <div className="luma-inline">
-            <label className="luma-check">
-              <input type="checkbox" checked={agreed} onChange={(event) => setAgreed(event.target.checked)} />
-              <span>我已阅读并同意上述说明</span>
-            </label>
-            <button className="luma-btn primary" disabled={!agreed} onClick={doConsent}>
-              同意
-            </button>
-          </div>
-        )}
-      </div>
-      <div className="luma-inline">
-        <button
-          className="luma-btn primary"
-          disabled={!canStartSnowLuma(installed, running, pending === 'start')}
-          onClick={() => void doStart()}
-        >
-          {running ? '✓ 已在运行' : pending === 'start' ? '正在启动' : '启动 SnowLuma'}
-        </button>
-        <button className="luma-btn" disabled={pending === 'password'} onClick={() => void togglePassword()}>
-          {password ? '收起密码' : '显示密码'}
-          <HelpTip>控制台密码由插件自动生成和保存，仅用于登录 SnowLuma 控制台（基本用不上）</HelpTip>
-        </button>
-        {password ? <span className="luma-mono">{password}</span> : null}
-        {password ? (
-          <button className="luma-btn" onClick={() => void copyPassword()}>
-            复制
-          </button>
-        ) : null}
-      </div>
-    </>
-  )
-
-  /**
-   * 第 4 步内容：接入机器人号并核对。
-   * @returns 接入 / 进程列表 / 测试连接。
+   * 第 2 步内容：从 QQ 进程列表里选助理号并注入。
+   * @returns 进程列表与每行的注入按钮。
    */
   const stepAttach = (
     <>
-      <p className="luma-wiz-lead">在电脑上登录给助理使用的 QQ 号（{botQQ}）</p>
-      <div className="luma-inline">
-        <button
-          className="luma-btn primary"
-          disabled={!canOperateAttachStep(running, pending === 'attach')}
-          onClick={() => void doAttach()}
-        >
-          {pending === 'attach' ? '正在接入' : '接入助手 QQ 号'}
-        </button>
-        <button
-          className="luma-btn"
-          disabled={!canOperateAttachStep(running, pending === 'processes')}
-          onClick={() => void doListProcesses()}
-        >
-          {pending === 'processes' ? '正在读取' : '看看有哪些 QQ 进程'}
-        </button>
-        <button className="luma-btn" onClick={doTest}>
-          测试连接
-        </button>
-      </div>
-      {attach?.at ? (
-        <p className={`luma-wiz-note${attach.ok ? ' ok' : ' err'}`}>{`${formatClock(attach.at)} ${attach.message}`}</p>
-      ) : null}
-      {processes && processes.length ? (
-        <ul className="luma-processes luma-mono">
-          {processes.map((item) => {
-            const line = describeProcess(item, botQQ)
-            return (
-              <li key={item.pid} className={line.bot ? 'bot' : ''}>
-                {line.text}
-              </li>
-            )
-          })}
-        </ul>
-      ) : null}
-      {processNote ? <p className="luma-wiz-note">{processNote}</p> : null}
+      <p className="luma-wiz-lead">
+        登录一个「给助理使用」的 QQ 号（建议使用小号），点击刷新 QQ 进程，找到这个助理号再点击接入
+      </p>
+      <ol className="luma-wiz-list">
+        <li className={processes && processes.length ? 'done' : ''}>
+          <b>登录QQ</b>
+          <p className="luma-wiz-lead luma-inline">在电脑上登录「给助理使用」的 QQ 号</p>
+
+          {/* {processNote ? <p className="luma-wiz-note">{processNote}</p> : null} */}
+        </li>
+        <li className={verified && processes && processes.length ? 'done' : ''}>
+          <b>
+            接入SnowLuma
+            <HelpTip>
+              接入后 SnowLuma 可以收到这个 QQ 号的所有消息并且操作部分功能（首次使用默认只有和管理员私聊的功能）
+            </HelpTip>
+          </b>
+          {/* {attach?.at ? (
+            <p
+              className={`luma-wiz-note${attach.ok ? ' ok' : ' err'}`}
+            >{`${formatClock(attach.at)} ${attach.message}`}</p>
+          ) : null} */}
+          <div className="luma-inline">
+            <button
+              className="luma-btn primary"
+              disabled={!running || pending === 'processes' || pending === 'attach'}
+              onClick={() => void doListProcesses()}
+            >
+              {pending === 'processes' ? '正在读取' : processes ? '刷新 QQ 进程' : '查看 QQ 进程'}
+            </button>
+          </div>
+          {processes && processes.length ? (
+            <ul className="luma-processes luma-mono">
+              {processes.map((item) => {
+                const line = describeProcess(item, botQQ)
+                const known = isKnownQQ(item.uin)
+                const busy = pending === 'attach' || pending === 'processes'
+                return (
+                  <li key={item.pid} className={`luma-proc-row${line.bot ? ' bot' : ''}`}>
+                    <span className="luma-proc-text">{line.text}</span>
+                    {item.injected ? (
+                      <button
+                        className="luma-btn"
+                        disabled={!running || busy}
+                        onClick={() => void doCancelInject(item)}
+                      >
+                        {busy ? '处理中' : '取消接入'}
+                      </button>
+                    ) : known ? (
+                      <button
+                        className="luma-btn"
+                        disabled={!canInjectProcess(item, running, busy)}
+                        onClick={() => void doInject(item)}
+                      >
+                        {busy ? '处理中' : '接入'}
+                      </button>
+                    ) : (
+                      <span className="luma-wiz-note">先登录再刷新</span>
+                    )}
+                  </li>
+                )
+              })}
+            </ul>
+          ) : null}
+        </li>
+      </ol>
     </>
   )
 
   /**
-   * 第 5 步内容：完成前的小结与自测消息。
-   * @returns 配置小结与自测按钮。
+   * 第 3 步内容：填写管理员号、自测并在相同时撤销。
+   * @returns 管理员号输入、配置小结与自测按钮。
    */
   const stepDone = (
     <>
-      <p className="luma-wiz-lead">都准备好了！点下面完成，Luma 就会开始真的回 QQ 消息。</p>
-      <dl className="luma-rows">
-        <dt>助理号</dt>
-        <dd>{botQQ || '—'}</dd>
-        <dt>管理员号</dt>
-        <dd>{ownerQQ || '—'}</dd>
-        <dt>SnowLuma</dt>
-        <dd>{running ? '运行中' : '未运行'}</dd>
-        <dt>接入</dt>
-        <dd>{verified ? '已核对通过' : attach?.message || '还没接入'}</dd>
-      </dl>
-      <div className="luma-inline" style={{ marginTop: 12 }}>
-        <button className="luma-btn" disabled={pending === 'test'} onClick={() => void doTestSend()}>
-          {pending === 'test' ? '正在发送' : '给管理员发一条自测消息'}
-        </button>
-      </div>
+      <p className="luma-wiz-lead">填管理员的 QQ 号，助手只会听从这个号的指令</p>
+      <ol className="luma-wiz-list">
+        <li className={qqCheck.ok ? 'done' : ''}>
+          <b>
+            管理员QQ号
+            <HelpTip>必须和助理号不同。管理员号是唯一能指挥助手的人。</HelpTip>
+          </b>
+          <div className="luma-inline">
+            <input
+              className="luma-input luma-mono"
+              aria-label="管理员 QQ 号"
+              inputMode="numeric"
+              maxLength={11}
+              placeholder="你的大号"
+              value={props.draft.userQQ}
+              onChange={(event) => {
+                setTestOk(false)
+                props.onOwnerQQ(event.target.value.replace(/\D/g, ''))
+              }}
+            />
+          </div>
+          {!botQQ ? <p className="luma-wiz-note err">还没接入助理号：先回到第 2 步选一个 QQ 进程。</p> : null}
+          {ownerQQ && !qqCheck.ownerOk ? <p className="luma-wiz-note err">管理员号要 5~11 位纯数字。</p> : null}
+          {qqCheck.same ? (
+            <Alert tone="warn">管理员号和助理号不能是同一个。请撤销注入后回第 2 步重选助理号。</Alert>
+          ) : null}
+        </li>
+        <li className={testOk ? 'done' : ''}>
+          <b>自测</b>
+          <p className="luma-inline">用助理号给管理员号发一条消息，确认消息能正常收到</p>
+          <dl className="luma-rows">
+            <dt>助理号</dt>
+            <dd>{botQQ || '—'}</dd>
+            <dt>管理员号</dt>
+            <dd>{ownerQQ || '—'}</dd>
+          </dl>
+          <div className="luma-inline" style={{ marginTop: 12 }}>
+            <button
+              className="luma-btn primary"
+              disabled={pending === 'test' || !qqCheck.ok}
+              onClick={() => void doTestSend()}
+            >
+              {pending === 'test' ? '正在发送' : '发送'}
+            </button>
+            {qqCheck.same ? (
+              <button className="luma-btn" disabled={pending === 'save'} onClick={() => void doRollback()}>
+                撤销助理号注入，回到第 2 步
+              </button>
+            ) : null}
+          </div>
+        </li>
+      </ol>
     </>
   )
+
+  // 进入第 2 步且 SnowLuma 在运行时，自动读一次进程列表
+  React.useEffect(() => {
+    if (step !== 1) {
+      autoLoaded.current = false
+      return
+    }
+    if (!running || autoLoaded.current) return
+    autoLoaded.current = true
+    void doListProcesses()
+  }, [step, running])
 
   return (
     <div className="luma-card">
       <div className="luma-wiz-head">
         <h2>设置向导</h2>
-        {/* <span className="luma-hint">{`第 ${step + 1} / ${STEPS.length} 步 · ${STEPS[step] ?? ''}`}</span> */}
-        {verified && step < STEPS.length - 1 ? (
+        {verified ? (
           <div className="luma-wiz-note ok" style={{ marginLeft: 'auto' }}>
-            <button className="luma-btn" onClick={() => void finish()}>
-              使用现有连接，进入面板
+            <button className="luma-btn" onClick={() => props.onFinish()}>
+              <BackGlyph />
+              返回
             </button>
           </div>
         ) : null}
@@ -594,9 +671,9 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         ))}
       </div>
 
-      {/* 五步同时挂载并叠放在同一网格单元，隐藏步只去掉可见性，容器高度取最高的那一步。 */}
+      {/* 三步同时挂载并叠放在同一网格单元，隐藏步只去掉可见性，容器高度取最高的那一步。 */}
       <div className="luma-wiz-body">
-        {[stepQQ, stepGateway, stepStart, stepAttach, stepDone].map((content, index) => (
+        {[stepLaunch, stepAttach, stepDone].map((content, index) => (
           <div key={STEPS[index]} className="luma-wiz-step" aria-hidden={index !== step}>
             {content}
           </div>
@@ -615,7 +692,11 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
             {pending === 'save' ? '保存中' : '下一步'}
           </button>
         ) : (
-          <button className="luma-btn primary" disabled={pending === 'save'} onClick={() => void finish()}>
+          <button
+            className="luma-btn primary"
+            disabled={pending === 'save' || !qqCheck.ok || !botQQ}
+            onClick={() => void finish()}
+          >
             {pending === 'save' ? '保存中' : '完成，让 Luma 上线'}
           </button>
         )}

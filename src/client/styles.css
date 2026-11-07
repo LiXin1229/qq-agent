@@ -203,6 +203,23 @@
   color: var(--dsw-alias-state-success-primary);
 }
 
+/* 进程行：左边是信息，右边是「设为助理号并注入」 */
+.luma-processes li.luma-proc-row {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.luma-proc-text {
+  flex: 1;
+  min-width: 0;
+  word-break: break-all;
+}
+
+.luma-proc-row .luma-btn {
+  flex: none;
+}
+
 .luma-switch {
   box-sizing: border-box;
   position: relative;
@@ -522,8 +539,10 @@
 .luma-wiz-head {
   display: flex;
   flex-wrap: wrap;
-  align-items: baseline;
+  align-items: center;
   gap: 4px 10px;
+  /* 和按钮同高：返回按钮出现 / 消失时标题行不跳动 */
+  height: 30px;
 }
 
 .luma-wiz-head h2 {

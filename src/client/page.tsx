@@ -14,8 +14,9 @@ import {
   resetSnowLumaPassword,
   sendTestMessage,
   startSnowLuma,
+  unloadSnowLuma,
 } from './api'
-import type { ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
+import type { AttachResult, ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
 import { WizardPanel } from './panels/wizard'
@@ -61,6 +62,16 @@ function badgeOf(status: StatusPayload | null, dirCheck: DirCheck | null, dir: s
   if (!installed) return { tone: 'bad', label: '没找到 SnowLuma' }
   if (status.snowluma.running) return { tone: 'ok', label: 'SnowLuma 运行中' }
   return { tone: 'bad', label: 'SnowLuma 未运行' }
+}
+
+/**
+ * 把最近一次 QQ 进程接入结果翻译成头部徽标（只区分已接入 / 未接入）。
+ * @param attach 宿主记录的最近一次接入结果。
+ * @returns QQ 进程的接入状态徽标。
+ */
+function attachBadgeOf(attach: AttachResult): Badge {
+  if (attach.at && attach.ok) return { tone: 'ok', label: 'QQ 已接入' }
+  return { tone: 'idle', label: 'QQ 未接入' }
 }
 
 /**
@@ -229,6 +240,54 @@ export function LumaPage(): React.ReactElement {
   }
 
   /**
+   * 向导里点某一行的「注入」：先把这一行的 uin 存成助理号，再只注入这个进程。
+   * 只提交 botQQ，不会顺手把输入框里没保存的目录写进配置。
+   * @param pid 要注入的进程号。
+   * @param uin 这个进程登录的 QQ 号。
+   * @returns 接入结果与一句话说明。
+   */
+  const attachProcess = async (pid: number, uin: string): Promise<{ ok: boolean; message: string }> => {
+    setAttaching(true)
+    const saved = await callApi<{ ok?: boolean; message?: string; config?: ConfigDraft }>('/config', {
+      method: 'POST',
+      body: JSON.stringify({ botQQ: uin }),
+    })
+    if (!saved.ok || !saved.config) {
+      setAttaching(false)
+      return { ok: false, message: saved.message ?? '保存助理号失败' }
+    }
+    setDraft((prev) => ({ ...prev, botQQ: uin }))
+    setSavedSnapshot(JSON.stringify(saved.config))
+    const result = await attachSnowLuma(pid)
+    await refresh()
+    setAttaching(false)
+    return result
+  }
+
+  /**
+   * 撤销某个进程的注入，并把配置里的助理号清空。
+   * @param pid 要撤销的进程号；不传时宿主撤销最近一次注入。
+   * @returns 撤销结果与一句话说明。
+   */
+  const unloadProcess = async (pid?: number): Promise<{ ok: boolean; message: string }> => {
+    setBusy(true)
+    const result = await unloadSnowLuma(pid)
+    if (result.ok) {
+      const saved = await callApi<{ ok?: boolean; config?: ConfigDraft }>('/config', {
+        method: 'POST',
+        body: JSON.stringify({ botQQ: '' }),
+      })
+      if (saved.config) {
+        setDraft((prev) => ({ ...prev, botQQ: '' }))
+        setSavedSnapshot(JSON.stringify(saved.config))
+      }
+    }
+    await refresh()
+    setBusy(false)
+    return result
+  }
+
+  /**
    * 看看 SnowLuma 现在能看到哪些 QQ 进程（只读，不注入）。
    * @returns 进程列表与一句话说明。
    */
@@ -347,14 +406,16 @@ export function LumaPage(): React.ReactElement {
   }
 
   const badge = badgeOf(status, dirCheck, dir)
+  /** 最近一次 QQ 进程接入的状态（未接入 / 已接入 / 接入失败）。 */
+  const attachBadge = status ? attachBadgeOf(status.snowluma.attach) : null
   /** SnowLuma 是否在运行（「启动」按钮显示「已在运行」）。 */
   const snowlumaRunning = status?.snowluma.running === true
   /** 刚点过「启动」或宿主还在拉起：按钮显示「正在启动」。 */
   const snowlumaStarting = awaitingSnowLuma || status?.snowluma.starting === true
   /** 机器人号的 QQ 头像（纯前端取图，不走宿主接口）。 */
   const avatarUrl = botQQ ? `https://q1.qlogo.cn/g?b=qq&nk=${botQQ}&s=100` : ''
-  /** 头像是谁：有机器人号就显示号，否则显示占位名。 */
-  const heroName = botQQ ? `QQ ${botQQ}` : 'QQ 智能体'
+  /** 头像是谁：有机器人号就显示它的昵称（认不到昵称时退回显示号），否则显示占位名。 */
+  const heroName = botQQ ? status?.botNickname || `QQ ${botQQ}` : 'QQ 助手'
 
   return (
     <div className="luma-root">
@@ -379,12 +440,24 @@ export function LumaPage(): React.ReactElement {
               ) : (
                 <span>正在读取状态…</span>
               )}
+              {attachBadge ? (
+                <span className="luma-state">
+                  <i className={`luma-dot ${toneDot(attachBadge.tone)}`} />
+                  {attachBadge.label}
+                </span>
+              ) : null}
             </div>
           </div>
           <div className="luma-hero-side">
             <span className="luma-switch-label">总开关</span>
-            <button type="button" className="luma-switch" role="switch" aria-checked="true"
-              disabled title="总开关暂未接入" />
+            <button
+              type="button"
+              className="luma-switch"
+              role="switch"
+              aria-checked="true"
+              disabled
+              title="总开关暂未接入"
+            />
           </div>
         </div>
 
@@ -400,12 +473,12 @@ export function LumaPage(): React.ReactElement {
               <WizardPanel
                 status={status}
                 draft={draft}
-                onBotQQ={setBotQQ}
                 onOwnerQQ={setUserQQ}
                 onDir={setSnowLumaDir}
                 onSave={save}
                 onStartSnowLuma={launchSnowLuma}
-                onAttach={attach}
+                onAttachProcess={attachProcess}
+                onUnload={unloadProcess}
                 onListProcesses={listProcesses}
                 onTestSend={testSend}
                 onReadPassword={readPassword}
