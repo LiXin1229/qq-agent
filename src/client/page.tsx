@@ -12,6 +12,7 @@ import {
   listSnowLumaProcesses,
   readSnowLumaPassword,
   resetSnowLumaPassword,
+  sendTestMessage,
   startSnowLuma,
 } from './api'
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
@@ -273,6 +274,17 @@ export function LumaPage(): React.ReactElement {
   }
 
   /**
+   * 让机器人号给管理员发一条自测消息（先落盘，宿主用的是已保存的配置）。
+   * @returns 发送结果与一句话说明。
+   */
+  const testSend = async (): Promise<{ ok: boolean; message: string }> => {
+    await saveIfDirty()
+    const result = await sendTestMessage()
+    await refresh()
+    return result
+  }
+
+  /**
    * 改「每次启动 DSH 时自动启动 SnowLuma」：开关立即生效，不跟「保存设置」一起提交
    * （只提交这一个字段，输入框里还没保存的目录不会被顺手写进配置）。
    * @param value 勾选后的值。
@@ -395,6 +407,7 @@ export function LumaPage(): React.ReactElement {
                 onStartSnowLuma={launchSnowLuma}
                 onAttach={attach}
                 onListProcesses={listProcesses}
+                onTestSend={testSend}
                 onReadPassword={readPassword}
                 onRefresh={() => void refresh()}
                 onFinish={() => selectTab('connect')}

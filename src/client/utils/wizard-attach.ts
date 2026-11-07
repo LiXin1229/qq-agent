@@ -35,7 +35,7 @@ export function describeProcess(proc: ProcessInfo, botQQ: string): ProcessLine {
   const bot = isBotProcess(proc, botQQ)
   const uin = proc.uin.trim()
   const who = uin ? `${uin}${proc.nickname ? `（${proc.nickname}）` : ''}` : '认不出登录的号'
-  const mark = uin ? (bot ? ' · 机器人号' : ' · 不会碰') : ''
+  const mark = uin ? (bot ? ' · 助理号' : ' · 管理员号') : ''
   const error = proc.error ? ` · ${proc.error}` : ''
   return { bot, text: `pid ${proc.pid} · ${proc.name || 'QQ'} · ${who}${mark}${error}` }
 }

@@ -143,6 +143,8 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
 
   route('/snowluma/processes', () => control.snowlumaProcesses())
 
+  route('/snowluma/test-send', () => control.snowlumaTestSend())
+
   route('/snowluma/reset-password', () => control.snowlumaResetPassword())
 
   route('/snowluma/password', () => control.snowlumaPassword())

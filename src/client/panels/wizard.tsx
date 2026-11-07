@@ -29,7 +29,7 @@ const STEPS = ['填写 QQ 号', '接入 QQ 网关', '启动并同意协议', '�
 const STEP_KEY = 'luma.wizard.step'
 
 /** 正在进行的操作：用来禁用按钮并显示进行中的文字。 */
-type Pending = '' | 'save' | 'check' | 'start' | 'password' | 'attach' | 'processes'
+type Pending = '' | 'save' | 'check' | 'start' | 'password' | 'attach' | 'processes' | 'test'
 
 /** 底部提示：一句话说明 + 是否是出错。 */
 interface Toast {
@@ -57,6 +57,8 @@ export interface WizardPanelProps {
   onAttach: () => Promise<{ ok: boolean; message: string }>
   /** 读 SnowLuma 看到的 QQ 进程列表。 */
   onListProcesses: () => Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }>
+  /** 让机器人号给管理员发一条自测消息。 */
+  onTestSend: () => Promise<{ ok: boolean; message: string }>
   /** 读控制台密码（空串 = 还没生成）。 */
   onReadPassword: () => Promise<string>
   /** 立刻刷新一次宿主状态。 */
@@ -283,11 +285,14 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 第 5 步的自测消息（发送接口还没接上，先给出明确提示）。
+   * 第 5 步的自测消息：让机器人号给管理员发一条，结果用底部提示反馈。
    * @returns 无。
    */
-  const doTestSend = (): void => {
-    showToast('自测消息接口还没接上，先跳过这一步也可以')
+  const doTestSend = async (): Promise<void> => {
+    setPending('test')
+    const result = await props.onTestSend()
+    setPending('')
+    showToast(result.message || (result.ok ? '自测消息已发出' : '自测消息没发出去'), !result.ok)
   }
 
   /**
@@ -516,7 +521,6 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
       {attach?.at ? (
         <p className={`luma-wiz-note${attach.ok ? ' ok' : ' err'}`}>{`${formatClock(attach.at)} ${attach.message}`}</p>
       ) : null}
-      {verified ? <p className="luma-wiz-note ok">✓ 机器人号已经连接并核对通过</p> : null}
       {processes && processes.length ? (
         <ul className="luma-processes luma-mono">
           {processes.map((item) => {
@@ -541,9 +545,9 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
     <>
       <p className="luma-wiz-lead">都准备好了！点下面完成，Luma 就会开始真的回 QQ 消息。</p>
       <dl className="luma-rows">
-        <dt>机器人号</dt>
+        <dt>助理号</dt>
         <dd>{botQQ || '—'}</dd>
-        <dt>主人号</dt>
+        <dt>管理员号</dt>
         <dd>{ownerQQ || '—'}</dd>
         <dt>SnowLuma</dt>
         <dd>{running ? '运行中' : '未运行'}</dd>
@@ -551,8 +555,8 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         <dd>{verified ? '已核对通过' : attach?.message || '还没接入'}</dd>
       </dl>
       <div className="luma-inline" style={{ marginTop: 12 }}>
-        <button className="luma-btn" onClick={doTestSend}>
-          给我发一条自测消息
+        <button className="luma-btn" disabled={pending === 'test'} onClick={() => void doTestSend()}>
+          {pending === 'test' ? '正在发送' : '给管理员发一条自测消息'}
         </button>
       </div>
     </>

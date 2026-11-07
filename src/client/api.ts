@@ -138,6 +138,14 @@ export function listSnowLumaProcesses(): Promise<{ ok: boolean; message?: string
 }
 
 /**
+ * 让机器人号给管理员发一条自测消息（向导第 5 步）。
+ * @returns 发送结果与一句话说明。
+ */
+export function sendTestMessage(): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/snowluma/test-send', { method: 'POST' })
+}
+
+/**
  * 重置 SnowLuma 控制台密码（会重启 SnowLuma，机器人号需要重新接入）。
  * @returns 结果与一句话说明。
  */

@@ -10,6 +10,7 @@ import type { LumaConfig } from '../core/config.js'
 import type { Logger, LogEntry } from '../core/logger.js'
 import { registerSecret } from '../core/redact.js'
 import { configFile } from '../core/store.js'
+import { sendPrivateMessage } from '../onebot/action.js'
 import { detectInstall, DOWNLOAD_PAGE, readOneBotEndpoint } from '../onebot/snowluma/detect.js'
 import type { DetectedEndpoint, InstallInfo } from '../onebot/snowluma/detect.js'
 import { createSnowLumaManager } from '../onebot/snowluma/manager.js'
@@ -80,6 +81,8 @@ export interface LumaControl {
   snowlumaAttach(): Promise<{ ok: boolean; message: string }>
   /** 读 QQ 进程列表（面板「看看有哪些 QQ 进程」）。 */
   snowlumaProcesses(): Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }>
+  /** 让机器人号给管理员发一条自测消息（向导第 5 步）。 */
+  snowlumaTestSend(): Promise<{ ok: boolean; message: string }>
   /** 重置 SnowLuma 控制台密码（之前手动设过密码、插件登不上时用）。 */
   snowlumaResetPassword(): Promise<{ ok: boolean; message: string }>
   /** 现在存的控制台密码（面板「显示密码」，只在本机面板里看）。 */
@@ -244,6 +247,26 @@ export function createControl(logger: Logger): LumaControl {
   }
 
   /**
+   * 让机器人号给管理员发一条自测消息：先确认配置和 SnowLuma 都在位，再走 OneBot HTTP。
+   * @returns 发送结果与一句话说明。
+   */
+  async function snowlumaTestSend(): Promise<{ ok: boolean; message: string }> {
+    if (!cfg.botQQ) return { ok: false, message: '还没填机器人 QQ 号' }
+    if (!cfg.userQQ) return { ok: false, message: '还没填管理员 QQ 号' }
+    const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
+    if (!inst.installed) return { ok: false, message: inst.reason }
+    if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先在第 3 步启动它' }
+    const result = await sendPrivateMessage(
+      snowlumaEndpoint(),
+      cfg.userQQ,
+      '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
+    )
+    if (result.ok) log.info('自测消息已发到管理员 QQ')
+    else log.warn(`自测消息没发出去：${result.message}`)
+    return result
+  }
+
+  /**
    * 重置控制台密码：停 SnowLuma → 删旧凭据 → 用插件生成的新密码重启。
    * 用于「之前手动设过密码，插件登不上」的情况。
    * @returns 结果与一句话说明。
@@ -288,6 +311,7 @@ export function createControl(logger: Logger): LumaControl {
     snowlumaStart,
     snowlumaAttach,
     snowlumaProcesses,
+    snowlumaTestSend,
     snowlumaResetPassword,
     snowlumaPassword(): { ok: true; password: string; auto: boolean } {
       return { ok: true, password: snowluma.password(), auto: cfg.snowluma.passwordAuto }

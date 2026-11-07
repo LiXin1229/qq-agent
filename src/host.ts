@@ -5,7 +5,7 @@
 //   - host/control.ts：配置、SnowLuma 进程与接入、状态快照（不认 HTTP）
 //   - host/routes.ts：/luma/api/* 的 HTTP 语义（不做业务判断）
 //   - onebot/snowluma/：SnowLuma 检测、控制台客户端、进程管理
-// 还没做的：QQ 网关连接（OneBot v11，正在重写）、聊天中枢、发消息。
+// 还没做的：QQ 网关连接（OneBot v11，正在重写）、聊天中枢。
 //
 // 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
 // 改完必须 `npm run build:host` 并重启 DSH。
