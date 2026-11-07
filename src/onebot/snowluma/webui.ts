@@ -47,6 +47,8 @@ export interface SnowLumaWebUi {
   login(): Promise<string>
   /** 控制台进程是否在（能回 /api/status 就算）。 */
   running(): Promise<boolean>
+  /** 最近一次已知的登录结论（只读缓存，不会触发真实登录）。 */
+  loginState(): { ok: boolean; message: string; code: string }
   /** 读 QQ 进程列表。 */
   processes(): Promise<SnowLumaProcess[]>
   /** 给某个进程注入 hook。 */
@@ -60,6 +62,18 @@ export interface SnowLumaWebUi {
 /** token 有效期：30 分钟就重新登录一次，避免拿着过期 token 一直 401。 */
 const TOKEN_TTL = 30 * 60_000
 
+/** 登录失败后的封锁：同一密码、冷却没到之前不再打 /api/login（防止把尝试次数耗光）。 */
+interface LoginBlock {
+  /** 触发封锁时的密码：密码换了就自动解除。 */
+  password: string
+  /** 封锁原因分类（与 SnowLumaWebUiError.code 一致）。 */
+  code: string
+  /** 给主人看的说明。 */
+  message: string
+  /** 解除时间（毫秒）；Infinity = 等密码变更或 resetToken 才解除。 */
+  until: number
+}
+
 /** 控制台接口调用失败：status 是 HTTP 状态码，code 是插件自己的分类。 */
 export class SnowLumaWebUiError extends Error {
   readonly status: number
@@ -68,7 +82,7 @@ export class SnowLumaWebUiError extends Error {
   /**
    * @param message 给主人看的说明。
    * @param options.status HTTP 状态码（0 = 根本没连上）。
-   * @param options.code 分类：no-password / must-change / unauthorized / offline。
+   * @param options.code 分类：no-password / must-change / unauthorized / locked / stale / offline。
    */
   constructor(message: string, options: { status?: number; code?: string } = {}) {
     super(message)
@@ -88,6 +102,16 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
   let token = ''
   let tokenAt = 0
   let tokenPassword = ''
+  /** 正在进行的登录（并发调用共享它，避免同时打好几次 /api/login）。 */
+  let inflight: Promise<string> | null = null
+  /** 登录失败后的封锁；密码换了或 resetToken 之前不再尝试。 */
+  let blocked: LoginBlock | null = null
+  /** 最近一次已知的登录结论（面板状态只读它，不再轮询触发登录）。 */
+  let last: { ok: boolean; message: string; code: string } = {
+    ok: false,
+    message: '还没验证控制台登录；点「接入」或「看看有哪些 QQ 进程」时才会登录',
+    code: 'unknown',
+  }
 
   /**
    * 控制台根地址。
@@ -98,13 +122,47 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
   }
 
   /**
-   * 登录换 token（30 分钟内复用）。
+   * 从 429 响应里算出要等多少秒：优先 Retry-After，其次读提示里的「N 秒」。
+   * @param response 失败响应。
+   * @param message SnowLuma 给的提示。
+   * @returns 冷却秒数（至少 1）。
+   */
+  function lockSeconds(response: Response, message: string): number {
+    const header = response.headers.get('retry-after')
+    if (header) {
+      const seconds = Number(header)
+      if (Number.isFinite(seconds) && seconds > 0) return seconds
+      const at = Date.parse(header)
+      if (Number.isFinite(at)) return Math.max(1, Math.ceil((at - Date.now()) / 1000))
+    }
+    const found = /(\d+)\s*秒/.exec(message)
+    return found ? Number(found[1]) : 60
+  }
+
+  /**
+   * 看当前密码有没有还在生效的封锁（密码换了就自动解除）。
+   * @param pw 当前密码。
+   * @returns 生效中的封锁；没有则 null。
+   */
+  function activeBlock(pw: string): LoginBlock | null {
+    if (!blocked) return null
+    if (blocked.password !== pw || Date.now() >= blocked.until) {
+      // 冷却结束后恢复成「未知」：下次操作会重新登录，别让面板一直停在那句旧提示上
+      if (blocked.code === 'locked') {
+        last = { ok: false, message: '登录冷却已结束；下次操作会重新登录', code: 'unknown' }
+      }
+      blocked = null
+      return null
+    }
+    return blocked
+  }
+
+  /**
+   * 真正发一次登录请求（由 login 的 single-flight 包住）。
+   * @param pw 当前密码。
    * @returns 访问令牌。
    */
-  async function login(): Promise<string> {
-    const pw = password()
-    if (token && tokenPassword === pw && Date.now() - tokenAt < TOKEN_TTL) return token
-    if (!pw) throw new SnowLumaWebUiError('还没拿到 SnowLuma 控制台密码', { code: 'no-password' })
+  async function doLogin(pw: string): Promise<string> {
     registerSecret(pw)
     let response: Response
     try {
@@ -115,20 +173,58 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
         signal: AbortSignal.timeout(15000),
       })
     } catch (error) {
-      throw new SnowLumaWebUiError(`连不上 SnowLuma 控制台（${base()}）：${(error as Error).message}`, { code: 'offline' })
+      last = { ok: false, message: `连不上 SnowLuma 控制台（${base()}）：${(error as Error).message}`, code: 'offline' }
+      throw new SnowLumaWebUiError(last.message, { code: 'offline' })
     }
     const body = (await response.json().catch(() => ({}))) as { success?: boolean; token?: string; message?: string; mustChangePassword?: boolean }
     if (body.mustChangePassword) {
-      throw new SnowLumaWebUiError('SnowLuma 要求先在它自己的控制台里改一次密码', { status: 403, code: 'must-change' })
+      last = { ok: false, message: 'SnowLuma 要求先在它自己的控制台里改一次密码', code: 'must-change' }
+      blocked = { password: pw, code: 'must-change', message: last.message, until: Infinity }
+      throw new SnowLumaWebUiError(last.message, { status: 403, code: 'must-change' })
     }
     if (!body.success || !body.token) {
-      throw new SnowLumaWebUiError(body.message || '登录 SnowLuma 控制台失败（密码不对？）', { status: response.status, code: 'unauthorized' })
+      const message = body.message || '登录 SnowLuma 控制台失败（密码不对？）'
+      // SnowLuma 只对登录尝试限流：撞上限后就按它给的秒数冷却，期间绝不再打 /api/login
+      if (response.status === 429 || /尝试过多|too many/i.test(message)) {
+        const seconds = lockSeconds(response, message)
+        last = { ok: false, message: `登录尝试过多，请 ${seconds} 秒后重试`, code: 'locked' }
+        blocked = { password: pw, code: 'locked', message: last.message, until: Date.now() + seconds * 1000 }
+        throw new SnowLumaWebUiError(last.message, { status: response.status, code: 'locked' })
+      }
+      // 密码不对 / 要求先改密码这类失败重试也没用：冻结到密码变更或 resetToken
+      last = { ok: false, message, code: 'unauthorized' }
+      blocked = { password: pw, code: 'unauthorized', message, until: Infinity }
+      throw new SnowLumaWebUiError(message, { status: response.status, code: 'unauthorized' })
     }
     registerSecret(body.token)
     token = body.token
     tokenAt = Date.now()
     tokenPassword = pw
+    blocked = null
+    last = { ok: true, message: '', code: '' }
     return token
+  }
+
+  /**
+   * 登录换 token（30 分钟内复用；同一时刻只发一次请求）。
+   * @returns 访问令牌。
+   */
+  async function login(): Promise<string> {
+    const pw = password()
+    if (token && tokenPassword === pw && Date.now() - tokenAt < TOKEN_TTL) return token
+    if (!pw) throw new SnowLumaWebUiError('还没拿到 SnowLuma 控制台密码', { code: 'no-password' })
+    const block = activeBlock(pw)
+    if (block) {
+      const wait = block.until === Infinity ? 0 : Math.max(1, Math.ceil((block.until - Date.now()) / 1000))
+      const message = block.code === 'locked' && wait ? `登录尝试过多，请 ${wait} 秒后重试` : block.message
+      throw new SnowLumaWebUiError(message, { code: block.code })
+    }
+    if (!inflight) {
+      inflight = doLogin(pw).finally(() => {
+        inflight = null
+      })
+    }
+    return inflight
   }
 
   /**
@@ -153,7 +249,11 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
       throw new SnowLumaWebUiError(`连不上 SnowLuma 控制台（${base()}）：${(error as Error).message}`, { code: 'offline' })
     }
     const body = (await response.json().catch(() => ({}))) as T & { message?: string }
-    if (response.status === 401 && auth) token = ''
+    if (response.status === 401 && auth) {
+      // token 过期 / SnowLuma 重启：只清 token，下次操作会重新登录一次
+      token = ''
+      last = { ok: false, message: '控制台登录已失效，下次操作会自动重新登录', code: 'stale' }
+    }
     if (!response.ok) {
       throw new SnowLumaWebUiError(body?.message || `SnowLuma 控制台返回 HTTP ${response.status}`, {
         status: response.status,
@@ -166,6 +266,15 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
   return {
     base,
     login,
+    loginState(): { ok: boolean; message: string; code: string } {
+      // 冷却中的秒数要现算，面板每 2 秒轮询才能看到倒计时在走
+      const block = activeBlock(password())
+      if (block && block.code === 'locked') {
+        const wait = Math.max(1, Math.ceil((block.until - Date.now()) / 1000))
+        return { ok: false, message: `登录尝试过多，请 ${wait} 秒后重试`, code: 'locked' }
+      }
+      return { ...last }
+    },
     async running(): Promise<boolean> {
       try {
         const response = await fetch(`${base()}/api/status`, { signal: AbortSignal.timeout(3000) })
@@ -210,6 +319,12 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
       token = ''
       tokenAt = 0
       tokenPassword = ''
+      blocked = null
+      last = {
+        ok: false,
+        message: '还没验证控制台登录；点「接入」或「看看有哪些 QQ 进程」时才会登录',
+        code: 'unknown',
+      }
     },
   }
 }

@@ -75,8 +75,8 @@ export interface SnowLumaManager {
   confirmLogin(uin: string): Promise<boolean>
   /** 手动重试时清掉「核对失败过」的记录。 */
   clearRejected(): void
-  /** 插件能不能登录控制台（密码对不对）。 */
-  canLogin(): Promise<{ ok: boolean; message: string; code: string }>
+  /** 最近一次已知的控制台登录结论（只读缓存，不会触发登录）。 */
+  loginState(): { ok: boolean; message: string; code: string }
   /** 现在存的控制台密码（面板「显示密码」用，只在本机面板里看得到）。 */
   password(): string
   /** 重置控制台密码：停掉 SnowLuma → 删旧凭据 → 用新密码重启。 */
@@ -340,6 +340,8 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       await sleep(START_INTERVAL)
       if (await webui.running()) {
         log.info(`SnowLuma 控制台已启动（${webui.base()}）`)
+        // 刚启动时密码是插件自己交过去的，登录一次必成；之后面板就能显示准确状态
+        void webui.login().catch(() => {})
         return { ok: true, message: '已启动' }
       }
       if (!alive()) return { ok: false, message: 'SnowLuma 启动后马上退出了（看日志里的 snowluma 段）' }
@@ -425,14 +427,8 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
     clearRejected(): void {
       rejected.clear()
     },
-    async canLogin(): Promise<{ ok: boolean; message: string; code: string }> {
-      try {
-        await webui.login()
-        return { ok: true, message: '', code: '' }
-      } catch (error) {
-        const err = error as { message?: string; code?: string }
-        return { ok: false, message: err.message || '登录 SnowLuma 控制台失败', code: err.code || '' }
-      }
+    loginState(): { ok: boolean; message: string; code: string } {
+      return webui.loginState()
     },
     password(): string {
       return options.password()

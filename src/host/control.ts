@@ -41,10 +41,12 @@ export interface PanelStatus {
     webui: {
       /** 控制台地址。 */
       url: string
-      /** 插件能不能登录控制台（密码对不对）。 */
+      /** 插件最近一次已知的登录结论（不再用轮询触发登录）。 */
       loggedIn: boolean
       /** 登录不上时的一句人话。 */
       message: string
+      /** 登录状态分类：unknown / unauthorized / must-change / locked / stale 等。 */
+      code: string
       /** 密码是插件自动生成的（面板可以显示）。 */
       passwordAuto: boolean
     }
@@ -97,10 +99,6 @@ export function createControl(logger: Logger): LumaControl {
   let snowlumaRunning = false
   /** 正在探测中：同时来几个 /status 只探一次。 */
   let probingSnowLuma = false
-  /** 缓存「插件能不能登录 SnowLuma 控制台」。 */
-  let webuiLogin = { ok: false, message: '', code: '' }
-  /** 上次检查控制台登录的时间（毫秒）。 */
-  let webuiCheckedAt = 0
 
   /**
    * 登记当前配置里的所有敏感值（控制台密码），保证日志里出现就被抹掉。
@@ -153,20 +151,6 @@ export function createControl(logger: Logger): LumaControl {
   }
 
   /**
-   * 后台刷新「插件能不能登录控制台」的缓存（8 秒内只查一次；没运行时不去打接口）。
-   * @returns 无。
-   */
-  async function refreshWebuiLogin(): Promise<void> {
-    if (Date.now() - webuiCheckedAt < 8_000) return
-    webuiCheckedAt = Date.now()
-    if (!snowlumaRunning) {
-      webuiLogin = { ok: false, message: 'SnowLuma 还没在运行', code: 'offline' }
-      return
-    }
-    webuiLogin = await snowluma.canLogin()
-  }
-
-  /**
    * 插件装载时如果勾了「自动启动」：把 SnowLuma 拉起来。
    * @returns 无。
    */
@@ -193,8 +177,9 @@ export function createControl(logger: Logger): LumaControl {
   function status(): PanelStatus {
     const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
     const auto = snowlumaEndpoint()
-    // 顺带在后台探一次「SnowLuma 在不在跑」「控制台登不登得上」，下次轮询就能显示准
-    void refreshSnowLumaRunning().then(() => refreshWebuiLogin())
+    const webuiState = snowluma.loginState()
+    // 只在后台探「SnowLuma 在不在跑」；登录是惰性的，轮询绝不触发 /api/login
+    void refreshSnowLumaRunning()
     return {
       ok: true,
       botQQ: cfg.botQQ,
@@ -212,8 +197,9 @@ export function createControl(logger: Logger): LumaControl {
         owns: snowluma.ownsProcess,
         webui: {
           url: snowluma.webuiUrl,
-          loggedIn: webuiLogin.ok,
-          message: webuiLogin.message,
+          loggedIn: webuiState.ok,
+          message: webuiState.message,
+          code: webuiState.code,
           passwordAuto: cfg.snowluma.passwordAuto,
         },
         attach: snowluma.lastAttach,
@@ -265,8 +251,6 @@ export function createControl(logger: Logger): LumaControl {
   async function snowlumaResetPassword(): Promise<{ ok: boolean; message: string }> {
     const result = await snowluma.resetPassword()
     snowlumaRunning = result.ok || (await snowluma.running())
-    webuiCheckedAt = 0
-    webuiLogin = { ok: false, message: '', code: '' }
     return result
   }
 

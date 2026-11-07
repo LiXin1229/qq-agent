@@ -69,8 +69,11 @@ export interface StatusPayload {
     /** 控制台（WebUI）这一侧。 */
     webui: {
       url: string
+      /** 最近一次已知的登录结论（还没验证过时为 false）。 */
       loggedIn: boolean
       message: string
+      /** 登录状态分类：unknown / unauthorized / must-change / locked / stale 等。 */
+      code: string
       passwordAuto: boolean
     }
     /** 最近一次接入的结论。 */

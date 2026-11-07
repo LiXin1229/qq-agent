@@ -50,7 +50,7 @@ async function waitFor(probe, timeoutMs = 6000) {
 async function startFakeWebui(options = {}) {
   const password = options.password ?? WEBUI_PASSWORD
   const processes = options.processes ?? []
-  const state = { loaded: [], unloaded: [] }
+  const state = { loaded: [], unloaded: [], logins: 0 }
   const server = http.createServer((req, res) => {
     let body = ''
     req.on('data', (chunk) => {
@@ -64,6 +64,7 @@ async function startFakeWebui(options = {}) {
         return
       }
       if (path === '/api/login') {
+        state.logins += 1
         const ok = JSON.parse(body || '{}').password === password
         res.statusCode = ok ? 200 : 401
         res.end(JSON.stringify(ok ? { success: true, token: 'fake-token' } : { success: false, message: '密码不对' }))
@@ -294,6 +295,35 @@ test('认不出号的进程不止一个时拒绝注入', async () => {
     assert.equal(result.ok, false)
     assert.match(result.message, /认不出/)
     assert.deepEqual(webui.state.loaded, [], '认不出号时宁可不注入')
+  } finally {
+    host.dispose()
+    webui.close()
+  }
+})
+
+test('状态轮询不登录；密码错误后也不反复尝试', async () => {
+  // 假控制台的密码和插件存的不一样：登录必然失败
+  const webui = await startFakeWebui({ processes: [], password: '另一个密码-abcd' })
+  useDataDir({
+    botQQ: BOT_UIN,
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: WEBUI_PASSWORD },
+  })
+  const host = await mountHost()
+  try {
+    // 面板每 2 秒轮询一次 /status：只该探「在不在跑」，绝不该打 /api/login
+    await call(host.routes, '/luma/api/status')
+    await sleep(200)
+    assert.equal(webui.state.logins, 0, '状态轮询触发了登录')
+
+    const first = await call(host.routes, '/luma/api/snowluma/processes')
+    assert.equal(first.ok, false)
+    assert.match(first.message, /密码/)
+    assert.equal(webui.state.logins, 1, '第一次操作应该登录一次')
+
+    // 密码没变，第二次操作不该再打 /api/login（否则会耗尽尝试次数被锁）
+    const second = await call(host.routes, '/luma/api/snowluma/processes')
+    assert.equal(second.ok, false)
+    assert.equal(webui.state.logins, 1, '密码错误后不该反复尝试登录')
   } finally {
     host.dispose()
     webui.close()

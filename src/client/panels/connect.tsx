@@ -70,8 +70,10 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
   const canStart = !busy && !snowlumaStarting && !snowlumaRunning
   /** 控制台这一侧的登录状态（登不上就没法注入）。 */
   const webui = status?.snowluma.webui
-  /** 「接入」要 SnowLuma 在跑、插件登得上控制台、机器人号填了，而且没在忙。 */
-  const canAttach = !busy && !attaching && snowlumaRunning && Boolean(webui?.loggedIn) && Boolean(draft.botQQ)
+  /** 「接入」要 SnowLuma 在跑、机器人号填了，而且没在忙；登录会在点击时按需进行。 */
+  const canAttach = !busy && !attaching && snowlumaRunning && Boolean(draft.botQQ)
+  /** 只在「确定登不上」时提示；unknown / stale 不算（点一下就会重新登录）。 */
+  const webuiBroken = Boolean(webui && (webui.code === 'unauthorized' || webui.code === 'must-change' || webui.code === 'locked'))
   /** 最近一次接入的结论（面板上的一条时间线）。 */
   const attach = status?.snowluma.attach
 
@@ -122,7 +124,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
             <span>接入</span>
             <div className="luma-inline">
               <button className="luma-btn primary" disabled={!canAttach}
-                title={!snowlumaRunning ? '先启动 SnowLuma' : webui?.loggedIn ? '只给机器人号注入 SnowLuma，别的号不碰' : '插件登不上 SnowLuma 控制台，先处理密码'}
+                title={!snowlumaRunning ? '先启动 SnowLuma' : '只给机器人号注入 SnowLuma，别的号不碰'}
                 onClick={() => props.onAttach()}>
                 {attaching ? '正在接入' : '接入机器人号'}
               </button>
@@ -162,10 +164,12 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
           </ul>
         ) : null}
         {processesNote ? <p className="luma-hint" style={{ marginTop: 6 }}>{processesNote}</p> : null}
-        {snowlumaRunning && webui && !webui.loggedIn ? (
+        {snowlumaRunning && webuiBroken && webui ? (
           <>
             <Alert tone="warn">
-              {`插件登不上 SnowLuma 控制台：${webui.message || '密码对不上'}。多半是之前手动设过密码。`}
+              {webui.code === 'locked'
+                ? `${webui.message}。先别再点，等冷却结束；还不行就重置密码。`
+                : `插件登不上 SnowLuma 控制台：${webui.message || '密码对不上'}。多半是之前手动设过密码。`}
             </Alert>
             <div className="luma-inline" style={{ marginTop: 8 }}>
               <button className="luma-btn" onClick={() => props.onShowPassword()}>{webuiPassword ? '收起密码' : '显示密码'}</button>
