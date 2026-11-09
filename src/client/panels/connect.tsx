@@ -230,7 +230,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
               <TextInput
                 readOnly
                 value={status?.snowluma.dir || ''}
-                placeholder="还没设置 SnowLuma 目录"
+                placeholder="D:\software\snowluma"
                 onClick={() => setEditing('dir')}
               />
             </div>
@@ -294,7 +294,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
                 onUserQQ(value)
               }}
               onBlur={() => void doCommitUserQQ()}
-              placeholder="管理员QQ号，机器人只听该用户的"
+              placeholder="管理员QQ号"
             />
           </label>
           {userQQError || userQQWarn ? <Alert tone="warn">{userQQError || userQQWarn}</Alert> : null}
@@ -303,7 +303,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
               助手 QQ 号<HelpTip>插件可以收到助手 QQ 号的所有消息并且操作部分功能</HelpTip>
             </span>
             <div className="luma-inline">
-              <NumberInput readOnly value={botQQ} placeholder="还没接入助手号" onClick={() => setEditing('bot')} />
+              <NumberInput readOnly value={botQQ} placeholder="助手QQ号" onClick={() => setEditing('bot')} />
             </div>
           </div>
           <div className="luma-inline" style={{ gap: 20 }}>

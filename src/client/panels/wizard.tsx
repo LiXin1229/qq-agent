@@ -456,7 +456,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   return (
     <div className="luma-card">
       <div className="luma-wiz-head">
-        <h2>设置向导</h2>
+        <h2>连接向导</h2>
         {verified ? (
           <div className="luma-wiz-note ok" style={{ marginLeft: 'auto' }}>
             <button className="luma-btn" onClick={() => props.onFinish()}>

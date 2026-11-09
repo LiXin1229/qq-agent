@@ -22,7 +22,12 @@ export interface PasswordActionsProps {
  * @param props 见 PasswordActionsProps。
  * @returns 一组并排的元素，直接放进 luma-inline 里用。
  */
-export function PasswordActions({ onRead, notify, showTip = true, refreshKey }: PasswordActionsProps): React.ReactElement {
+export function PasswordActions({
+  onRead,
+  notify,
+  showTip = true,
+  refreshKey,
+}: PasswordActionsProps): React.ReactElement {
   /** 已取到的密码；空 = 收起状态。 */
   const [password, setPassword] = React.useState('')
   /** 正在读密码。 */
@@ -90,7 +95,14 @@ export function PasswordActions({ onRead, notify, showTip = true, refreshKey }: 
     <>
       <button className="luma-btn" disabled={pending} onClick={() => void toggle()}>
         {password ? '收起密码' : '显示密码'}
-        {showTip ? <HelpTip>控制台密码由插件自动生成和保存，仅用于登录 SnowLuma 控制台（基本用不上）</HelpTip> : null}
+        {showTip ? (
+          <HelpTip>
+            控制台密码由插件自动生成和保存，仅用于登录 SnowLuma 控制台
+            <ul className="luma-tip-list">
+              <li>用户无需关心</li>
+            </ul>
+          </HelpTip>
+        ) : null}
       </button>
       {password ? (
         <button type="button" className="luma-mono luma-copyable" onClick={() => void copy()}>

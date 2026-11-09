@@ -157,14 +157,6 @@
   background: var(--dsw-alias-state-success-primary);
 }
 
-.luma-dot.warn {
-  background: var(--dsw-alias-state-warn-primary);
-}
-
-.luma-dot.err {
-  background: var(--dsw-alias-state-error-primary);
-}
-
 .luma-hero-side {
   display: flex;
   align-items: center;
@@ -948,6 +940,8 @@
   background: var(--dsw-alias-tooltip-bg);
   color: var(--dsw-static-neutral-bluish-00);
   font: var(--dsw-font-xs-13);
+  /* 气泡可能挂在 button 里，而 button 默认 text-align: center，这里显式改回左对齐。 */
+  text-align: start;
   white-space: pre-line;
   overflow-wrap: anywhere;
   /* 气泡里可能有可点击内容（如指引图），所以允许指针进入；鼠标停在气泡上时也不会消失。 */

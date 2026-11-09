@@ -81,7 +81,7 @@ export function SnowLumaDirItems(props: SnowLumaDirItemsProps): React.ReactEleme
           </HelpTip>
         </b>
         <div className="luma-inline">
-          <TextInput placeholder="C:\luma\snowluma" value={props.dir} onChange={props.onDir} />
+          <TextInput placeholder="D:\software\snowluma" value={props.dir} onChange={props.onDir} />
           <button className="luma-btn" disabled={props.checking} onClick={props.onCheck}>
             {props.checking ? '检查中' : '检查'}
           </button>

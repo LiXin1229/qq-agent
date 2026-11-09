@@ -27,7 +27,7 @@ import type { NavItem } from './ui'
 
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly NavItem[] = [
-  { id: 'wizard', label: '设置向导' },
+  { id: 'wizard', label: '连接向导' },
   { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
 ]
@@ -43,9 +43,9 @@ interface DirCheck {
   installed: boolean
 }
 
-/** 头部徽标：一句状态 + 配色。 */
+/** 头部徽标：一句状态 + 配色（只分运行中 / 其他）。 */
 interface Badge {
-  tone: 'ok' | 'warn' | 'bad' | 'idle'
+  tone: 'ok' | 'idle'
   label: string
 }
 
@@ -60,9 +60,9 @@ function badgeOf(status: StatusPayload | null, dirCheck: DirCheck | null, dir: s
   if (!status) return null
   const installed = dirCheck && dirCheck.dir === dir ? dirCheck.installed : status.snowluma.installed
   if (!dir) return { tone: 'idle', label: '未配置' }
-  if (!installed) return { tone: 'bad', label: '没找到 SnowLuma' }
+  if (!installed) return { tone: 'idle', label: '没找到 SnowLuma' }
   if (status.snowluma.running) return { tone: 'ok', label: 'SnowLuma 运行中' }
-  return { tone: 'bad', label: 'SnowLuma 未运行' }
+  return { tone: 'idle', label: 'SnowLuma 未运行' }
 }
 
 /**
@@ -78,15 +78,12 @@ function attachBadgeOf(attach: AttachResult, running: boolean): Badge {
 }
 
 /**
- * 状态点配色：正常绿、进行中黄、失败红、未配置灰。
+ * 状态点配色：运行中绿，其余灰。
  * @param tone 徽标语气。
  * @returns 状态点的修饰类名。
  */
 function toneDot(tone: Badge['tone']): string {
-  if (tone === 'ok') return 'ok'
-  if (tone === 'warn') return 'warn'
-  if (tone === 'bad') return 'err'
-  return ''
+  return tone === 'ok' ? 'ok' : ''
 }
 
 /**

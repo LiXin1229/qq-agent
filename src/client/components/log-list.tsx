@@ -40,7 +40,7 @@ export function LogList({ logs }: LogListProps): React.ReactElement {
     el.scrollTop = el.scrollHeight
   }, [logs])
 
-  if (logs.length === 0) return <p className="luma-sub">还没有日志。</p>
+  if (logs.length === 0) return <p className="luma-sub">还没有日志</p>
 
   return (
     <ul ref={listRef} className="luma-logs luma-mono" onScroll={handleScroll}>
