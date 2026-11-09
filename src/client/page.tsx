@@ -65,12 +65,14 @@ function badgeOf(status: StatusPayload | null, dirCheck: DirCheck | null, dir: s
 }
 
 /**
- * 把最近一次 QQ 进程接入结果翻译成头部徽标（只区分已接入 / 未接入）。
+ * 把 QQ 进程接入状态翻译成头部徽标（只区分已接入 / 未接入）。
+ * SnowLuma 没在运行时，注入一定跟着没了，旧的接入结论不能算数。
  * @param attach 宿主记录的最近一次接入结果。
+ * @param running SnowLuma 当前是否在运行。
  * @returns QQ 进程的接入状态徽标。
  */
-function attachBadgeOf(attach: AttachResult): Badge {
-  if (attach.at && attach.ok) return { tone: 'ok', label: 'QQ 已接入' }
+function attachBadgeOf(attach: AttachResult, running: boolean): Badge {
+  if (running && attach.at && attach.ok) return { tone: 'ok', label: 'QQ 已接入' }
   return { tone: 'idle', label: 'QQ 未接入' }
 }
 
@@ -428,8 +430,8 @@ export function LumaPage(): React.ReactElement {
   }
 
   const badge = badgeOf(status, dirCheck, dir)
-  /** 最近一次 QQ 进程接入的状态（未接入 / 已接入 / 接入失败）。 */
-  const attachBadge = status ? attachBadgeOf(status.snowluma.attach) : null
+  /** QQ 进程接入的真实状态（SnowLuma 停了就不算已接入）。 */
+  const attachBadge = status ? attachBadgeOf(status.snowluma.attach, status.snowluma.running) : null
   /** SnowLuma 是否在运行（「启动」按钮显示「已在运行」）。 */
   const snowlumaRunning = status?.snowluma.running === true
   /** 刚点过「启动」或宿主还在拉起：按钮显示「正在启动」。 */

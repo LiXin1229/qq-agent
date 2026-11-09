@@ -146,6 +146,7 @@ export function createControl(logger: Logger): LumaControl {
 
   /**
    * 后台刷新「SnowLuma 在运行」的缓存（/status 每 2 秒会调一次，这里不阻塞它）。
+   * 顺便让「QQ 已接入」跟上真实状态：SnowLuma 停了、QQ 关了都算未接入。
    * @returns 刷新后的结果。
    */
   async function refreshSnowLumaRunning(): Promise<boolean> {
@@ -157,6 +158,11 @@ export function createControl(logger: Logger): LumaControl {
       snowlumaRunning = false
     } finally {
       probingSnowLuma = false
+    }
+    try {
+      await snowluma.reconcileAttach(snowlumaRunning)
+    } catch {
+      // 对账失败不影响状态本身，下一轮再对
     }
     return snowlumaRunning
   }
@@ -275,12 +281,30 @@ export function createControl(logger: Logger): LumaControl {
 
   /**
    * 读 QQ 进程列表（面板「看看有哪些 QQ 进程」）。
+   * 认不出号的进程会让 SnowLuma 重新探测一次账号：它的账号缓存只在「脏」时刷新，
+   * 退出再登录后可能一直返回旧的 null，光靠读列表纠正不过来。
    * @returns 进程列表；控制台登不上时 ok=false + 原因。
    */
   async function snowlumaProcesses(): Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }> {
     try {
       const list = await snowluma.processes()
-      return { ok: true, list, message: list.length ? '' : 'SnowLuma 还没看到 QQ 进程：先把机器人号那个 QQ 打开' }
+      const refreshed = await Promise.all(
+        list.map(async (item) => {
+          log.info(`进程 ${item.pid} 的账号  uin: ${item.uin}`)
+          if (item.uin) return item
+          try {
+            return (await snowluma.refreshProcess(item.pid)) ?? item
+          } catch {
+            // 单个进程刷新失败不影响整张列表：保留原样，主人还能看到其他进程
+            return item
+          }
+        }),
+      )
+      return {
+        ok: true,
+        list: refreshed,
+        message: refreshed.length ? '' : 'SnowLuma 还没看到 QQ 进程：先把机器人号那个 QQ 打开',
+      }
     } catch (error) {
       return { ok: false, message: describeProcessListError(error), list: [] }
     }

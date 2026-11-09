@@ -39,15 +39,23 @@ export interface SnowLumaWebUiOptions {
 /** 控制台客户端。 */
 export interface SnowLumaWebUi {
   /** 控制台地址（面板上「打开控制台」用）。 */
-  base(): string;
+  base(): string
   /** 登录换 token；没密码 / 密码不对会抛错。 */
   login(): Promise<string>
   /** 控制台进程是否在（能回 /api/status 就算）。 */
   running(): Promise<boolean>
   /** 最近一次已知的登录结论（只读缓存，不会触发真实登录）。 */
   loginState(): { ok: boolean; message: string; code: string }
+  /** 手里有没有还在有效期内的登录 token（后台对账据此决定能不能查进程列表；没 token 就跳过，绝不触发登录）。 */
+  hasToken(): boolean
   /** 读 QQ 进程列表。 */
   processes(): Promise<SnowLumaProcess[]>
+  /**
+   * 让 SnowLuma 重新探测某个进程登录的账号（会强制作废它的账号缓存），返回最新的进程信息。
+   * @param pid 进程号。
+   * @returns 最新进程信息；控制台没给回来时是 null。
+   */
+  refreshProcess(pid: number): Promise<SnowLumaProcess | null>
   /** 给某个进程注入 hook。 */
   load(pid: number): Promise<{ ok: boolean; message: string }>
   /** 撤销某个进程的注入。 */
@@ -86,6 +94,32 @@ export class SnowLumaWebUiError extends Error {
     this.name = 'SnowLumaWebUiError'
     this.status = options.status ?? 0
     this.code = options.code ?? ''
+  }
+}
+
+/**
+ * 把一个 /api/processes 条目裁剪成面板用的结构。
+ * @param item 控制台返回的原始条目。
+ * @returns 进程信息；不是对象或 pid 不合法时给 null。
+ */
+function toProcess(item: unknown): SnowLumaProcess | null {
+  if (!item || typeof item !== 'object') return null
+  const raw = item as Record<string, unknown>
+  const pid = Number(raw.pid) || 0
+  if (pid <= 0) return null
+  const account = (raw.account && typeof raw.account === 'object' ? raw.account : {}) as Record<string, unknown>
+  // SnowLuma 认不出号时可能给 null / '' / '0'：统一按空串处理，别当成真实账号
+  const rawUin = String(account.uin ?? raw.uin ?? '').trim()
+  return {
+    pid,
+    name: typeof raw.name === 'string' ? raw.name : '',
+    injected: raw.injected === true,
+    connected: raw.connected === true,
+    loggedIn: raw.loggedIn === true,
+    status: typeof raw.status === 'string' ? raw.status : '',
+    error: typeof raw.error === 'string' ? raw.error : '',
+    uin: rawUin === '0' ? '' : rawUin,
+    nickname: typeof account.nickname === 'string' ? account.nickname : '',
   }
 }
 
@@ -173,7 +207,12 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
       last = { ok: false, message: `连不上 SnowLuma 控制台（${base()}）：${(error as Error).message}`, code: 'offline' }
       throw new SnowLumaWebUiError(last.message, { code: 'offline' })
     }
-    const body = (await response.json().catch(() => ({}))) as { success?: boolean; token?: string; message?: string; mustChangePassword?: boolean }
+    const body = (await response.json().catch(() => ({}))) as {
+      success?: boolean
+      token?: string
+      message?: string
+      mustChangePassword?: boolean
+    }
     if (body.mustChangePassword) {
       last = { ok: false, message: 'SnowLuma 要求先在它自己的控制台里改一次密码', code: 'must-change' }
       blocked = { password: pw, code: 'must-change', message: last.message, until: Infinity }
@@ -243,7 +282,9 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
         signal: AbortSignal.timeout(20000),
       })
     } catch (error) {
-      throw new SnowLumaWebUiError(`连不上 SnowLuma 控制台（${base()}）：${(error as Error).message}`, { code: 'offline' })
+      throw new SnowLumaWebUiError(`连不上 SnowLuma 控制台（${base()}）：${(error as Error).message}`, {
+        code: 'offline',
+      })
     }
     const body = (await response.json().catch(() => ({}))) as T & { message?: string }
     if (response.status === 401 && auth) {
@@ -280,35 +321,33 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
         return false
       }
     },
+    hasToken(): boolean {
+      return Boolean(token && tokenPassword === password() && Date.now() - tokenAt < TOKEN_TTL)
+    },
     async processes(): Promise<SnowLumaProcess[]> {
       const body = await api<{ list?: unknown[] }>('/api/processes')
       const list = Array.isArray(body.list) ? body.list : []
-      return list
-        .filter((item): item is Record<string, unknown> => Boolean(item) && typeof item === 'object')
-        .map((item) => {
-          const account = (item.account && typeof item.account === 'object' ? item.account : {}) as Record<string, unknown>
-          // SnowLuma 认不出号时可能给 null / '' / '0'：统一按空串处理，别当成真实账号
-          const rawUin = String(account.uin ?? item.uin ?? '').trim()
-          return {
-            pid: Number(item.pid) || 0,
-            name: typeof item.name === 'string' ? item.name : '',
-            injected: item.injected === true,
-            connected: item.connected === true,
-            loggedIn: item.loggedIn === true,
-            status: typeof item.status === 'string' ? item.status : '',
-            error: typeof item.error === 'string' ? item.error : '',
-            uin: rawUin === '0' ? '' : rawUin,
-            nickname: typeof account.nickname === 'string' ? account.nickname : '',
-          }
-        })
-        .filter((item) => item.pid > 0)
+      return list.map(toProcess).filter((item): item is SnowLumaProcess => item !== null)
+    },
+    /**
+     * 让 SnowLuma 重新探测某个进程登录的账号（会强制作废它的账号缓存）。
+     * @param pid 进程号。
+     * @returns 最新进程信息；控制台没给回来时是 null。
+     */
+    async refreshProcess(pid: number): Promise<SnowLumaProcess | null> {
+      const body = await api<{ success?: boolean; process?: unknown }>('/api/processes/' + pid + '/refresh', {
+        method: 'POST',
+      })
+      return body.success === true ? toProcess(body.process) : null
     },
     async load(pid: number): Promise<{ ok: boolean; message: string }> {
       const body = await api<{ success?: boolean; message?: string }>(`/api/processes/${pid}/load`, { method: 'POST' })
       return { ok: body.success === true, message: body.message || (body.success ? '' : '注入失败') }
     },
     async unload(pid: number): Promise<{ ok: boolean; message: string }> {
-      const body = await api<{ success?: boolean; message?: string }>(`/api/processes/${pid}/unload`, { method: 'POST' })
+      const body = await api<{ success?: boolean; message?: string }>(`/api/processes/${pid}/unload`, {
+        method: 'POST',
+      })
       return { ok: body.success === true, message: body.message || (body.success ? '' : '撤销失败') }
     },
     resetToken(): void {

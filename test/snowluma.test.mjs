@@ -354,6 +354,28 @@ test('认不出号的进程不止一个时拒绝注入', async () => {
   }
 })
 
+test('机器人号退出登录（唯一进程认不出号）时拒绝接入', async () => {
+  const webui = await startFakeWebui({
+    processes: [{ pid: 61, name: 'QQ.exe', injected: false, connected: false, loggedIn: false, account: null }],
+  })
+  useDataDir({
+    botQQ: BOT_UIN,
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: WEBUI_PASSWORD },
+  })
+  const host = await mountHost()
+  try {
+    const result = await call(host.routes, '/luma/api/snowluma/attach', { method: 'POST' })
+    assert.equal(result.ok, false)
+    assert.match(result.message, /退出登录/)
+    assert.deepEqual(webui.state.loaded, [], '认不出号时不能注入，也不能谎报已接入')
+    const status = await call(host.routes, '/luma/api/status')
+    assert.equal(status.snowluma.attach.ok, false)
+  } finally {
+    host.dispose()
+    webui.close()
+  }
+})
+
 test('状态轮询不登录；密码错误后也不反复尝试', async () => {
   // 假控制台的密码和插件存的不一样：登录必然失败
   const webui = await startFakeWebui({ processes: [], password: '另一个密码-abcd' })
