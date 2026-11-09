@@ -3,7 +3,7 @@
 // 为什么不直接 console.log：宿主跑在 DSH 的 Node 进程里，面板要能看到「刚才发生了什么」，
 // 所以必须留一份在内存里，由 /luma/api/logs 读出来。
 
-import { appendFileSync, readdirSync, statSync, unlinkSync } from 'node:fs'
+import { appendFileSync, readdirSync, rmSync, statSync, unlinkSync } from 'node:fs'
 import { join } from 'node:path'
 
 import { dataDir, ensureDir } from './store.js'
@@ -39,6 +39,8 @@ export interface Logger {
   child(area: string): LogSink
   /** 取最近的若干条（新的在后）。 */
   recent(limit?: number): LogEntry[]
+  /** 清空内存缓冲和日志文件（调试用「清空插件数据」）。 */
+  clear(): void
 }
 
 /** DSH 宿主 logger 的最小形态（没有也不影响插件日志）。 */
@@ -145,6 +147,14 @@ export function createLogger(options: { dsh?: DshLoggerHost; retainDays?: number
     },
     recent(limit = 200): LogEntry[] {
       return ring.slice(-limit)
+    },
+    clear(): void {
+      ring.length = 0
+      try {
+        rmSync(dataDir('logs'), { recursive: true, force: true })
+      } catch {
+        // 删不掉就留着，不影响配置重置
+      }
     },
   }
 }

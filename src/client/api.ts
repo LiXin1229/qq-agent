@@ -126,6 +126,15 @@ export function openLogsDir(): Promise<{ ok: boolean; message: string }> {
 }
 
 /**
+ * 清空插件保存的配置、日志和会话缓存（调试用）。
+ * 浏览器里的 localStorage 由面板自己清，清完需要整页重载。
+ * @returns 是否清空成功。
+ */
+export function resetPluginData(): Promise<{ ok: boolean; message?: string }> {
+  return callApi<{ ok: boolean; message?: string }>('/reset', { method: 'POST' })
+}
+
+/**
  * 让宿主在后台启动 SnowLuma（不会弹窗口）。
  * @returns 启动结果与一句话说明；宿主等到端口开始监听才回。
  */

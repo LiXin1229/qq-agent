@@ -6,6 +6,7 @@
 // 不认面板 UI，所以能脱离 webServer 单独测试。
 
 import { spawn } from 'node:child_process'
+import { rmSync } from 'node:fs'
 
 import { loadConfig, mergeConfig, saveConfig } from '../core/config.js'
 import type { LumaConfig } from '../core/config.js'
@@ -79,6 +80,8 @@ export interface LumaControl {
   logs(limit?: number): { ok: true; logs: LogEntry[] }
   /** 在系统文件管理器里打开日志文件夹（面板「打开日志文件夹」按钮）。 */
   openLogsDir(): Promise<{ ok: boolean; message: string }>
+  /** 清空插件数据（配置 + 日志 + 会话缓存），面板「调试」按钮用。 */
+  reset(): { ok: true; config: LumaConfig; status: PanelStatus }
   /** 校验某个目录是不是能用的 SnowLuma（面板输入框边上的即时检查，不动已保存的配置）。 */
   checkDir(dir: string): { ok: true; installed: boolean; reason: string; version: string }
   /** 启动 SnowLuma（面板「启动 SnowLuma」按钮）。 */
@@ -466,6 +469,20 @@ export function createControl(logger: Logger): LumaControl {
     },
     logs(limit = 200): { ok: true; logs: LogEntry[] } {
       return { ok: true, logs: logger.recent(limit) }
+    },
+    reset(): { ok: true; config: LumaConfig; status: PanelStatus } {
+      // 先清会话缓存，避免重置后还显示旧的接入结论 / 昵称 / 登录 token
+      snowluma.reset()
+      snowlumaRunning = false
+      try {
+        rmSync(dataDir(), { recursive: true, force: true })
+      } catch (error) {
+        log.warn(`删除插件数据目录失败：${(error as Error).message}`)
+      }
+      logger.clear()
+      cfg = loadConfig()
+      log.info('已清空插件数据：配置和日志回到初始状态')
+      return { ok: true, config: cfg, status: status() }
     },
     openLogsDir,
     checkDir(dir: string): { ok: true; installed: boolean; reason: string; version: string } {

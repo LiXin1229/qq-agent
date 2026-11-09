@@ -12,6 +12,7 @@ import {
   listSnowLumaProcesses,
   openLogsDir as openLogsDirApi,
   readSnowLumaPassword,
+  resetPluginData,
   resetSnowLumaPassword as resetSnowLumaPasswordApi,
   sendTestMessage,
   startSnowLuma,
@@ -24,6 +25,7 @@ import { WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
 import { ChatGlyph, NavBar } from './ui'
 import type { NavItem } from './ui'
+import { ToastView, useToast } from './components/toast'
 
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly NavItem[] = [
@@ -116,6 +118,9 @@ export function LumaPage(): React.ReactElement {
   const [awaitingSnowLuma, setAwaitingSnowLuma] = React.useState(false)
   /** 刚点了「接入机器人号」，还没等到结果。 */
   const [attaching, setAttaching] = React.useState(false)
+  /** 刚点了「清空数据」，还没等到宿主返回。 */
+  const [resettingData, setResettingData] = React.useState(false)
+  const { toast, showToast } = useToast()
   const [tab, setTab] = React.useState<ModuleId>(readTab)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
@@ -340,6 +345,43 @@ export function LumaPage(): React.ReactElement {
   }
 
   /**
+   * 清空插件数据（调试用）：宿主删配置和日志，这里再清掉浏览器里记住的向导进度 / 模块，然后整页重载。
+   * 重载后配置是空的，首启判定会把面板拉回「连接向导」。
+   * @returns 宿主是否清空成功（成功后页面会直接重载）。
+   */
+  const resetData = async (): Promise<{ ok: boolean; message: string }> => {
+    const result = await resetPluginData()
+    if (!result.ok) return { ok: false, message: result.message || '清空插件数据失败' }
+    try {
+      for (const key of Object.keys(localStorage)) {
+        if (key.startsWith('luma.')) localStorage.removeItem(key)
+      }
+    } catch {
+      // 隐私模式下清不掉也不影响：配置已经是空的，重载后仍会停在向导
+    }
+    window.location.reload()
+    return { ok: true, message: '已清空插件数据' }
+  }
+
+  /**
+   * 点头部「清空数据」：确认后清空插件数据，成功后页面整页重载回到首次打开的状态。
+   * @returns 无。
+   */
+  const doResetData = async (): Promise<void> => {
+    if (
+      !window.confirm(
+        '会清空插件保存的配置、日志和向导进度，页面重载后回到第一次打开的状态。SnowLuma 本身不会被卸载，确定继续？',
+      )
+    ) {
+      return
+    }
+    setResettingData(true)
+    const result = await resetData()
+    setResettingData(false)
+    if (!result.ok) showToast(result.message || '清空插件数据失败', true)
+  }
+
+  /**
    * 改「每次启动 DSH 时自动启动 SnowLuma」：开关立即生效，不跟「保存设置」一起提交
    * （只提交这两个字段，输入框里还没保存的目录不会被顺手写进配置）。
    * 自动接入依赖 SnowLuma 在运行，所以关掉自动启动时连带关掉自动接入。
@@ -507,6 +549,9 @@ export function LumaPage(): React.ReactElement {
               disabled
               title="总开关暂未接入"
             />
+            <button className="luma-btn" disabled={resettingData} onClick={() => void doResetData()}>
+              {resettingData ? '正在清空' : '清空数据'}
+            </button>
           </div>
         </div>
 
@@ -566,6 +611,7 @@ export function LumaPage(): React.ReactElement {
           </div>
         </div>
       </div>
+      <ToastView toast={toast} />
     </div>
   )
 }

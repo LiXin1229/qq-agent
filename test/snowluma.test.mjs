@@ -6,7 +6,7 @@
 // 依赖 dist/host.js（由 npm test 先 build:host），所以断言的是「DSH 真正会加载的那份产物」。
 
 import assert from 'node:assert/strict'
-import { mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from 'node:fs'
 import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
@@ -231,6 +231,33 @@ test('目录检查：有 index.mjs 就认，没有就说清原因', async () => 
     })
     assert.equal(missing.installed, false)
     assert.match(missing.reason, /index\.mjs/)
+  } finally {
+    host.dispose()
+  }
+})
+
+test('清空插件数据：配置和日志回到初始状态', async () => {
+  const dataDir = useDataDir({
+    botQQ: BOT_UIN,
+    userQQ: '10002',
+    autoAttach: true,
+    snowluma: { dir: snowlumaDir, autoStart: true, webuiPort: 5099, webuiPassword: WEBUI_PASSWORD, passwordAuto: true },
+  })
+  mkdirSync(join(dataDir, 'logs'), { recursive: true })
+  writeFileSync(join(dataDir, 'logs', 'luma-old.log'), '旧日志')
+  const host = await mountHost()
+  try {
+    const reset = await call(host.routes, '/luma/api/reset', { method: 'POST' })
+    assert.equal(reset.ok, true)
+    assert.equal(reset.config.botQQ, '')
+    assert.equal(reset.config.userQQ, '')
+    assert.equal(reset.config.snowluma.dir, '')
+    assert.equal(existsSync(join(dataDir, 'config.json')), false, 'config.json 应该被删掉')
+    assert.equal(existsSync(join(dataDir, 'logs', 'luma-old.log')), false, '旧日志应该被删掉')
+
+    const after = await call(host.routes, '/luma/api/config')
+    assert.equal(after.config.botQQ, '')
+    assert.equal(after.config.snowluma.autoStart, false)
   } finally {
     host.dispose()
   }

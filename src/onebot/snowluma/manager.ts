@@ -95,6 +95,8 @@ export interface SnowLumaManager {
   password(): string
   /** 重置控制台密码：停掉 SnowLuma → 删旧凭据 → 用新密码重启。 */
   resetPassword(): Promise<SnowLumaResult>
+  /** 清空本次会话的缓存（接入结论 / 昵称 / 控制台 token），不动正在运行的进程。 */
+  reset(): void
   /** 插件卸载时调用：只关掉自己启动的那个进程。 */
   dispose(): void
   /** 插件启动的那个 SnowLuma 进程（面板据此决定要不要显示「停止」）。 */
@@ -725,6 +727,16 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       webui.resetToken()
       options.savePassword(generatePassword(), true)
       return startOnce()
+    },
+    reset(): void {
+      lastAttach = { at: 0, ok: false, message: '' }
+      pendingVerify = null
+      lastInjectedPid = null
+      botNickname = ''
+      botNicknameFor = ''
+      lastReconcileAt = 0
+      webui.resetToken()
+      log.info('已清空 SnowLuma 会话缓存')
     },
     dispose(): void {
       const proc = child
