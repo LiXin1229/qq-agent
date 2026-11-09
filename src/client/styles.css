@@ -258,6 +258,21 @@
   cursor: default;
 }
 
+/* 小号开关：连接页的「自动启动 / 自动接入」用 */
+.luma-switch.sm {
+  width: 28px;
+  height: 16px;
+}
+
+.luma-switch.sm::after {
+  width: 12px;
+  height: 12px;
+}
+
+.luma-switch.sm[aria-checked='true']::after {
+  transform: translateX(12px);
+}
+
 /* ---------- 模块导航（分段控件） ---------- */
 
 .luma-nav {
@@ -390,12 +405,43 @@
   border-color: var(--dsw-alias-state-business-primary);
 }
 
+/* 数字输入框：比普通输入框短，避免在网格里撑满整行 */
+.luma-number-input {
+  width: 220px;
+}
+
+/* 文本输入框：比数字输入框长一点 */
+.luma-input.luma-text-input {
+  width: 340px;
+}
+
+/* 只读展示框：底色压低，和可编辑输入框区分开 */
+.luma-input[readonly] {
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  cursor: default;
+}
+
+/* 只读框聚焦时边框保持原样，不出现蓝色的可编辑提示 */
+.luma-input[readonly]:focus {
+  border-color: var(--dsw-alias-border-l4);
+}
+
+/* 可点击的只读框：整块当按钮用，鼠标变成手型 */
+.luma-input.luma-clickable {
+  cursor: pointer;
+}
+
 /* ---------- 提示与警示 ---------- */
 
 .luma-alert {
   display: flex;
   align-items: flex-start;
   gap: 8px;
+  /* 底色只包住文字本身，不铺满整行 */
+  width: fit-content;
+  max-width: 100%;
+  align-self: flex-start;
   margin-top: 12px;
   padding: 10px 12px;
   border-radius: var(--dsw-radius-md);
@@ -420,6 +466,16 @@
   color: var(--dsw-alias-label-tertiary);
 }
 
+/* 字段里的警示条：跟着输入框走第二列，别被自动排进 96px 的标签列 */
+.luma-field > .luma-alert {
+  grid-column: 2;
+}
+
+/* 表单里的警示条：间距由 .luma-form 的 gap 控制，不再额外加顶部间距 */
+.luma-form > .luma-alert {
+  margin-top: 0;
+}
+
 .luma-sub {
   margin: 6px 0 0;
   color: var(--dsw-alias-label-tertiary);
@@ -431,6 +487,7 @@
 .luma-rows {
   display: grid;
   grid-template-columns: 64px 1fr;
+  align-items: center;
   gap: 6px 12px;
   margin: 12px 0 0;
 }
@@ -532,6 +589,19 @@
   font-family: var(--ds-font-family-code);
   font-size: 12px;
   line-height: 18px;
+}
+
+/* 点击即复制的纯文本：去掉按钮外观，只在悬停时加下划线提示可点 */
+.luma-copyable {
+  padding: 0;
+  border: 0;
+  background: transparent;
+  color: inherit;
+  cursor: pointer;
+}
+
+.luma-copyable:hover {
+  text-decoration: underline;
 }
 
 /* ---------- 设置向导 ---------- */
@@ -751,8 +821,9 @@
   margin-top: 8px;
 }
 
-/* 向导里的输入框和按钮同一行：输入框吃掉剩余宽度，按钮不被挤到下一行。 */
-.luma-wiz-body .luma-inline > .luma-input {
+/* 向导里的输入框和按钮同一行：输入框吃掉剩余宽度，按钮不被挤到下一行。
+   文本 / 数字输入框（TextInput、NumberInput）有固定宽度，不参与这条规则。 */
+.luma-wiz-body .luma-inline > .luma-input:not(.luma-text-input):not(.luma-number-input) {
   flex: 1 1 220px;
   width: auto;
   min-width: 0;
@@ -884,7 +955,7 @@
   z-index: 10;
   box-sizing: border-box;
   width: max-content;
-  max-width: min(240px, 60vw);
+  max-width: min(280px, 60vw);
   padding: 3px 7px;
   border-radius: var(--dsw-radius-sm);
   background: var(--dsw-alias-tooltip-bg);
@@ -901,6 +972,27 @@
     opacity 120ms var(--ds-ease-in-out),
     transform 120ms var(--ds-ease-in-out),
     visibility 120ms var(--ds-ease-in-out);
+}
+
+/* 气泡里的要点清单：白色圆点，和正文拉开一点距离。 */
+.luma-tip-list {
+  /* 显式声明，避免从外层 list-style: none 的列表（如 .luma-wiz-list）继承后丢掉圆点。 */
+  list-style: disc;
+  margin: 0;
+  padding-left: 14px;
+}
+
+.luma-tip-list > li {
+  white-space: nowrap;
+}
+
+.luma-tip-list > li::marker {
+  color: var(--dsw-static-neutral-bluish-00);
+}
+
+/* 清单里的句子不换行，气泡跟着放宽，避免文字顶到 240px 的边缘。 */
+.luma-tip-bubble:has(.luma-tip-list) {
+  max-width: min(420px, calc(100vw - 48px));
 }
 
 /* 图标与气泡之间留了 6px 空隙：用一块透明区域桥接，鼠标移向气泡时不会中断 hover。 */

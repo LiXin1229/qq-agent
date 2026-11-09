@@ -11,7 +11,7 @@ import {
   EMPTY_DRAFT,
   listSnowLumaProcesses,
   readSnowLumaPassword,
-  resetSnowLumaPassword,
+  resetSnowLumaPassword as resetSnowLumaPasswordApi,
   sendTestMessage,
   startSnowLuma,
   unloadSnowLuma,
@@ -27,7 +27,7 @@ import type { NavItem } from './ui'
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly NavItem[] = [
   { id: 'wizard', label: '设置向导' },
-  { id: 'connect', label: '连接' },
+  { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
 ]
 
@@ -114,12 +114,6 @@ export function LumaPage(): React.ReactElement {
   const [awaitingSnowLuma, setAwaitingSnowLuma] = React.useState(false)
   /** 刚点了「接入机器人号」，还没等到结果。 */
   const [attaching, setAttaching] = React.useState(false)
-  /** 点「看看有哪些 QQ 进程」拿到的列表。 */
-  const [processes, setProcesses] = React.useState<SnowLumaProcess[]>([])
-  /** 进程列表旁边的一句话（出错原因 / 空列表提示）。 */
-  const [processesNote, setProcessesNote] = React.useState('')
-  /** 点「显示密码」后拿到的控制台密码（空 = 收起）。 */
-  const [webuiPassword, setWebuiPassword] = React.useState('')
   const [tab, setTab] = React.useState<ModuleId>(readTab)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
@@ -183,9 +177,6 @@ export function LumaPage(): React.ReactElement {
     setAvatarBroken(false)
   }, [botQQ])
 
-  /** 输入框内容是否和已保存的配置不一致。 */
-  const dirty = JSON.stringify(draft) !== savedSnapshot
-
   /**
    * 保存表单里的设置（目录 / 机器人号 / 主人号 / 自动启动）。
    * @returns 是否保存成功。
@@ -236,6 +227,19 @@ export function LumaPage(): React.ReactElement {
     const result = await attachSnowLuma()
     await refresh()
     setAttaching(false)
+    return result
+  }
+
+  /**
+   * 重置控制台密码：宿主会停掉 SnowLuma、删旧凭据、生成新密码再重启。
+   * @returns 结果与一句话说明。
+   */
+  const resetPassword = async (): Promise<{ ok: boolean; message: string }> => {
+    setAwaitingSnowLuma(true)
+    await saveIfDirty()
+    const result = await resetSnowLumaPasswordApi()
+    await refresh()
+    setAwaitingSnowLuma(false)
     return result
   }
 
@@ -292,23 +296,7 @@ export function LumaPage(): React.ReactElement {
    * @returns 进程列表与一句话说明。
    */
   const listProcesses = async (): Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }> => {
-    const result = await listSnowLumaProcesses()
-    setProcesses(result.list ?? [])
-    setProcessesNote(result.message ?? '')
-    return result
-  }
-
-  /**
-   * 显示 / 收起控制台密码（只在本机面板里看）。
-   * @returns 无。
-   */
-  const togglePassword = async (): Promise<void> => {
-    if (webuiPassword) {
-      setWebuiPassword('')
-      return
-    }
-    const result = await readSnowLumaPassword()
-    setWebuiPassword(result.password || '')
+    return listSnowLumaProcesses()
   }
 
   /**
@@ -318,18 +306,6 @@ export function LumaPage(): React.ReactElement {
   const readPassword = async (): Promise<string> => {
     const result = await readSnowLumaPassword()
     return result.password || ''
-  }
-
-  /**
-   * 重置控制台密码：宿主会停掉 SnowLuma、换新密码再启动，所以机器人号得重新接入。
-   * @returns 无。
-   */
-  const resetPassword = async (): Promise<void> => {
-    setBusy(true)
-    setWebuiPassword('')
-    await resetSnowLumaPassword()
-    await refresh()
-    setBusy(false)
   }
 
   /**
@@ -345,31 +321,51 @@ export function LumaPage(): React.ReactElement {
 
   /**
    * 改「每次启动 DSH 时自动启动 SnowLuma」：开关立即生效，不跟「保存设置」一起提交
-   * （只提交这一个字段，输入框里还没保存的目录不会被顺手写进配置）。
+   * （只提交这两个字段，输入框里还没保存的目录不会被顺手写进配置）。
+   * 自动接入依赖 SnowLuma 在运行，所以关掉自动启动时连带关掉自动接入。
    * @param value 勾选后的值。
-   * @returns 无。
+   * @returns 保存结果与一句话说明。
    */
-  const setAutoStart = async (value: boolean): Promise<void> => {
+  const setAutoStart = async (value: boolean): Promise<{ ok: boolean; message?: string }> => {
     const before = draft.snowluma.autoStart
-    setDraft((prev) => ({ ...prev, snowluma: { ...prev.snowluma, autoStart: value } }))
+    const beforeAttach = draft.autoAttach
+    setDraft((prev) => ({
+      ...prev,
+      snowluma: { ...prev.snowluma, autoStart: value },
+      autoAttach: value ? prev.autoAttach : false,
+    }))
     setBusy(true)
-    const result = await callApi<{ ok: boolean; config?: ConfigDraft }>('/config', {
+    const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config', {
       method: 'POST',
-      body: JSON.stringify({ snowluma: { autoStart: value } }),
+      body: JSON.stringify(value ? { snowluma: { autoStart: true } } : { snowluma: { autoStart: false }, autoAttach: false }),
     })
     if (result.config) setSavedSnapshot(JSON.stringify(result.config))
-    if (!result.ok) setDraft((prev) => ({ ...prev, snowluma: { ...prev.snowluma, autoStart: before } }))
+    if (!result.ok) {
+      setDraft((prev) => ({ ...prev, snowluma: { ...prev.snowluma, autoStart: before }, autoAttach: beforeAttach }))
+    }
     await refresh()
     setBusy(false)
+    return result
   }
 
   /**
-   * 改机器人号。
-   * @param value 新值。
-   * @returns 无。
+   * 改「每次启动 DSH 时自动接入助手号」：只提交这一个字段，不碰没保存的目录。
+   * @param value 勾选后的值。
+   * @returns 保存结果与一句话说明。
    */
-  const setBotQQ = (value: string): void => {
-    setDraft((prev) => ({ ...prev, botQQ: value }))
+  const setAutoAttach = async (value: boolean): Promise<{ ok: boolean; message?: string }> => {
+    const before = draft.autoAttach
+    setDraft((prev) => ({ ...prev, autoAttach: value }))
+    setBusy(true)
+    const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config', {
+      method: 'POST',
+      body: JSON.stringify({ autoAttach: value }),
+    })
+    if (result.config) setSavedSnapshot(JSON.stringify(result.config))
+    if (!result.ok) setDraft((prev) => ({ ...prev, autoAttach: before }))
+    await refresh()
+    setBusy(false)
+    return result
   }
 
   /**
@@ -379,6 +375,32 @@ export function LumaPage(): React.ReactElement {
    */
   const setUserQQ = (value: string): void => {
     setDraft((prev) => ({ ...prev, userQQ: value }))
+  }
+
+  /**
+   * 管理员号失焦时保存：只提交 userQQ，输入框里没保存的其它草稿不会被顺手写进配置。
+   * 空值允许保存（等于清空）；非空时校验 5~11 位且不能和助手号相同。
+   * @returns 保存结果与一句话说明。
+   */
+  const commitUserQQ = async (): Promise<{ ok: boolean; message?: string }> => {
+    const value = draft.userQQ.trim()
+    if (value && !/^\d{5,11}$/.test(value)) {
+      return { ok: false, message: '管理员 QQ 号需为 5~11 位数字' }
+    }
+    if (value && botQQ && value === botQQ) {
+      return { ok: false, message: '管理员 QQ 号不能和助手号相同' }
+    }
+    const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config', {
+      method: 'POST',
+      body: JSON.stringify({ userQQ: value }),
+    })
+    if (result.config) {
+      // 只把管理员号对齐成去掉空白后的值，保留输入框里其它没保存的草稿
+      setDraft((prev) => ({ ...prev, userQQ: value }))
+      setSavedSnapshot(JSON.stringify(result.config))
+    }
+    await refresh()
+    return { ok: result.ok !== false, message: result.message }
   }
 
   /**
@@ -489,24 +511,25 @@ export function LumaPage(): React.ReactElement {
               <ConnectPanel
                 status={status}
                 draft={draft}
-                dirty={dirty}
                 busy={busy}
                 snowlumaRunning={snowlumaRunning}
                 snowlumaStarting={snowlumaStarting}
                 attaching={attaching}
-                processes={processes}
-                processesNote={processesNote}
-                webuiPassword={webuiPassword}
-                onBotQQ={setBotQQ}
                 onUserQQ={setUserQQ}
+                onUserQQCommit={commitUserQQ}
+                onAutoStart={setAutoStart}
+                onAutoAttach={setAutoAttach}
+                onStartSnowLuma={launchSnowLuma}
+                onAttach={attach}
+                onReadPassword={readPassword}
+                onResetPassword={resetPassword}
+                onTestSend={testSend}
                 onDir={setSnowLumaDir}
-                onAutoStart={(value) => void setAutoStart(value)}
-                onSave={() => void save()}
-                onStartSnowLuma={() => void launchSnowLuma()}
-                onAttach={() => void attach()}
-                onListProcesses={() => void listProcesses()}
-                onShowPassword={() => void togglePassword()}
-                onResetPassword={() => void resetPassword()}
+                onSave={save}
+                onRefresh={() => void refresh()}
+                onListProcesses={listProcesses}
+                onAttachProcess={attachProcess}
+                onUnload={unloadProcess}
               />
             )}
           </div>

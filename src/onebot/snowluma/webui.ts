@@ -5,7 +5,6 @@
 // 所以这里只管「拿密码换 token」，token 过期或密码变了就重新登录。
 
 import { registerSecret } from '../../core/redact.js'
-import type { LogSink } from '../../core/logger.js'
 
 /** 控制台里一个 QQ 进程的状态（字段裁剪自 /api/processes）。 */
 export interface SnowLumaProcess {
@@ -35,8 +34,6 @@ export interface SnowLumaWebUiOptions {
   port: () => number
   /** 控制台密码（现取）。 */
   password: () => string
-  /** 日志出口。 */
-  log: LogSink
 }
 
 /** 控制台客户端。 */
@@ -98,7 +95,7 @@ export class SnowLumaWebUiError extends Error {
  * @returns 客户端实例（token 缓存在闭包里）。
  */
 export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebUi {
-  const { port, password, log } = options
+  const { port, password } = options
   let token = ''
   let tokenAt = 0
   let tokenPassword = ''
@@ -308,12 +305,10 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
     },
     async load(pid: number): Promise<{ ok: boolean; message: string }> {
       const body = await api<{ success?: boolean; message?: string }>(`/api/processes/${pid}/load`, { method: 'POST' })
-      log.info(`给 QQ 进程 ${pid} 注入：${body.success ? '成功' : body.message || '失败'}`)
       return { ok: body.success === true, message: body.message || (body.success ? '' : '注入失败') }
     },
     async unload(pid: number): Promise<{ ok: boolean; message: string }> {
       const body = await api<{ success?: boolean; message?: string }>(`/api/processes/${pid}/unload`, { method: 'POST' })
-      log.info(`撤销 QQ 进程 ${pid} 的注入：${body.success ? '成功' : body.message || '失败'}`)
       return { ok: body.success === true, message: body.message || (body.success ? '' : '撤销失败') }
     },
     resetToken(): void {

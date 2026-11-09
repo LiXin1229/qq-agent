@@ -5,9 +5,12 @@
 import * as React from 'react'
 
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
-import { DOWNLOAD_PAGE, checkSnowLumaDir, formatClock } from '../api'
-import { Alert, BackGlyph } from '../ui'
+import { DOWNLOAD_PAGE, checkSnowLumaDir } from '../api'
+import { Alert, BackGlyph, NumberInput } from '../ui'
 import { HelpTip } from '../components/help-tip'
+import { PasswordActions } from '../components/password-actions'
+import { AttachItems, SnowLumaDirItems } from '../components/snowluma-setup'
+import { ToastView, useToast } from '../components/toast'
 import { checkQQ } from '../utils/wizard-validate'
 import type { GatewayDirCheck } from '../utils/wizard-gateway'
 import { describeGatewayCheck, isGatewayInstalled } from '../utils/wizard-gateway'
@@ -18,8 +21,8 @@ import {
   readConsent,
   rememberConsent,
 } from '../utils/wizard-start'
-import { canInjectProcess, describeProcess, isKnownQQ } from '../utils/wizard-attach'
-// 解压后的目录长什么样：气泡里的缩略图，点开看大图。
+import { isKnownQQ } from '../utils/wizard-attach'
+// 解压后的目录长什么样：点开看大图。
 import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 
 /** 三个步骤的标题，顺序就是向导的推进顺序。 */
@@ -29,13 +32,7 @@ const STEPS = ['启动 SnowLuma', '接入助手 QQ 号', '完成'] as const
 const STEP_KEY = 'luma.wizard.step.v3'
 
 /** 正在进行的操作：用来禁用按钮并显示进行中的文字。 */
-type Pending = '' | 'save' | 'check' | 'start' | 'password' | 'attach' | 'processes' | 'test'
-
-/** 底部提示：一句话说明 + 是否是出错。 */
-interface Toast {
-  text: string
-  err: boolean
-}
+type Pending = '' | 'save' | 'check' | 'start' | 'attach' | 'processes' | 'test'
 
 /** 「设置向导」需要的全部输入。 */
 export interface WizardPanelProps {
@@ -89,10 +86,6 @@ function readStep(): number {
 export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [step, setStep] = React.useState<number>(readStep)
   const [consented, setConsented] = React.useState<boolean>(() => readConsent(getConsentStorage()))
-  /** 协议勾选框：必须用户自己点，手动勾选后才能点「同意」。 */
-  const [agreed, setAgreed] = React.useState(false)
-  /** 点「显示密码」后拿到的控制台密码（空 = 收起）。 */
-  const [password, setPassword] = React.useState('')
   /** 进程列表；null = 还没读过。 */
   const [processes, setProcesses] = React.useState<SnowLumaProcess[] | null>(null)
   /** 进程列表旁边的一句话（出错原因 / 空列表提示）。 */
@@ -101,37 +94,12 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [dirCheck, setDirCheck] = React.useState<GatewayDirCheck | null>(null)
   /** 指引图放大层是否打开。 */
   const [guideOpen, setGuideOpen] = React.useState(false)
-  /** 是否点过下载页链接：点过就把「下载 SnowLuma」这一步标为完成。 */
-  const [downloaded, setDownloaded] = React.useState(false)
   /** 自测消息是否发送成功：成功后把「自测」这一步标为完成。 */
   const [testOk, setTestOk] = React.useState(false)
   const [pending, setPending] = React.useState<Pending>('')
-  const [toast, setToast] = React.useState<Toast | null>(null)
-  const toastTimer = React.useRef<number | null>(null)
+  const { toast, showToast } = useToast()
   /** 进入第 2 步时只自动读一次进程列表，避免每次渲染都请求。 */
   const autoLoaded = React.useRef(false)
-
-  /**
-   * 弹一条底部提示，3.2 秒后自动收起。
-   * @param text 提示文字。
-   * @param err 是否按出错配色。
-   * @returns 无。
-   */
-  const showToast = (text: string, err = false): void => {
-    // 空文本没有内容可显示，直接忽略，避免弹出空白提示条
-    if (!text) return
-    setToast({ text, err })
-    if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
-    toastTimer.current = window.setTimeout(() => setToast(null), 3200)
-  }
-
-  // 组件卸载时清掉定时器，避免在已卸载的组件上 setState
-  React.useEffect(
-    () => () => {
-      if (toastTimer.current !== null) window.clearTimeout(toastTimer.current)
-    },
-    [],
-  )
 
   const sl = props.status?.snowluma
   const botQQ = props.draft.botQQ.trim()
@@ -215,43 +183,10 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 显示 / 收起控制台密码（密码由插件自动生成，用户不用记）。
-   * @returns 无。
-   */
-  const togglePassword = async (): Promise<void> => {
-    if (password) {
-      setPassword('')
-      return
-    }
-    setPending('password')
-    const value = await props.onReadPassword()
-    setPending('')
-    if (!value) {
-      showToast('还没生成密码：先把 SnowLuma 启动起来', true)
-      return
-    }
-    setPassword(value)
-  }
-
-  /**
-   * 复制控制台密码到剪贴板。
-   * @returns 无。
-   */
-  const copyPassword = async (): Promise<void> => {
-    try {
-      await navigator.clipboard.writeText(password)
-      showToast('密码已复制')
-    } catch {
-      showToast('复制失败，请手动选中密码', true)
-    }
-  }
-
-  /**
    * 用户勾选协议复选框：立刻记到本地，下一步才放行。
    * @returns 无。
    */
   const doConsent = (): void => {
-    setAgreed(true)
     setConsented(true)
     rememberConsent(getConsentStorage())
     showToast('已记录协议')
@@ -266,6 +201,8 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
     const result = await props.onListProcesses()
     setPending('')
     setProcesses(result.list ?? [])
+    // TODO: 打印进程列表，有时无法取消QQ进程注入
+    console.log(result)
     setProcessNote(result.message || '')
     if (!result.ok && result.message) showToast(result.message, true)
   }
@@ -389,83 +326,18 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         SnowLuma 是让插件可以收发 QQ 消息的第三方软件。它的协议不允许别的程序自动下载安装，所以要先手动下载。
       </p>
       <ol className="luma-wiz-list">
-        <li className={downloaded || installed ? 'done' : ''}>
-          <b>
-            下载
-            <HelpTip>
-              下载 Windows x64 版本
-              <br />
-              比如 SnowLuma-v2.4.1-win-x64.zip
-            </HelpTip>
-          </b>
-
-          <div className="luma-inline">
-            <a
-              className="luma-btn"
-              href={downloadPage}
-              target="_blank"
-              rel="noreferrer"
-              onClick={() => setDownloaded(true)}
-            >
-              跳转到 SnowLuma 下载页 ↗
-            </a>
-          </div>
-        </li>
-        <li className={installed ? 'done' : ''}>
-          <b>
-            填写 SnowLuma 目录
-            <HelpTip>
-              该目录路径建议纯英文，打开该目录里能直接看到 index.mjs
-              <button type="button" className="luma-guide-thumb" onClick={() => setGuideOpen(true)}>
-                <img src={guideImage} alt="SnowLuma 目录示例，根目录里能看到 index.mjs" />
-              </button>
-            </HelpTip>
-          </b>
-          <div className="luma-inline">
-            <input
-              className="luma-input luma-mono"
-              placeholder="C:\luma\snowluma"
-              value={props.draft.snowluma.dir}
-              onChange={(event) => props.onDir(event.target.value)}
-            />
-            <button className="luma-btn" disabled={pending === 'check'} onClick={() => void doCheck()}>
-              {pending === 'check' ? '检查中' : '检查'}
-            </button>
-          </div>
-          <p className={`luma-wiz-note${dirHint ? ` ${dirHint.tone}` : ''}`}>{dirHint ? dirHint.text : '\u00A0'}</p>
-        </li>
-        <li className={consented ? 'done' : ''}>
-          <b>
-            同意协议
-            <HelpTip>阅读并同意下面的协议后再启动</HelpTip>
-          </b>
-          <div className={`luma-wiz-consent${consented ? ' done' : ''}`}>
-            <div className="luma-wiz-consent-text">
-              <b>使用前请阅读</b>
-              <ul>
-                <li>SnowLuma 属于第三方 QQ 网关，使用非官方客户端存在账号被限制的风险，建议只用小号</li>
-                <li>插件只给助理号注入，不会登录、操作你的大号</li>
-                <li>协议与风险由你本人阅读并判断，勾选同意表示你已知悉</li>
-              </ul>
-            </div>
-            {consented ? (
-              <p className="luma-wiz-note ok">✓ 已同意</p>
-            ) : (
-              <div className="luma-inline">
-                <label className="luma-check">
-                  <input
-                    type="checkbox"
-                    checked={agreed}
-                    onChange={(event) => {
-                      if (event.target.checked) doConsent()
-                    }}
-                  />
-                  <span>我已阅读并同意上述说明</span>
-                </label>
-              </div>
-            )}
-          </div>
-        </li>
+        <SnowLumaDirItems
+          dir={props.draft.snowluma.dir}
+          installed={installed}
+          dirHint={dirHint}
+          checking={pending === 'check'}
+          onDir={props.onDir}
+          onCheck={() => void doCheck()}
+          onOpenGuide={() => setGuideOpen(true)}
+          downloadPage={downloadPage}
+          consented={consented}
+          onConsent={doConsent}
+        />
         <li className={running ? 'done' : ''}>
           <b>启动</b>
           <div className="luma-inline">
@@ -476,16 +348,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
             >
               {running ? '已在运行' : pending === 'start' ? '正在启动' : '启动 SnowLuma'}
             </button>
-            <button className="luma-btn" disabled={pending === 'password'} onClick={() => void togglePassword()}>
-              {password ? '收起密码' : '显示密码'}
-              <HelpTip>控制台密码由插件自动生成和保存，仅用于登录 SnowLuma 控制台（基本用不上）</HelpTip>
-            </button>
-            {password ? <span className="luma-mono">{password}</span> : null}
-            {password ? (
-              <button className="luma-btn" onClick={() => void copyPassword()}>
-                复制
-              </button>
-            ) : null}
+            <PasswordActions onRead={props.onReadPassword} notify={showToast} />
           </div>
         </li>
       </ol>
@@ -502,67 +365,17 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         登录一个「给助理使用」的 QQ 号（建议使用小号），点击刷新 QQ 进程，找到这个助理号再点击接入
       </p>
       <ol className="luma-wiz-list">
-        <li className={processes && processes.length ? 'done' : ''}>
-          <b>登录QQ</b>
-          <p className="luma-wiz-lead luma-inline">在电脑上登录「给助理使用」的 QQ 号</p>
-
-          {/* {processNote ? <p className="luma-wiz-note">{processNote}</p> : null} */}
-        </li>
-        <li className={verified && processes && processes.length ? 'done' : ''}>
-          <b>
-            接入SnowLuma
-            <HelpTip>
-              接入后 SnowLuma 可以收到这个 QQ 号的所有消息并且操作部分功能（首次使用默认只有和管理员私聊的功能）
-            </HelpTip>
-          </b>
-          {/* {attach?.at ? (
-            <p
-              className={`luma-wiz-note${attach.ok ? ' ok' : ' err'}`}
-            >{`${formatClock(attach.at)} ${attach.message}`}</p>
-          ) : null} */}
-          <div className="luma-inline">
-            <button
-              className="luma-btn primary"
-              disabled={!running || pending === 'processes' || pending === 'attach'}
-              onClick={() => void doListProcesses()}
-            >
-              {pending === 'processes' ? '正在读取' : processes ? '刷新 QQ 进程' : '查看 QQ 进程'}
-            </button>
-          </div>
-          {processes && processes.length ? (
-            <ul className="luma-processes luma-mono">
-              {processes.map((item) => {
-                const line = describeProcess(item, botQQ)
-                const known = isKnownQQ(item.uin)
-                const busy = pending === 'attach' || pending === 'processes'
-                return (
-                  <li key={item.pid} className={`luma-proc-row${line.bot ? ' bot' : ''}`}>
-                    <span className="luma-proc-text">{line.text}</span>
-                    {item.injected ? (
-                      <button
-                        className="luma-btn"
-                        disabled={!running || busy}
-                        onClick={() => void doCancelInject(item)}
-                      >
-                        {busy ? '处理中' : '取消接入'}
-                      </button>
-                    ) : known ? (
-                      <button
-                        className="luma-btn"
-                        disabled={!canInjectProcess(item, running, busy)}
-                        onClick={() => void doInject(item)}
-                      >
-                        {busy ? '处理中' : '接入'}
-                      </button>
-                    ) : (
-                      <span className="luma-wiz-note">先登录再刷新</span>
-                    )}
-                  </li>
-                )
-              })}
-            </ul>
-          ) : null}
-        </li>
+        <AttachItems
+          running={running}
+          botQQ={botQQ}
+          processes={processes}
+          listing={pending === 'processes'}
+          attaching={pending === 'attach'}
+          verified={verified}
+          onList={() => void doListProcesses()}
+          onInject={(proc) => void doInject(proc)}
+          onCancel={(proc) => void doCancelInject(proc)}
+        />
       </ol>
     </>
   )
@@ -581,16 +394,13 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
             <HelpTip>必须和助理号不同。管理员号是唯一能指挥助手的人。</HelpTip>
           </b>
           <div className="luma-inline">
-            <input
-              className="luma-input luma-mono"
-              aria-label="管理员 QQ 号"
-              inputMode="numeric"
-              maxLength={11}
+            <NumberInput
+              ariaLabel="管理员 QQ 号"
               placeholder="你的大号"
               value={props.draft.userQQ}
-              onChange={(event) => {
+              onChange={(value) => {
                 setTestOk(false)
-                props.onOwnerQQ(event.target.value.replace(/\D/g, ''))
+                props.onOwnerQQ(value)
               }}
             />
           </div>
@@ -605,9 +415,13 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
           <p className="luma-inline">用助理号给管理员号发一条消息，确认消息能正常收到</p>
           <dl className="luma-rows">
             <dt>助理号</dt>
-            <dd>{botQQ || '—'}</dd>
+            <dd>
+              <NumberInput readOnly value={botQQ} placeholder="—" />
+            </dd>
             <dt>管理员号</dt>
-            <dd>{ownerQQ || '—'}</dd>
+            <dd>
+              <NumberInput readOnly value={ownerQQ} placeholder="—" />
+            </dd>
           </dl>
           <div className="luma-inline" style={{ marginTop: 12 }}>
             <button
@@ -702,11 +516,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         )}
       </div>
 
-      {toast ? (
-        <div className={`luma-toast${toast.err ? ' err' : ''}`} role="status">
-          {toast.text}
-        </div>
-      ) : null}
+      <ToastView toast={toast} />
 
       {/* 指引图放大层：点任意位置或按 Esc 关闭。 */}
       {guideOpen ? (

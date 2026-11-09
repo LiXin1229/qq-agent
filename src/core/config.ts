@@ -25,6 +25,8 @@ export interface LumaConfig {
   botQQ: string
   /** 主人 QQ 号；权限判断用，插件只服务这个号。 */
   userQQ: string
+  /** 插件装载（= 启动 DSH）时用已保存的机器人号自动接入；面板开关，默认关。 */
+  autoAttach: boolean
   snowluma: SnowLumaConfig
 }
 
@@ -32,6 +34,7 @@ export interface LumaConfig {
 export const DEFAULT_CONFIG: LumaConfig = {
   botQQ: '',
   userQQ: '',
+  autoAttach: false,
   snowluma: { dir: '', autoStart: false, webuiPort: 5099, webuiPassword: '', passwordAuto: false },
 }
 
@@ -74,12 +77,15 @@ function asPort(value: unknown, fallback: number): number {
 export function normalizeConfig(raw: unknown): LumaConfig {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
+  const autoStart = asBoolean(snowluma.autoStart, DEFAULT_CONFIG.snowluma.autoStart)
   return {
     botQQ: asString(src.botQQ),
     userQQ: asString(src.userQQ),
+    // 自动接入依赖 SnowLuma 在运行：没开自动启动时这个开关没有意义，统一收成 false
+    autoAttach: autoStart ? asBoolean(src.autoAttach, DEFAULT_CONFIG.autoAttach) : false,
     snowluma: {
       dir: asString(snowluma.dir),
-      autoStart: asBoolean(snowluma.autoStart, DEFAULT_CONFIG.snowluma.autoStart),
+      autoStart,
       webuiPort: asPort(snowluma.webuiPort, DEFAULT_CONFIG.snowluma.webuiPort),
       webuiPassword: asString(snowluma.webuiPassword),
       passwordAuto: asBoolean(snowluma.passwordAuto, DEFAULT_CONFIG.snowluma.passwordAuto),
@@ -107,12 +113,15 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
     return asPort(obj[key], fallback)
   }
   const snowluma = (src.snowluma && typeof src.snowluma === 'object' ? src.snowluma : {}) as Record<string, unknown>
+  const autoStart = pickBoolean(snowluma, 'autoStart', base.snowluma.autoStart)
   return {
     botQQ: pick(src, 'botQQ', base.botQQ),
     userQQ: pick(src, 'userQQ', base.userQQ),
+    // 自动接入依赖 SnowLuma 在运行：没开自动启动时这个开关没有意义，统一收成 false
+    autoAttach: autoStart ? pickBoolean(src, 'autoAttach', base.autoAttach) : false,
     snowluma: {
       dir: pick(snowluma, 'dir', base.snowluma.dir),
-      autoStart: pickBoolean(snowluma, 'autoStart', base.snowluma.autoStart),
+      autoStart,
       webuiPort: pickPort(snowluma, 'webuiPort', base.snowluma.webuiPort),
       webuiPassword: pick(snowluma, 'webuiPassword', base.snowluma.webuiPassword),
       passwordAuto: pickBoolean(snowluma, 'passwordAuto', base.snowluma.passwordAuto),

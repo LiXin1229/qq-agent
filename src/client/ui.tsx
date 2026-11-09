@@ -10,8 +10,17 @@ import * as React from 'react'
  */
 export function ChatGlyph({ size }: { size: number }): React.ReactElement {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth={1.7} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.7}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path d="M20.5 11.5a8 8 0 0 1-11.7 7.1L4 20l1.4-4.4A8 8 0 1 1 20.5 11.5z" />
       <path d="M9 12.6s1.1 1.4 3 1.4 3-1.4 3-1.4" />
       <path d="M9.6 9.4h.01M14.4 9.4h.01" />
@@ -26,8 +35,17 @@ export function ChatGlyph({ size }: { size: number }): React.ReactElement {
  */
 export function BackGlyph({ size = 14 }: { size?: number }): React.ReactElement {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path d="M19 12H5" />
       <path d="m11 6-6 6 6 6" />
     </svg>
@@ -41,12 +59,101 @@ export function BackGlyph({ size = 14 }: { size?: number }): React.ReactElement 
  */
 export function WarnGlyph({ size = 14 }: { size?: number }): React.ReactElement {
   return (
-    <svg width={size} height={size} viewBox="0 0 24 24" fill="none" stroke="currentColor"
-      strokeWidth={1.8} strokeLinecap="round" strokeLinejoin="round" aria-hidden="true">
+    <svg
+      width={size}
+      height={size}
+      viewBox="0 0 24 24"
+      fill="none"
+      stroke="currentColor"
+      strokeWidth={1.8}
+      strokeLinecap="round"
+      strokeLinejoin="round"
+      aria-hidden="true"
+    >
       <path d="M12 4.6 3.4 19h17.2L12 4.6z" />
       <path d="M12 10v4.2" />
       <path d="M12 17.4h.01" />
     </svg>
+  )
+}
+
+/** 数字输入框的属性。 */
+export interface NumberInputProps {
+  /** 当前值。 */
+  value: string
+  /** 值变化（已过滤非数字，最多 11 位）；只读展示时不用传。 */
+  onChange?: (value: string) => void
+  /** 占位文字。 */
+  placeholder?: string
+  /** 只读展示（比如已接入的助理号）。 */
+  readOnly?: boolean
+  /** 读屏用的名称；外层没有 label 时补一个。 */
+  ariaLabel?: string
+  /** 整块可点（只读展示时点一下进入修改）；传了鼠标就变成手型。 */
+  onClick?: () => void
+  /** 失焦时回调（用来立刻保存）。 */
+  onBlur?: () => void
+}
+
+/**
+ * 数字输入框：只收数字、最多 11 位，默认短宽度。
+ * @param props 见 NumberInputProps。
+ * @returns 输入框。
+ */
+export function NumberInput({
+  value,
+  onChange,
+  placeholder,
+  readOnly,
+  ariaLabel,
+  onClick,
+  onBlur,
+}: NumberInputProps): React.ReactElement {
+  return (
+    <input
+      className={`luma-input luma-mono luma-number-input${onClick ? ' luma-clickable' : ''}`}
+      placeholder={placeholder}
+      aria-label={ariaLabel}
+      inputMode="numeric"
+      maxLength={11}
+      value={value}
+      readOnly={readOnly}
+      onClick={onClick}
+      onBlur={onBlur}
+      onChange={onChange ? (event) => onChange(event.target.value.replace(/\D/g, '')) : undefined}
+    />
+  )
+}
+
+/** 文本输入框的属性。 */
+export interface TextInputProps {
+  /** 当前值。 */
+  value: string
+  /** 值变化；只读展示时不用传。 */
+  onChange?: (value: string) => void
+  /** 占位文字。 */
+  placeholder?: string
+  /** 只读展示（比如 SnowLuma 目录）。 */
+  readOnly?: boolean
+  /** 整块可点（只读展示时点一下进入修改）；传了鼠标就变成手型。 */
+  onClick?: () => void
+}
+
+/**
+ * 文本输入框：比数字输入框宽一些，等宽字体，适合路径这类长文本。
+ * @param props 见 TextInputProps。
+ * @returns 输入框。
+ */
+export function TextInput({ value, onChange, placeholder, readOnly, onClick }: TextInputProps): React.ReactElement {
+  return (
+    <input
+      className={`luma-input luma-mono luma-text-input${onClick ? ' luma-clickable' : ''}`}
+      placeholder={placeholder}
+      value={value}
+      readOnly={readOnly}
+      onClick={onClick}
+      onChange={onChange ? (event) => onChange(event.target.value) : undefined}
+    />
   )
 }
 
@@ -78,12 +185,22 @@ export interface NavItem {
  * @param props.onSelect 点击后的回调。
  * @returns 导航列表。
  */
-export function NavBar(props: { items: readonly NavItem[]; current: string; onSelect: (id: string) => void }): React.ReactElement {
+export function NavBar(props: {
+  items: readonly NavItem[]
+  current: string
+  onSelect: (id: string) => void
+}): React.ReactElement {
   return (
     <nav className="luma-nav" role="tablist" aria-orientation="vertical" aria-label="Luma 模块">
       {props.items.map((item) => (
-        <button key={item.id} type="button" role="tab" aria-selected={item.id === props.current}
-          className={`luma-tab${item.id === props.current ? ' on' : ''}`} onClick={() => props.onSelect(item.id)}>
+        <button
+          key={item.id}
+          type="button"
+          role="tab"
+          aria-selected={item.id === props.current}
+          className={`luma-tab${item.id === props.current ? ' on' : ''}`}
+          onClick={() => props.onSelect(item.id)}
+        >
           {/* 图标位先留空（16×16），后续换成 svg，不影响文字对齐。 */}
           <span className="luma-tab-icon" aria-hidden="true" />
           <span className="luma-tab-label">{item.label}</span>

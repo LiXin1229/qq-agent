@@ -90,6 +90,8 @@ export interface StatusPayload {
 export interface ConfigDraft {
   botQQ: string
   userQQ: string
+  /** 每次启动 DSH 时自动接入助手 QQ 号。 */
+  autoAttach: boolean
   snowluma: {
     /** SnowLuma 目录。 */
     dir: string
@@ -183,6 +185,7 @@ export function readSnowLumaPassword(): Promise<{ ok: boolean; password: string;
 export const EMPTY_DRAFT: ConfigDraft = {
   botQQ: '',
   userQQ: '',
+  autoAttach: false,
   snowluma: { dir: '', autoStart: false },
 }
 

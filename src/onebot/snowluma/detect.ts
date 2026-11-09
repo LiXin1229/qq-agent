@@ -93,11 +93,25 @@ export function detectInstall(dir: string): InstallInfo {
   const target = String(dir || '').trim()
   if (!target) return { installed: false, reason: '还没填 SnowLuma 目录', dir: '', entry: '', nodeExe: '', version: '' }
   if (/[^\x00-\x7f]/.test(target)) {
-    return { installed: false, reason: '目录里有中文，请换成纯英文路径（例如 D:\\SnowLuma）', dir: target, entry: '', nodeExe: '', version: '' }
+    return {
+      installed: false,
+      reason: '目录里有中文，请换成纯英文路径（例如 D:\\SnowLuma）',
+      dir: target,
+      entry: '',
+      nodeExe: '',
+      version: '',
+    }
   }
   const entry = join(target, 'index.mjs')
   if (!existsSync(entry)) {
-    return { installed: false, reason: `在 ${target} 里没找到 index.mjs，请确认解压位置`, dir: target, entry: '', nodeExe: '', version: '' }
+    return {
+      installed: false,
+      reason: `在 ${target} 里没找到 index.mjs，请确认 SnowLuma 目录位置`,
+      dir: target,
+      entry: '',
+      nodeExe: '',
+      version: '',
+    }
   }
   const nodeExe = join(target, 'node.exe')
   const release = readJsonSafe(join(target, 'release.json'))
@@ -198,7 +212,10 @@ export function endpointHostPort(url: string): { host: string; port: number } | 
  * @param options.timeoutMs 连接超时。
  * @returns 是否连得上。
  */
-export function portOpen(target: { host: string; port: number }, options: { timeoutMs?: number } = {}): Promise<boolean> {
+export function portOpen(
+  target: { host: string; port: number },
+  options: { timeoutMs?: number } = {},
+): Promise<boolean> {
   const timeoutMs = options.timeoutMs ?? 800
   return new Promise<boolean>((resolve) => {
     let settled = false

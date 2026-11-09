@@ -1,183 +1,338 @@
-// Luma · 「连接」模块页：SnowLuma 目录、启动、接入机器人号、日志。
-// 状态与动作都由 page.tsx 通过 props 传进来；这一层只排布界面。
-// 注意：QQ 网关的连接 UI 已移除（等重写这一块之后再放回来）。
+// Luma · 「连接」模块页：连接设置的布局。
+// 首次配置（SnowLuma 目录 / 助手号 / 进程注入 / 控制台密码）统一交给「设置向导」。
+// 「去修改」会进入修改子页（panels/edit.tsx）；其余按钮的交互后续再接。
 
 import * as React from 'react'
 
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
-import { DOWNLOAD_PAGE, formatClock } from '../api'
-import { Alert } from '../ui'
+import { Alert, NumberInput, TextInput } from '../ui'
+import { HelpTip } from '../components/help-tip'
+import { PasswordActions } from '../components/password-actions'
+import { ToastView, useToast } from '../components/toast'
+import { EditPanel } from './edit'
+import type { EditMode } from './edit'
 
 /** 「连接」模块需要的全部输入。 */
 export interface ConnectPanelProps {
   /** 宿主返回的最新状态；还没回来时是 null。 */
   status: StatusPayload | null
-  /** 表单当前内容。 */
+  /** 表单当前内容；这一页只用到 userQQ 和 autoStart。 */
   draft: ConfigDraft
-  /** 表单和已保存的配置不一致：点「保存设置」才会落盘。 */
-  dirty: boolean
   /** 有请求在飞。 */
   busy: boolean
-  /** SnowLuma 现在是否在运行（「启动」按钮显示「已在运行」）。 */
+  /** SnowLuma 现在是否在运行（按钮显示「已在运行」）。 */
   snowlumaRunning: boolean
   /** 刚点了「启动」还没等到宿主状态：按钮立即显示「正在启动」。 */
   snowlumaStarting: boolean
-  /** 刚点了「接入机器人号」，还没等到结果。 */
+  /** 刚点了「接入」，还没等到结果。 */
   attaching: boolean
-  /** 点「看看有哪些 QQ 进程」拿到的列表（空 = 还没点过）。 */
-  processes: SnowLumaProcess[]
-  /** 进程列表旁边的一句话（出错原因 / 空列表提示）。 */
-  processesNote: string
-  /** 点「显示密码」后拿到的控制台密码；空 = 没显示。 */
-  webuiPassword: string
-  /** 改机器人号。 */
-  onBotQQ: (value: string) => void
-  /** 改主人号。 */
+  /** 改管理员号。 */
   onUserQQ: (value: string) => void
-  /** 改 SnowLuma 目录。 */
+  /** 管理员号失焦时保存；失败时返回原因。 */
+  onUserQQCommit: () => Promise<{ ok: boolean; message?: string }>
+  /** 改「每次启动 DSH 时自动启动 SnowLuma」；失败时返回原因。 */
+  onAutoStart: (value: boolean) => Promise<{ ok: boolean; message?: string }>
+  /** 改「每次启动 DSH 时自动接入助手 QQ 号」；失败时返回原因。 */
+  onAutoAttach: (value: boolean) => Promise<{ ok: boolean; message?: string }>
+  /** 启动 SnowLuma（后台运行，不弹窗口）；失败时返回原因。 */
+  onStartSnowLuma: () => Promise<{ ok: boolean; message: string }>
+  /** 用已保存的助手号接入；失败时返回原因。 */
+  onAttach: () => Promise<{ ok: boolean; message: string }>
+  /** 读一次控制台密码。 */
+  onReadPassword: () => Promise<string>
+  /** 重置控制台密码（会重启 SnowLuma，助理号需要重新接入）。 */
+  onResetPassword: () => Promise<{ ok: boolean; message: string }>
+  /** 让助手号给管理员号发一条自测消息；失败时返回原因。 */
+  onTestSend: () => Promise<{ ok: boolean; message: string }>
+  /** 改 SnowLuma 目录（修改子页用）。 */
   onDir: (value: string) => void
-  /** 改「每次启动 DSH 时自动启动 SnowLuma」。 */
-  onAutoStart: (value: boolean) => void
-  /** 保存表单里的设置。 */
-  onSave: () => void
-  /** 启动 SnowLuma（后台运行，不弹窗口）。 */
-  onStartSnowLuma: () => void
-  /** 只给机器人号注入 SnowLuma。 */
-  onAttach: () => void
-  /** 读 SnowLuma 看到的 QQ 进程列表。 */
-  onListProcesses: () => void
-  /** 显示 / 收起控制台密码。 */
-  onShowPassword: () => void
-  /** 重置控制台密码（之前手动设过、插件登不上时用）。 */
-  onResetPassword: () => void
+  /** 保存当前配置（修改子页用）。 */
+  onSave: () => Promise<boolean>
+  /** 立刻刷新宿主状态（修改子页用）。 */
+  onRefresh: () => void
+  /** 读 QQ 进程列表（修改子页用）。 */
+  onListProcesses: () => Promise<{ ok: boolean; message?: string; list: SnowLumaProcess[] }>
+  /** 把某一行的 uin 存成助手号并注入（修改子页用）。 */
+  onAttachProcess: (pid: number, uin: string) => Promise<{ ok: boolean; message: string }>
+  /** 撤销某个进程的注入（修改子页用）。 */
+  onUnload: (pid?: number) => Promise<{ ok: boolean; message: string }>
 }
 
 /**
  * 「连接」模块页。
  * @param props 见 ConnectPanelProps。
- * @returns 连接设置 / 日志两张卡。
+ * @returns 连接设置与日志两张卡。
  */
 export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
-  const {
-    status, draft, dirty, busy, snowlumaRunning, snowlumaStarting,
-    attaching, processes, processesNote, webuiPassword,
-  } = props
+  const { status, draft, onUserQQ } = props
   const [showLogs, setShowLogs] = React.useState(false)
   const logs = React.useMemo(() => (status?.logs ? [...status.logs].reverse() : []), [status?.logs])
-  /** 「启动 SnowLuma」按钮文字：启动中 → 已在运行 → 启动（没有「取消」这一步）。 */
-  const startText = snowlumaStarting ? '正在启动' : snowlumaRunning ? '已在运行' : '启动 SnowLuma'
-  /** 已经在启动 / 已经在跑就不用再点了。 */
-  const canStart = !busy && !snowlumaStarting && !snowlumaRunning
-  /** 控制台这一侧的登录状态（登不上就没法注入）。 */
-  const webui = status?.snowluma.webui
-  /** 「接入」要 SnowLuma 在跑、机器人号填了，而且没在忙；登录会在点击时按需进行。 */
-  const canAttach = !busy && !attaching && snowlumaRunning && Boolean(draft.botQQ)
-  /** 只在「确定登不上」时提示；unknown / stale 不算（点一下就会重新登录）。 */
-  const webuiBroken = Boolean(webui && (webui.code === 'unauthorized' || webui.code === 'must-change' || webui.code === 'locked'))
-  /** 最近一次接入的结论（面板上的一条时间线）。 */
-  const attach = status?.snowluma.attach
+  /** 已保存的助手号（只读展示）。 */
+  const botQQ = status?.botQQ || ''
+  /** 正在修改哪一块；null = 显示控制台本体。 */
+  const [editing, setEditing] = React.useState<EditMode | null>(null)
+  /** 正在重置控制台密码。 */
+  const [resetting, setResetting] = React.useState(false)
+  /** 正在保存「自动启动」开关。 */
+  const [savingAutoStart, setSavingAutoStart] = React.useState(false)
+  /** 正在保存「自动接入」开关。 */
+  const [savingAutoAttach, setSavingAutoAttach] = React.useState(false)
+  /** 管理员号失焦保存失败时的提示；空串 = 没有错误。 */
+  const [userQQError, setUserQQError] = React.useState('')
+  /** 正在发送自测消息。 */
+  const [testing, setTesting] = React.useState(false)
+  /** 密码版本：重置后 +1，让正在显示的密码重新读取。 */
+  const [passwordVersion, setPasswordVersion] = React.useState(0)
+  const { toast, showToast } = useToast()
+  /** 最近一次接入成功，且 SnowLuma 还在运行（停掉后旧结论不能算数）。 */
+  const attached = props.snowlumaRunning && status?.snowluma.attach.ok === true
+
+  /**
+   * 管理员号的即时校验：进入页面就算一次，不等失焦。
+   * 空值不算错（等于还没配置）；非空时要求 5~11 位数字且不能和助手号相同。
+   * @returns 提示文案；空串 = 没问题。
+   */
+  const userQQWarn = React.useMemo(() => {
+    const value = draft.userQQ.trim()
+    if (!value) return ''
+    if (!/^\d{5,11}$/.test(value)) return '管理员 QQ 号需为 5~11 位数字'
+    if (botQQ && value === botQQ) return '管理员 QQ 号不能和助手号相同'
+    return ''
+  }, [draft.userQQ, botQQ])
+
+  /**
+   * 点「启动 SnowLuma」：交给宿主在后台拉起，失败时弹一条提示。
+   * @returns 无。
+   */
+  const doStart = async (): Promise<void> => {
+    const result = await props.onStartSnowLuma()
+    if (!result.ok) showToast(result.message || '启动 SnowLuma 失败', true)
+  }
+
+  /**
+   * 点「接入助手 QQ 号」：用已保存的助手号接入，失败时弹一条提示。
+   * @returns 无。
+   */
+  const doAttach = async (): Promise<void> => {
+    const result = await props.onAttach()
+    if (!result.ok) showToast(result.message || '接入助手 QQ 号失败', true)
+  }
+
+  /**
+   * 管理员号失焦：交给 page 保存，失败提示留在输入框下方。
+   * @returns 无。
+   */
+  const doCommitUserQQ = async (): Promise<void> => {
+    const result = await props.onUserQQCommit()
+    setUserQQError(result.ok ? '' : result.message || '保存管理员 QQ 号失败')
+  }
+
+  /**
+   * 拨「自动启动」开关：page 先乐观更新，失败会回滚，这里只补一条提示。
+   * @param value 目标值。
+   * @returns 无。
+   */
+  const doAutoStart = async (value: boolean): Promise<void> => {
+    setSavingAutoStart(true)
+    const result = await props.onAutoStart(value)
+    setSavingAutoStart(false)
+    if (!result.ok) showToast(result.message || '保存自动启动设置失败', true)
+  }
+
+  /**
+   * 拨「自动接入」开关：page 先乐观更新，失败会回滚，这里只补一条提示。
+   * @param value 目标值。
+   * @returns 无。
+   */
+  const doAutoAttach = async (value: boolean): Promise<void> => {
+    setSavingAutoAttach(true)
+    const result = await props.onAutoAttach(value)
+    setSavingAutoAttach(false)
+    if (!result.ok) showToast(result.message || '保存自动接入设置失败', true)
+  }
+
+  /**
+   * 点「重置密码」：确认后交给宿主（会重启 SnowLuma），期间按钮显示「正在重置」。
+   * @returns 无。
+   */
+  const doResetPassword = async (): Promise<void> => {
+    // 重置会无条件重启 SnowLuma，先让用户确认一次
+    if (!window.confirm('重置会重启 SnowLuma，助理号需要重新接入，确定继续？')) return
+    setResetting(true)
+    const result = await props.onResetPassword()
+    setResetting(false)
+    // 重置在失败时也可能已经落盘了新密码，所以不管成败都让密码区重新读一次
+    setPasswordVersion((prev) => prev + 1)
+    showToast(result.message || (result.ok ? '控制台密码已重置' : '重置密码失败'), !result.ok)
+  }
+
+  /**
+   * 点「发送自测消息」：先校验两个号，再让助手号给管理员号发一条。
+   * @returns 无。
+   */
+  const doTestSend = async (): Promise<void> => {
+    if (!botQQ) {
+      showToast('还没接入助手号，先接入再自测', true)
+      return
+    }
+    if (!draft.userQQ.trim()) {
+      showToast('先填管理员 QQ 号', true)
+      return
+    }
+    if (userQQWarn) {
+      showToast(userQQWarn, true)
+      return
+    }
+    setTesting(true)
+    const result = await props.onTestSend()
+    setTesting(false)
+    showToast(result.message || (result.ok ? '自测消息已发出' : '自测消息没发出去'), !result.ok)
+  }
+
+  // 「去修改」进入后，控制台内容整块换成修改子页
+  if (editing) {
+    return (
+      <EditPanel
+        mode={editing}
+        status={props.status}
+        draft={props.draft}
+        onDir={props.onDir}
+        onSave={props.onSave}
+        onRefresh={props.onRefresh}
+        onListProcesses={props.onListProcesses}
+        onAttachProcess={props.onAttachProcess}
+        onUnload={props.onUnload}
+        onBack={() => setEditing(null)}
+      />
+    )
+  }
 
   return (
     <>
       <div className="luma-card">
-        <h2>连接设置</h2>
+        <h2>SnowLuma 管理</h2>
         <div className="luma-form">
-          <label className="luma-field">
+          <div className="luma-field">
             <span>SnowLuma 目录</span>
-            <input className="luma-input luma-mono" placeholder="例如 D:\SnowLuma" value={draft.snowluma.dir}
-              onChange={(event) => props.onDir(event.target.value)} />
-          </label>
-          <div className="luma-field">
-            <span>自动启动</span>
             <div className="luma-inline">
-              <button type="button" className="luma-switch" role="switch"
-                aria-checked={draft.snowluma.autoStart} disabled={busy}
-                title="勾选后每次启动 DSH 都会自动启动 SnowLuma"
-                onClick={() => props.onAutoStart(!draft.snowluma.autoStart)} />
-              <span className="luma-hint">
-                {draft.snowluma.autoStart ? '每次启动 DSH 时自动启动' : '启动 DSH 时不会自动启动'}
+              <TextInput
+                readOnly
+                value={status?.snowluma.dir || ''}
+                placeholder="还没设置 SnowLuma 目录"
+                onClick={() => setEditing('dir')}
+              />
+            </div>
+          </div>
+          <div className="luma-inline" style={{ gap: 20 }}>
+            <button
+              className="luma-btn primary"
+              disabled={props.snowlumaRunning || props.snowlumaStarting}
+              onClick={() => void doStart()}
+            >
+              {props.snowlumaRunning ? '已在运行' : props.snowlumaStarting ? '正在启动' : '启动 SnowLuma'}
+            </button>
+            <div className="luma-check">
+              <span>
+                自动启动
+                <HelpTip style={{ marginLeft: 4 }}>重启 DSH 后，自动尝试启动 SnowLuma</HelpTip>
               </span>
+              <button
+                type="button"
+                className="luma-switch sm"
+                role="switch"
+                aria-checked={draft.snowluma.autoStart}
+                disabled={savingAutoStart || props.busy}
+                onClick={() => void doAutoStart(!draft.snowluma.autoStart)}
+              />
             </div>
           </div>
-          <div className="luma-field">
-            <span>SnowLuma</span>
-            <div className="luma-inline">
-              <button className="luma-btn primary" disabled={!canStart}
-                title={snowlumaRunning ? 'SnowLuma 正在后台运行' : '在后台启动 SnowLuma（不弹窗口）'}
-                onClick={() => props.onStartSnowLuma()}>
-                {startText}
-              </button>
-              {snowlumaRunning ? <span className="luma-hint">后台运行，不弹窗口</span> : null}
-            </div>
-          </div>
-          <label className="luma-field">
-            <span>机器人 QQ</span>
-            <input className="luma-input luma-mono" placeholder="只给这个号注入 SnowLuma" value={draft.botQQ}
-              onChange={(event) => props.onBotQQ(event.target.value)} />
-          </label>
-          <label className="luma-field">
-            <span>用户 QQ</span>
-            <input className="luma-input luma-mono" placeholder="用户QQ号，机器人只听该用户的" value={draft.userQQ}
-              onChange={(event) => props.onUserQQ(event.target.value)} />
-          </label>
-          <div className="luma-field">
-            <span>接入</span>
-            <div className="luma-inline">
-              <button className="luma-btn primary" disabled={!canAttach}
-                title={!snowlumaRunning ? '先启动 SnowLuma' : '只给机器人号注入 SnowLuma，别的号不碰'}
-                onClick={() => props.onAttach()}>
-                {attaching ? '正在接入' : '接入机器人号'}
-              </button>
-              <button className="luma-btn" disabled={busy || !snowlumaRunning} onClick={() => props.onListProcesses()}>
-                看看有哪些 QQ 进程
-              </button>
-            </div>
+          <div className="luma-inline" style={{ gap: 20 }}>
+            <button
+              className="luma-btn"
+              disabled={resetting || props.snowlumaStarting}
+              onClick={() => void doResetPassword()}
+            >
+              {resetting ? '正在重置' : '重置密码'}
+              <HelpTip style={{ marginLeft: 4 }}>
+                <div>重置 SnowLuma 控制台密码，由插件管理</div>
+                <div>启动 SnowLuma 显示密码错误时进行重置</div>
+              </HelpTip>
+            </button>
+            <PasswordActions
+              onRead={props.onReadPassword}
+              notify={showToast}
+              showTip={false}
+              refreshKey={passwordVersion}
+            />
           </div>
         </div>
-        {/* <div className="luma-actions">
-          <button className="luma-btn primary" disabled={busy || !dirty}
-            title={dirty ? '把目录 / 机器人号存到本机配置' : '没有需要保存的修改'}
-            onClick={() => props.onSave()}>
-            {dirty ? '保存设置' : '已保存'}
-          </button>
-        </div> */}
-        {status && !status.snowluma.installed && status.snowluma.reason ? (
-          <p className="luma-hint" style={{ marginTop: 8, color: 'var(--dsw-alias-state-warn-label)' }}>
-            {status.snowluma.reason}
-            <a className="luma-link luma-alert-link" href={status.downloadPage || DOWNLOAD_PAGE} target="_blank" rel="noreferrer">下载 SnowLuma</a>
-          </p>
-        ) : null}
-        {attach && attach.at ? (
-          <p className="luma-hint" style={{ marginTop: 8, color: attach.ok ? 'var(--dsw-alias-label-secondary)' : 'var(--dsw-alias-state-warn-label)' }}>
-            {`${formatClock(attach.at)} ${attach.message}`}
-          </p>
-        ) : null}
-        {processes.length ? (
-          <ul className="luma-processes luma-mono">
-            {processes.map((item) => (
-              <li key={item.pid} className={item.uin && item.uin === draft.botQQ ? 'bot' : ''}>
-                {`pid ${item.pid} · ${item.name || 'QQ'} · ${item.uin ? `${item.uin}${item.nickname ? `（${item.nickname}）` : ''}` : '认不出登录的号'}`}
-                {item.injected ? ' · 已注入' : ''}
-                {item.error ? ` · ${item.error}` : ''}
-              </li>
-            ))}
-          </ul>
-        ) : null}
-        {processesNote ? <p className="luma-hint" style={{ marginTop: 6 }}>{processesNote}</p> : null}
-        {snowlumaRunning && webuiBroken && webui ? (
-          <>
-            <Alert tone="warn">
-              {webui.code === 'locked'
-                ? `${webui.message}。先别再点，等冷却结束；还不行就重置密码。`
-                : `插件登不上 SnowLuma 控制台：${webui.message || '密码对不上'}。多半是之前手动设过密码。`}
-            </Alert>
-            <div className="luma-inline" style={{ marginTop: 8 }}>
-              <button className="luma-btn" onClick={() => props.onShowPassword()}>{webuiPassword ? '收起密码' : '显示密码'}</button>
-              <button className="luma-btn" onClick={() => props.onResetPassword()}>重置为自动密码</button>
-              {webuiPassword ? <span className="luma-mono">{webuiPassword}</span> : null}
+      </div>
+
+      <div className="luma-card">
+        <h2>QQ 号管理</h2>
+        <div className="luma-form">
+          <label className="luma-field">
+            <span>
+              管理员 QQ 号<HelpTip>必须和助手号不同。管理员号是唯一能指挥助手的人。</HelpTip>
+            </span>
+            <NumberInput
+              value={draft.userQQ}
+              onChange={(value) => {
+                setUserQQError('')
+                onUserQQ(value)
+              }}
+              onBlur={() => void doCommitUserQQ()}
+              placeholder="管理员QQ号，机器人只听该用户的"
+            />
+          </label>
+          {userQQError || userQQWarn ? <Alert tone="warn">{userQQError || userQQWarn}</Alert> : null}
+          <div className="luma-field">
+            <span>
+              助手 QQ 号<HelpTip>插件可以收到助手 QQ 号的所有消息并且操作部分功能</HelpTip>
+            </span>
+            <div className="luma-inline">
+              <NumberInput readOnly value={botQQ} placeholder="还没接入助手号" onClick={() => setEditing('bot')} />
             </div>
-          </>
-        ) : null}
+          </div>
+          <div className="luma-inline" style={{ gap: 20 }}>
+            <button
+              className="luma-btn primary"
+              disabled={props.attaching || attached || props.snowlumaStarting}
+              onClick={() => void doAttach()}
+            >
+              {props.attaching ? '接入中' : attached ? '已接入' : '接入助手 QQ 号'}
+            </button>
+            <div className="luma-check">
+              <span>
+                自动接入
+                {draft.snowluma.autoStart ? (
+                  <HelpTip style={{ marginLeft: 4 }}>
+                    重启 DSH 后，自动尝试接入助手 QQ 号
+                    <ul className="luma-tip-list">
+                      <li>需要手动打开 QQ 客户端</li>
+                    </ul>
+                  </HelpTip>
+                ) : (
+                  <HelpTip style={{ marginLeft: 4 }}>需要先开启「自动启动」</HelpTip>
+                )}
+              </span>
+              <button
+                type="button"
+                className="luma-switch sm"
+                role="switch"
+                aria-checked={draft.autoAttach}
+                disabled={!draft.snowluma.autoStart || savingAutoAttach || props.busy}
+                onClick={() => void doAutoAttach(!draft.autoAttach)}
+              />
+            </div>
+          </div>
+          <div className="luma-inline">
+            <button className="luma-btn" disabled={testing} onClick={() => void doTestSend()}>
+              {testing ? '正在发送' : '发送自测消息'}
+              <HelpTip style={{ marginLeft: 4 }}>用助手号给管理员号发一条消息，确认消息能正常收到</HelpTip>
+            </button>
+          </div>
+        </div>
       </div>
 
       <div className="luma-card">
@@ -185,7 +340,9 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
           {logs.length ? `日志（最近 ${logs.length} 条）` : '日志'}
         </button>
         {showLogs ? (
-          logs.length === 0 ? <p className="luma-sub">还没有日志。</p> : (
+          logs.length === 0 ? (
+            <p className="luma-sub">还没有日志。</p>
+          ) : (
             <ul className="luma-logs luma-mono">
               {logs.map((entry) => (
                 <li key={`${entry.t}-${entry.area}-${entry.text}`} className={`lv-${entry.level}`}>
@@ -196,6 +353,8 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
           )
         ) : null}
       </div>
+
+      <ToastView toast={toast} />
     </>
   )
 }

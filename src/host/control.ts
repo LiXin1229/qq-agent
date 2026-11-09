@@ -13,7 +13,7 @@ import { configFile } from '../core/store.js'
 import { sendPrivateMessage } from '../onebot/action.js'
 import { detectInstall, DOWNLOAD_PAGE, readOneBotEndpoint } from '../onebot/snowluma/detect.js'
 import type { DetectedEndpoint, InstallInfo } from '../onebot/snowluma/detect.js'
-import { createSnowLumaManager } from '../onebot/snowluma/manager.js'
+import { createSnowLumaManager, describeProcessListError } from '../onebot/snowluma/manager.js'
 import type { AttachResult, SnowLumaManager } from '../onebot/snowluma/manager.js'
 import type { SnowLumaProcess } from '../onebot/snowluma/webui.js'
 
@@ -92,6 +92,10 @@ export interface LumaControl {
   /** 现在存的控制台密码（面板「显示密码」，只在本机面板里看）。 */
   snowlumaPassword(): { ok: true; password: string; auto: boolean }
 }
+
+/** 自动接入的重试窗口与间隔（毫秒）：QQ 登录慢时多等一会儿，超时就放弃。 */
+const AUTO_ATTACH_WINDOW = 60000
+const AUTO_ATTACH_INTERVAL = 10000
 
 /**
  * 创建控制面。
@@ -178,6 +182,28 @@ export function createControl(logger: Logger): LumaControl {
   }
 
   /**
+   * 插件装载时如果勾了「自动接入」：按已保存的助手号注入，限时重试。
+   * @returns 无。
+   */
+  async function autoAttachBot(): Promise<void> {
+    if (!cfg.botQQ) {
+      log.info('没自动接入：还没填助手 QQ 号')
+      return
+    }
+    if (!(await snowluma.running())) {
+      log.info('没自动接入：SnowLuma 没在运行')
+      return
+    }
+    const deadline = Date.now() + AUTO_ATTACH_WINDOW
+    for (;;) {
+      const result = await snowluma.attachBot()
+      if (result.ok) return
+      if (Date.now() >= deadline) return
+      await new Promise((resolve) => setTimeout(resolve, AUTO_ATTACH_INTERVAL))
+    }
+  }
+
+  /**
    * 拼一份面板要的完整状态（面板每 2 秒轮询一次）。
    * @returns 状态对象。
    */
@@ -256,7 +282,7 @@ export function createControl(logger: Logger): LumaControl {
       const list = await snowluma.processes()
       return { ok: true, list, message: list.length ? '' : 'SnowLuma 还没看到 QQ 进程：先把机器人号那个 QQ 打开' }
     } catch (error) {
-      return { ok: false, message: (error as Error).message, list: [] }
+      return { ok: false, message: describeProcessListError(error), list: [] }
     }
   }
 
@@ -272,7 +298,7 @@ export function createControl(logger: Logger): LumaControl {
     if (bot === owner) return { ok: false, message: '管理员 QQ 号和机器人 QQ 号不能相同' }
     const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
-    if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先在第 3 步启动它' }
+    if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先把它启动起来' }
     const result = await sendPrivateMessage(
       snowlumaEndpoint(),
       owner,
@@ -297,13 +323,15 @@ export function createControl(logger: Logger): LumaControl {
 
   return {
     /**
-     * 插件装载时调用：勾了「自动启动」就把 SnowLuma 拉起来。
+     * 插件装载时调用：先按需拉起 SnowLuma，再按需自动接入助手号。
      * @returns 无。
      */
     start(): void {
-      if (!cfg.snowluma.autoStart) return
-      void autoStartSnowLuma().catch((error: unknown) => {
-        log.warn('自动启动 SnowLuma 出错：', (error as Error).message)
+      void (async () => {
+        if (cfg.snowluma.autoStart) await autoStartSnowLuma()
+        if (cfg.autoAttach) await autoAttachBot()
+      })().catch((error: unknown) => {
+        log.warn('自动启动 / 自动接入出错：', (error as Error).message)
       })
     },
     stop(): void {
