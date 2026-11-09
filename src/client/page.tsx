@@ -10,6 +10,7 @@ import {
   checkSnowLumaDir,
   EMPTY_DRAFT,
   listSnowLumaProcesses,
+  openLogsDir as openLogsDirApi,
   readSnowLumaPassword,
   resetSnowLumaPassword as resetSnowLumaPasswordApi,
   sendTestMessage,
@@ -322,6 +323,14 @@ export function LumaPage(): React.ReactElement {
   }
 
   /**
+   * 在系统文件管理器里打开日志文件夹。
+   * @returns 结果与文件夹路径（失败时 message 是原因）。
+   */
+  const openLogs = async (): Promise<{ ok: boolean; message: string }> => {
+    return openLogsDirApi()
+  }
+
+  /**
    * 改「每次启动 DSH 时自动启动 SnowLuma」：开关立即生效，不跟「保存设置」一起提交
    * （只提交这两个字段，输入框里还没保存的目录不会被顺手写进配置）。
    * 自动接入依赖 SnowLuma 在运行，所以关掉自动启动时连带关掉自动接入。
@@ -339,7 +348,9 @@ export function LumaPage(): React.ReactElement {
     setBusy(true)
     const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config', {
       method: 'POST',
-      body: JSON.stringify(value ? { snowluma: { autoStart: true } } : { snowluma: { autoStart: false }, autoAttach: false }),
+      body: JSON.stringify(
+        value ? { snowluma: { autoStart: true } } : { snowluma: { autoStart: false }, autoAttach: false },
+      ),
     })
     if (result.config) setSavedSnapshot(JSON.stringify(result.config))
     if (!result.ok) {
@@ -526,6 +537,7 @@ export function LumaPage(): React.ReactElement {
                 onReadPassword={readPassword}
                 onResetPassword={resetPassword}
                 onTestSend={testSend}
+                onOpenLogsDir={openLogs}
                 onDir={setSnowLumaDir}
                 onSave={save}
                 onRefresh={() => void refresh()}

@@ -118,6 +118,14 @@ export function checkSnowLumaDir(dir: string): Promise<SnowLumaDirCheck> {
 }
 
 /**
+ * 在系统文件管理器里打开插件的日志文件夹。
+ * @returns 结果与文件夹路径（失败时 message 是原因）。
+ */
+export function openLogsDir(): Promise<{ ok: boolean; message: string }> {
+  return callApi<{ ok: boolean; message: string }>('/logs/open', { method: 'POST' })
+}
+
+/**
  * 让宿主在后台启动 SnowLuma（不会弹窗口）。
  * @returns 启动结果与一句话说明；宿主等到端口开始监听才回。
  */
@@ -195,7 +203,10 @@ export const EMPTY_DRAFT: ConfigDraft = {
  * @param init fetch 参数（method / body 等）。
  * @returns 解析后的响应体。
  */
-export async function callApi<T extends { ok?: boolean; message?: string }>(path: string, init?: RequestInit): Promise<T> {
+export async function callApi<T extends { ok?: boolean; message?: string }>(
+  path: string,
+  init?: RequestInit,
+): Promise<T> {
   let response: Response
   try {
     response = await fetch(API + path, {
@@ -216,9 +227,10 @@ export async function callApi<T extends { ok?: boolean; message?: string }>(path
   if (!text) {
     return {
       ok: false,
-      message: response.status === 404
-        ? `宿主没有 ${path} 这个接口（HTTP 404）：插件还是旧版本，重启一下 DSH 再试`
-        : `宿主接口 ${path} 返回了空响应（HTTP ${response.status}）`,
+      message:
+        response.status === 404
+          ? `宿主没有 ${path} 这个接口（HTTP 404）：插件还是旧版本，重启一下 DSH 再试`
+          : `宿主接口 ${path} 返回了空响应（HTTP ${response.status}）`,
     } as T
   }
   try {

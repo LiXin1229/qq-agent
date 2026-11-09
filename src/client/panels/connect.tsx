@@ -7,6 +7,7 @@ import * as React from 'react'
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
 import { Alert, NumberInput, TextInput } from '../ui'
 import { HelpTip } from '../components/help-tip'
+import { LogList } from '../components/log-list'
 import { PasswordActions } from '../components/password-actions'
 import { ToastView, useToast } from '../components/toast'
 import { EditPanel } from './edit'
@@ -44,6 +45,8 @@ export interface ConnectPanelProps {
   onResetPassword: () => Promise<{ ok: boolean; message: string }>
   /** 让助手号给管理员号发一条自测消息；失败时返回原因。 */
   onTestSend: () => Promise<{ ok: boolean; message: string }>
+  /** 在系统文件管理器里打开日志文件夹；失败时返回原因。 */
+  onOpenLogsDir: () => Promise<{ ok: boolean; message: string }>
   /** 改 SnowLuma 目录（修改子页用）。 */
   onDir: (value: string) => void
   /** 保存当前配置（修改子页用）。 */
@@ -65,8 +68,8 @@ export interface ConnectPanelProps {
  */
 export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
   const { status, draft, onUserQQ } = props
-  const [showLogs, setShowLogs] = React.useState(false)
-  const logs = React.useMemo(() => (status?.logs ? [...status.logs].reverse() : []), [status?.logs])
+  /** 日志按时间正序展示（老的在上，新的在下）。 */
+  const logs = status?.logs ?? []
   /** 已保存的助手号（只读展示）。 */
   const botQQ = status?.botQQ || ''
   /** 正在修改哪一块；null = 显示控制台本体。 */
@@ -187,6 +190,15 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
     const result = await props.onTestSend()
     setTesting(false)
     showToast(result.message || (result.ok ? '自测消息已发出' : '自测消息没发出去'), !result.ok)
+  }
+
+  /**
+   * 点「打开日志文件夹」：交给宿主拉起系统文件管理器，成功和失败都弹一条提示（成功时带路径）。
+   * @returns 无。
+   */
+  const doOpenLogsDir = async (): Promise<void> => {
+    const result = await props.onOpenLogsDir()
+    showToast(result.ok ? result.message || '已打开日志文件夹' : result.message || '打不开日志文件夹', !result.ok)
   }
 
   // 「去修改」进入后，控制台内容整块换成修改子页
@@ -336,22 +348,16 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
       </div>
 
       <div className="luma-card">
-        <button className={`luma-toggle${showLogs ? ' open' : ''}`} onClick={() => setShowLogs((prev) => !prev)}>
-          {logs.length ? `日志（最近 ${logs.length} 条）` : '日志'}
-        </button>
-        {showLogs ? (
-          logs.length === 0 ? (
-            <p className="luma-sub">还没有日志。</p>
-          ) : (
-            <ul className="luma-logs luma-mono">
-              {logs.map((entry) => (
-                <li key={`${entry.t}-${entry.area}-${entry.text}`} className={`lv-${entry.level}`}>
-                  {`${entry.time} [${entry.area}] ${entry.text}`}
-                </li>
-              ))}
-            </ul>
-          )
-        ) : null}
+        <div className="luma-card-head">
+          <h2>
+            日志
+            {logs.length ? <span className="luma-log-count">最近 {logs.length} 条</span> : null}
+          </h2>
+          <button className="luma-btn" onClick={() => void doOpenLogsDir()}>
+            打开日志文件夹
+          </button>
+        </div>
+        <LogList logs={logs} />
       </div>
 
       <ToastView toast={toast} />

@@ -5,11 +5,13 @@
 // 分层：这里只认「配置 + SnowLuma 管理器 + 落盘」，不认 HTTP（req/res 在 host/routes.ts）、
 // 不认面板 UI，所以能脱离 webServer 单独测试。
 
+import { spawn } from 'node:child_process'
+
 import { loadConfig, mergeConfig, saveConfig } from '../core/config.js'
 import type { LumaConfig } from '../core/config.js'
 import type { Logger, LogEntry } from '../core/logger.js'
 import { registerSecret } from '../core/redact.js'
-import { configFile } from '../core/store.js'
+import { configFile, dataDir, ensureDir } from '../core/store.js'
 import { sendPrivateMessage } from '../onebot/action.js'
 import { detectInstall, DOWNLOAD_PAGE, readOneBotEndpoint } from '../onebot/snowluma/detect.js'
 import type { DetectedEndpoint, InstallInfo } from '../onebot/snowluma/detect.js'
@@ -75,6 +77,8 @@ export interface LumaControl {
   save(patch: unknown): { ok: true; config: LumaConfig; status: PanelStatus }
   /** 取最近日志（面板 GET /logs）。 */
   logs(limit?: number): { ok: true; logs: LogEntry[] }
+  /** 在系统文件管理器里打开日志文件夹（面板「打开日志文件夹」按钮）。 */
+  openLogsDir(): Promise<{ ok: boolean; message: string }>
   /** 校验某个目录是不是能用的 SnowLuma（面板输入框边上的即时检查，不动已保存的配置）。 */
   checkDir(dir: string): { ok: true; installed: boolean; reason: string; version: string }
   /** 启动 SnowLuma（面板「启动 SnowLuma」按钮）。 */
@@ -96,6 +100,73 @@ export interface LumaControl {
 /** 自动接入的重试窗口与间隔（毫秒）：QQ 登录慢时多等一会儿，超时就放弃。 */
 const AUTO_ATTACH_WINDOW = 60000
 const AUTO_ATTACH_INTERVAL = 10000
+
+/** 每个字段在日志里的展示名：键是拍平后的路径，值是给主人看的名字。 */
+const CONFIG_LABELS: Record<string, string> = {
+  botQQ: '助手 QQ 号',
+  userQQ: '管理员 QQ 号',
+  autoAttach: '自动接入',
+  'snowluma.dir': 'SnowLuma 目录',
+  'snowluma.autoStart': '自动启动',
+  'snowluma.webuiPort': '控制台端口',
+  'snowluma.webuiPassword': '控制台密码',
+  'snowluma.passwordAuto': '密码自动生成标记',
+}
+
+/** 配置值在日志里的形态（原始类型即可，比较用严格相等）。 */
+type ConfigValue = string | number | boolean
+
+/**
+ * 把配置拍平成「字段路径 → 值」，方便逐项比较。
+ * @param cfg 完整配置。
+ * @returns 字段路径与对应的原始值。
+ */
+function flattenConfig(cfg: LumaConfig): Array<[string, ConfigValue]> {
+  return [
+    ['botQQ', cfg.botQQ],
+    ['userQQ', cfg.userQQ],
+    ['autoAttach', cfg.autoAttach],
+    ['snowluma.dir', cfg.snowluma.dir],
+    ['snowluma.autoStart', cfg.snowluma.autoStart],
+    ['snowluma.webuiPort', cfg.snowluma.webuiPort],
+    ['snowluma.webuiPassword', cfg.snowluma.webuiPassword],
+    ['snowluma.passwordAuto', cfg.snowluma.passwordAuto],
+  ]
+}
+
+/**
+ * 把配置值转成日志里好读的文本：空串显示 (空)，字符串带引号。
+ * @param value 配置值。
+ * @returns 展示文本。
+ */
+function formatConfigValue(value: ConfigValue | undefined): string {
+  if (value === undefined) return '(无)'
+  if (typeof value === 'string') return value ? JSON.stringify(value) : '(空)'
+  return String(value)
+}
+
+/**
+ * 生成配置变更说明：只列出前后不同的字段，并带上旧值和新值。
+ * 控制台密码不打印明文（新旧值都不出现），只说它有没有被改动。
+ * @param before 保存前的配置。
+ * @param after 保存后的配置。
+ * @returns 形如 `助手 QQ 号: "111" → "222"；控制台端口: 5099 → 6000`；无变化时返回空串。
+ */
+function describeConfigChanges(before: LumaConfig, after: LumaConfig): string {
+  const prev = new Map(flattenConfig(before))
+  const parts: string[] = []
+  for (const [key, value] of flattenConfig(after)) {
+    const oldValue = prev.get(key)
+    if (oldValue === value) continue
+    const label = CONFIG_LABELS[key] ?? key
+    if (key === 'snowluma.webuiPassword') {
+      parts.push(`${label}: (已改动，不打印)`)
+      continue
+    }
+    parts.push(`${label}: ${formatConfigValue(oldValue)} → ${formatConfigValue(value)}`)
+  }
+  return parts.join('；')
+}
 
 /**
  * 创建控制面。
@@ -246,7 +317,7 @@ export function createControl(logger: Logger): LumaControl {
       },
       configFile: configFile(),
       downloadPage: DOWNLOAD_PAGE,
-      logs: logger.recent(80),
+      logs: logger.recent(200),
     }
   }
 
@@ -345,6 +416,26 @@ export function createControl(logger: Logger): LumaControl {
     return result
   }
 
+  /**
+   * 在系统文件管理器里打开日志文件夹（不存在就先建出来）。
+   * 不能带 windowsHide：Node 会把它翻译成 STARTUPINFO 的 SW_HIDE，资源管理器窗口会跟着被隐藏（打开却看不见）。
+   * @returns 结果与文件夹路径。
+   */
+  async function openLogsDir(): Promise<{ ok: boolean; message: string }> {
+    const dir = ensureDir(dataDir('logs'))
+    return new Promise((resolve) => {
+      const child = spawn('explorer.exe', [dir], { detached: true, stdio: 'ignore' })
+      child.once('error', (error: Error) => {
+        log.warn(`打开日志文件夹失败：${error.message}`)
+        resolve({ ok: false, message: `打不开日志文件夹：${error.message}` })
+      })
+      child.once('spawn', () => {
+        child.unref()
+        resolve({ ok: true, message: `日志文件夹目录：${dir}` })
+      })
+    })
+  }
+
   return {
     /**
      * 插件装载时调用：先按需拉起 SnowLuma，再按需自动接入助手号。
@@ -366,14 +457,17 @@ export function createControl(logger: Logger): LumaControl {
       return { ok: true, config: cfg, configFile: configFile() }
     },
     save(patch: unknown): { ok: true; config: LumaConfig; status: PanelStatus } {
+      const before = cfg
       cfg = saveConfig(mergeConfig(cfg, patch))
       syncSecrets()
-      log.info(`配置已保存：${JSON.stringify(cfg)}`)
+      const changes = describeConfigChanges(before, cfg)
+      log.info(changes ? `配置已保存：${changes}` : '配置已保存：没有变化')
       return { ok: true, config: cfg, status: status() }
     },
     logs(limit = 200): { ok: true; logs: LogEntry[] } {
       return { ok: true, logs: logger.recent(limit) }
     },
+    openLogsDir,
     checkDir(dir: string): { ok: true; installed: boolean; reason: string; version: string } {
       const inst: InstallInfo = detectInstall(typeof dir === 'string' ? dir : '')
       return { ok: true, installed: inst.installed, reason: inst.reason, version: inst.version }

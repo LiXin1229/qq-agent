@@ -138,6 +138,11 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
 
   route('/logs', (req) => control.logs(logLimit(req)))
 
+  // 只接受 POST：避免 GET 预取 / 普通链接误触，顺手收窄跨站触发面
+  route('/logs/open', (req) =>
+    req.method === 'POST' ? control.openLogsDir() : { ok: false, message: '请用 POST 打开日志文件夹' },
+  )
+
   route('/snowluma/check', (req) => {
     let dir = ''
     try {

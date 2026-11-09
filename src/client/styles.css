@@ -69,6 +69,21 @@
   font: var(--dsw-font-s-strong-14);
 }
 
+/* 卡片标题行：左边标题，右边操作按钮。 */
+.luma-card-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+}
+
+/* 标题后面的补充信息：比标题小一号，用弱化文字色。 */
+.luma-log-count {
+  margin-left: 6px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
 /* ---------- 头部：头像 / 状态 / 总开关 ---------- */
 
 .luma-hero {
@@ -501,34 +516,6 @@
   margin: 0;
   word-break: break-all;
   font: var(--dsw-font-xxs-12);
-}
-
-.luma-toggle {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  padding: 4px 0;
-  border: 0;
-  background: transparent;
-  color: var(--dsw-alias-label-secondary);
-  font: var(--dsw-font-xs-13);
-  cursor: pointer;
-}
-
-.luma-toggle::before {
-  content: '▸';
-  font-size: 11px;
-  transition: transform 120ms var(--ds-ease-in-out);
-}
-
-.luma-toggle.open::before {
-  transform: rotate(90deg);
-}
-
-.luma-toggle:focus-visible {
-  outline-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
-  outline-width: var(--dsw-focus-ring-width);
-  border-radius: var(--dsw-radius-xs);
 }
 
 /* ---------- 日志 ---------- */
@@ -1020,10 +1007,6 @@
     background: var(--dsw-alias-interactive-bg-hover);
   }
 
-  .luma-toggle:hover {
-    color: var(--dsw-alias-label-primary);
-  }
-
   .luma-tip:hover {
     color: var(--dsw-alias-label-secondary);
   }
@@ -1046,7 +1029,6 @@
 
 @media (prefers-reduced-motion: reduce) {
   .luma-switch::after,
-  .luma-toggle::before,
   .luma-tip-bubble {
     transition: none;
   }
