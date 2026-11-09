@@ -109,6 +109,8 @@ export function LumaPage(): React.ReactElement {
   const [draft, setDraft] = React.useState<ConfigDraft>(EMPTY_DRAFT)
   /** 已落盘的配置快照，用来判断输入框里有没有还没保存的修改。 */
   const [savedSnapshot, setSavedSnapshot] = React.useState('')
+  /** 已落盘的配置内容：首启判定只看这里，不看输入框里还没保存的草稿。 */
+  const [savedConfig, setSavedConfig] = React.useState<ConfigDraft | null>(null)
   const [busy, setBusy] = React.useState(false)
   /** 刚点了「启动 SnowLuma」还没等到宿主返回：按钮立即显示「正在启动」。 */
   const [awaitingSnowLuma, setAwaitingSnowLuma] = React.useState(false)
@@ -152,6 +154,16 @@ export function LumaPage(): React.ReactElement {
   }, [])
 
   /**
+   * 记住宿主落盘后的配置：脏检查快照和首启判定共用这一份。
+   * @param config 宿主返回的已保存配置。
+   * @returns 无。
+   */
+  const rememberSaved = React.useCallback((config: ConfigDraft): void => {
+    setSavedSnapshot(JSON.stringify(config))
+    setSavedConfig(config)
+  }, [])
+
+  /**
    * 拉一次配置并填进表单。
    * @returns 无。
    */
@@ -159,9 +171,9 @@ export function LumaPage(): React.ReactElement {
     const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config')
     if (result.config) {
       setDraft(result.config)
-      setSavedSnapshot(JSON.stringify(result.config))
+      rememberSaved(result.config)
     }
-  }, [])
+  }, [rememberSaved])
 
   React.useEffect(() => {
     void loadConfig()
@@ -189,7 +201,7 @@ export function LumaPage(): React.ReactElement {
     })
     if (result.config) {
       setDraft(result.config)
-      setSavedSnapshot(JSON.stringify(result.config))
+      rememberSaved(result.config)
     }
     await refresh()
     setBusy(false)
@@ -261,7 +273,7 @@ export function LumaPage(): React.ReactElement {
       return { ok: false, message: saved.message ?? '保存助理号失败' }
     }
     setDraft((prev) => ({ ...prev, botQQ: uin }))
-    setSavedSnapshot(JSON.stringify(saved.config))
+    rememberSaved(saved.config)
     const result = await attachSnowLuma(pid)
     await refresh()
     setAttaching(false)
@@ -283,7 +295,7 @@ export function LumaPage(): React.ReactElement {
       })
       if (saved.config) {
         setDraft((prev) => ({ ...prev, botQQ: '' }))
-        setSavedSnapshot(JSON.stringify(saved.config))
+        rememberSaved(saved.config)
       }
     }
     await refresh()
@@ -349,7 +361,7 @@ export function LumaPage(): React.ReactElement {
         value ? { snowluma: { autoStart: true } } : { snowluma: { autoStart: false }, autoAttach: false },
       ),
     })
-    if (result.config) setSavedSnapshot(JSON.stringify(result.config))
+    if (result.config) rememberSaved(result.config)
     if (!result.ok) {
       setDraft((prev) => ({ ...prev, snowluma: { ...prev.snowluma, autoStart: before }, autoAttach: beforeAttach }))
     }
@@ -371,7 +383,7 @@ export function LumaPage(): React.ReactElement {
       method: 'POST',
       body: JSON.stringify({ autoAttach: value }),
     })
-    if (result.config) setSavedSnapshot(JSON.stringify(result.config))
+    if (result.config) rememberSaved(result.config)
     if (!result.ok) setDraft((prev) => ({ ...prev, autoAttach: before }))
     await refresh()
     setBusy(false)
@@ -407,7 +419,7 @@ export function LumaPage(): React.ReactElement {
     if (result.config) {
       // 只把管理员号对齐成去掉空白后的值，保留输入框里其它没保存的草稿
       setDraft((prev) => ({ ...prev, userQQ: value }))
-      setSavedSnapshot(JSON.stringify(result.config))
+      rememberSaved(result.config)
     }
     await refresh()
     return { ok: result.ok !== false, message: result.message }
@@ -436,6 +448,11 @@ export function LumaPage(): React.ReactElement {
       // 隐私模式下写不进去，不影响本次切换
     }
   }
+
+  /** 已保存的配置里助理号和管理员号都有值，才算走完过向导。 */
+  const onboarded = !!savedConfig && savedConfig.botQQ.trim() !== '' && savedConfig.userQQ.trim() !== ''
+  /** 没走完向导前只能停在向导，其他模块不放行。 */
+  const effectiveTab: ModuleId = onboarded ? tab : 'wizard'
 
   const badge = badgeOf(status, dirCheck, dir)
   /** QQ 进程接入的真实状态（SnowLuma 停了就不算已接入）。 */
@@ -493,15 +510,18 @@ export function LumaPage(): React.ReactElement {
           </div>
         </div>
 
-        <div className="luma-layout">
-          <aside className="luma-side">
-            <NavBar items={MODULES} current={tab} onSelect={selectTab} />
-          </aside>
+        {/* 向导没走完时不出现导航条，也不留左侧空列。 */}
+        <div className={onboarded ? 'luma-layout' : 'luma-layout no-nav'}>
+          {onboarded ? (
+            <aside className="luma-side">
+              <NavBar items={MODULES} current={effectiveTab} onSelect={selectTab} />
+            </aside>
+          ) : null}
 
           <div className="luma-main">
-            {tab === 'chat' ? (
+            {effectiveTab === 'chat' ? (
               <ChatPanel snowlumaRunning={snowlumaRunning} />
-            ) : tab === 'wizard' ? (
+            ) : effectiveTab === 'wizard' ? (
               <WizardPanel
                 status={status}
                 draft={draft}

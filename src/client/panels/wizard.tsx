@@ -457,9 +457,10 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
     <div className="luma-card">
       <div className="luma-wiz-head">
         <h2>连接向导</h2>
-        {verified ? (
+        {verified && qqCheck.ok ? (
           <div className="luma-wiz-note ok" style={{ marginLeft: 'auto' }}>
-            <button className="luma-btn" onClick={() => props.onFinish()}>
+            {/* 返回等同于完成：先落盘，否则未保存的配置会让导航把用户拦在向导里。 */}
+            <button className="luma-btn" onClick={() => void finish()}>
               <BackGlyph />
               返回
             </button>

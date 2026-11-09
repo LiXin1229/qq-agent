@@ -40,6 +40,11 @@
   align-self: start;
 }
 
+/* 向导没走完时的单列布局：没有导航条，也不保留左侧空列。 */
+.luma-layout.no-nav {
+  grid-template-columns: minmax(0, 1fr);
+}
+
 .luma-main {
   min-width: 0;
 }
