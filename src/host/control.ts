@@ -227,6 +227,8 @@ export function createControl(logger: Logger): LumaControl {
     if (probingSnowLuma) return snowlumaRunning
     probingSnowLuma = true
     try {
+      // 插件数据被清过、SnowLuma 还留着旧凭据时，先把失效的密码自愈掉，否则会一直登录不上
+      if (cfg.snowluma.dir) await snowluma.healMissingPassword()
       snowlumaRunning = await snowluma.running()
     } catch {
       snowlumaRunning = false

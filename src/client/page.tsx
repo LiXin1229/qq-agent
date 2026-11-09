@@ -21,7 +21,7 @@ import {
 import type { AttachResult, ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
-import { WizardPanel } from './panels/wizard'
+import { WIZARD_STEP_KEY, WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
 import { ChatGlyph, NavBar } from './ui'
 import type { NavItem } from './ui'
@@ -29,13 +29,28 @@ import { ToastView, useToast } from './components/toast'
 
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly NavItem[] = [
-  { id: 'wizard', label: '连接向导' },
+  { id: 'wizard', label: '向导' },
   { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
 ]
 
 /** 当前选中的模块。 */
 type ModuleId = 'wizard' | 'connect' | 'chat'
+
+/** 向导真正点过「完成」后写这个标记；导航栏只在它有值后显示。 */
+const ONBOARDED_KEY = 'luma.onboarded'
+
+/**
+ * 读「向导已完成」标记。
+ * @returns 是否点过完成按钮。
+ */
+function readOnboarded(): boolean {
+  try {
+    return localStorage.getItem(ONBOARDED_KEY) === '1'
+  } catch {
+    return false
+  }
+}
 
 /** 输入框里这个目录的即时检查结果（还没保存的新值也能判）。 */
 interface DirCheck {
@@ -61,8 +76,8 @@ interface Badge {
 function badgeOf(status: StatusPayload | null, dirCheck: DirCheck | null, dir: string): Badge | null {
   if (!status) return null
   const installed = dirCheck && dirCheck.dir === dir ? dirCheck.installed : status.snowluma.installed
-  if (!dir) return { tone: 'idle', label: '未配置' }
-  if (!installed) return { tone: 'idle', label: '没找到 SnowLuma' }
+  if (!dir) return { tone: 'idle', label: 'SnowLuma 未配置' }
+  if (!installed) return { tone: 'idle', label: 'SnowLuma 未准备' }
   if (status.snowluma.running) return { tone: 'ok', label: 'SnowLuma 运行中' }
   return { tone: 'idle', label: 'SnowLuma 未运行' }
 }
@@ -113,6 +128,8 @@ export function LumaPage(): React.ReactElement {
   const [savedSnapshot, setSavedSnapshot] = React.useState('')
   /** 已落盘的配置内容：首启判定只看这里，不看输入框里还没保存的草稿。 */
   const [savedConfig, setSavedConfig] = React.useState<ConfigDraft | null>(null)
+  /** 向导是否已点过「完成」：自测时也会保存配置，不能让导航栏提前出现。 */
+  const [completed, setCompleted] = React.useState<boolean>(readOnboarded)
   const [busy, setBusy] = React.useState(false)
   /** 刚点了「启动 SnowLuma」还没等到宿主返回：按钮立即显示「正在启动」。 */
   const [awaitingSnowLuma, setAwaitingSnowLuma] = React.useState(false)
@@ -169,6 +186,19 @@ export function LumaPage(): React.ReactElement {
   }, [])
 
   /**
+   * 记下「向导已完成」：导航栏从这一刻起才显示。
+   * @returns 无。
+   */
+  const markOnboarded = React.useCallback((): void => {
+    setCompleted(true)
+    try {
+      localStorage.setItem(ONBOARDED_KEY, '1')
+    } catch {
+      // 隐私模式下写不进去，本次会话仍然生效
+    }
+  }, [])
+
+  /**
    * 拉一次配置并填进表单。
    * @returns 无。
    */
@@ -177,8 +207,18 @@ export function LumaPage(): React.ReactElement {
     if (result.config) {
       setDraft(result.config)
       rememberSaved(result.config)
+      // 兼容升级前已经走完向导的用户：配置齐全且没有向导进度时补上完成标记
+      if (result.config.botQQ.trim() && result.config.userQQ.trim() && !readOnboarded()) {
+        let midWizard = false
+        try {
+          midWizard = localStorage.getItem(WIZARD_STEP_KEY) !== null
+        } catch {
+          // 读不到就按不在向导中处理
+        }
+        if (!midWizard) markOnboarded()
+      }
     }
-  }, [rememberSaved])
+  }, [markOnboarded, rememberSaved])
 
   React.useEffect(() => {
     void loadConfig()
@@ -491,8 +531,20 @@ export function LumaPage(): React.ReactElement {
     }
   }
 
-  /** 已保存的配置里助理号和管理员号都有值，才算走完过向导。 */
-  const onboarded = !!savedConfig && savedConfig.botQQ.trim() !== '' && savedConfig.userQQ.trim() !== ''
+  /**
+   * 向导点「完成」：先记下已完成（导航栏这时才出现），再切到控制台。
+   * @returns 无。
+   */
+  const finishWizard = (): void => {
+    markOnboarded()
+    selectTab('connect')
+  }
+
+  /**
+   * 点过「完成」、且已保存的配置里助理号和管理员号都有值，才算走完向导。
+   * 自测时会顺手保存配置，所以不能只看配置，否则导航栏会提前出现。
+   */
+  const onboarded = completed && !!savedConfig && savedConfig.botQQ.trim() !== '' && savedConfig.userQQ.trim() !== ''
   /** 没走完向导前只能停在向导，其他模块不放行。 */
   const effectiveTab: ModuleId = onboarded ? tab : 'wizard'
 
@@ -580,7 +632,7 @@ export function LumaPage(): React.ReactElement {
                 onTestSend={testSend}
                 onReadPassword={readPassword}
                 onRefresh={() => void refresh()}
-                onFinish={() => selectTab('connect')}
+                onFinish={finishWizard}
               />
             ) : (
               <ConnectPanel

@@ -26,7 +26,7 @@ import { ChatGlyph } from './ui'
 const PANEL_ID = 'luma'
 
 /** 侧栏入口显示的名字（也是无障碍名称和折叠时的提示）。 */
-const PANEL_LABEL = 'qq-agent'
+const PANEL_LABEL = 'QQ助手'
 
 /**
  * 侧栏入口图标：尺寸和选中态由侧栏通过 props 给。

@@ -29,7 +29,7 @@ import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 const STEPS = ['启动 SnowLuma', '接入助手 QQ 号', '完成'] as const
 
 /** 当前步骤存在这里：刷新页面后回到同一步。 */
-const STEP_KEY = 'luma.wizard.step.v3'
+export const WIZARD_STEP_KEY = 'luma.wizard.step.v3'
 
 /** 正在进行的操作：用来禁用按钮并显示进行中的文字。 */
 type Pending = '' | 'save' | 'check' | 'start' | 'attach' | 'processes' | 'test'
@@ -70,7 +70,7 @@ export interface WizardPanelProps {
  */
 function readStep(): number {
   try {
-    const value = Number(localStorage.getItem(STEP_KEY))
+    const value = Number(localStorage.getItem(WIZARD_STEP_KEY))
     if (Number.isInteger(value) && value >= 0 && value < STEPS.length) return value
   } catch {
     // 隐私模式下读不到 localStorage，按第一步开始
@@ -96,6 +96,8 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [guideOpen, setGuideOpen] = React.useState(false)
   /** 自测消息是否发送成功：成功后把「自测」这一步标为完成。 */
   const [testOk, setTestOk] = React.useState(false)
+  /** 是否点过「发送」自测：尝试过就解锁「完成」，不要求成功。 */
+  const [testTried, setTestTried] = React.useState(false)
   const [pending, setPending] = React.useState<Pending>('')
   const { toast, showToast } = useToast()
   /** 进入第 2 步时只自动读一次进程列表，避免每次渲染都请求。 */
@@ -129,7 +131,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
     const value = Math.max(0, Math.min(STEPS.length - 1, next))
     setStep(value)
     try {
-      localStorage.setItem(STEP_KEY, String(value))
+      localStorage.setItem(WIZARD_STEP_KEY, String(value))
     } catch {
       // 隐私模式下写不进去，不影响本次使用
     }
@@ -218,6 +220,9 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
       return
     }
     setPending('attach')
+    // 换了助理号，之前那次自测就不算数了，需要重新发送
+    setTestOk(false)
+    setTestTried(false)
     const result = await props.onAttachProcess(proc.pid, proc.uin)
     const list = await props.onListProcesses()
     setProcesses(list.list ?? [])
@@ -234,6 +239,9 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
    */
   const doCancelInject = async (proc: SnowLumaProcess): Promise<void> => {
     setPending('attach')
+    // 撤销助理号后自测结果也失效
+    setTestOk(false)
+    setTestTried(false)
     const result = await props.onUnload(proc.pid)
     const list = await props.onListProcesses()
     setProcesses(list.list ?? [])
@@ -276,6 +284,8 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
     const result = await props.onTestSend()
     setPending('')
     setTestOk(result.ok)
+    // 只要尝试过自测就允许完成，发送失败不拦着用户进面板
+    setTestTried(true)
     showToast(result.message || (result.ok ? '自测消息已发出' : '自测消息没发出去'), !result.ok)
   }
 
@@ -309,7 +319,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
       return
     }
     try {
-      localStorage.removeItem(STEP_KEY)
+      localStorage.removeItem(WIZARD_STEP_KEY)
     } catch {
       // 清不掉也不影响这次进入面板
     }
@@ -391,7 +401,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         <li className={qqCheck.ok ? 'done' : ''}>
           <b>
             管理员QQ号
-            <HelpTip>必须和助理号不同。管理员号是唯一能指挥助手的人。</HelpTip>
+            <HelpTip>必须和助理号不同，管理员号是唯一能指挥助手的人</HelpTip>
           </b>
           <div className="luma-inline">
             <NumberInput
@@ -399,7 +409,9 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
               placeholder="你的大号"
               value={props.draft.userQQ}
               onChange={(value) => {
+                // 管理员号改了，之前那次自测就不算数了
                 setTestOk(false)
+                setTestTried(false)
                 props.onOwnerQQ(value)
               }}
             />
@@ -509,10 +521,10 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         ) : (
           <button
             className="luma-btn primary"
-            disabled={pending === 'save' || !qqCheck.ok || !botQQ}
+            disabled={pending === 'save' || !qqCheck.ok || !botQQ || !testTried}
             onClick={() => void finish()}
           >
-            {pending === 'save' ? '保存中' : '完成，让 Luma 上线'}
+            {pending === 'save' ? '保存中' : '完成'}
           </button>
         )}
       </div>

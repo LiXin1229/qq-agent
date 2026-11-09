@@ -95,6 +95,12 @@ export interface SnowLumaManager {
   password(): string
   /** 重置控制台密码：停掉 SnowLuma → 删旧凭据 → 用新密码重启。 */
   resetPassword(): Promise<SnowLumaResult>
+  /**
+   * 自愈「插件配置里没有控制台密码、但 SnowLuma 还留着旧凭据」：
+   * 旧密码已无从得知，只能删掉旧凭据并生成新密码（正在运行时会先停掉它）。
+   * @returns 是否做了自愈（true 表示旧凭据已删、新密码已保存，重启 SnowLuma 后生效）。
+   */
+  healMissingPassword(): Promise<boolean>
   /** 清空本次会话的缓存（接入结论 / 昵称 / 控制台 token），不动正在运行的进程。 */
   reset(): void
   /** 插件卸载时调用：只关掉自己启动的那个进程。 */
@@ -297,6 +303,47 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
   }
 
   /**
+   * 自愈「插件配置里没有控制台密码、但 SnowLuma 还留着旧凭据」。
+   * 典型场景：插件数据目录被清空 / 重装，但 SnowLuma 没重装，它的 config/webui.json 还在。
+   * 旧密码没地方找回来，只能停掉正在运行的实例、删掉凭据，再生成一个新密码存进配置。
+   * @returns 是否做了自愈。
+   */
+  async function healMissingPassword(): Promise<boolean> {
+    if (options.password()) return false
+    const inst = detectInstall(dir())
+    if (!inst.installed) return false
+    const credentialFile = join(inst.dir, 'config', 'webui.json')
+    if (!existsSync(credentialFile)) return false
+    // 凭据只在启动时读取：不重启就换不掉密码，所以先把正在运行的实例停掉
+    if (child) {
+      try {
+        child.kill()
+      } catch {
+        // 已经退了
+      }
+    } else if (await webui.running()) {
+      const pid = await findRunningPid()
+      if (!pid) return false // 端口被别的程序占着，别乱动
+      try {
+        process.kill(pid)
+      } catch (error) {
+        log.warn(`自愈控制台密码失败：停不掉 SnowLuma（${(error as Error).message}）`)
+        return false
+      }
+    }
+    for (let i = 0; i < 20 && (await webui.running()); i += 1) await sleep(500)
+    try {
+      unlinkSync(credentialFile)
+    } catch {
+      // 删不掉就继续生成密码，下次启动可能仍然登录不上
+    }
+    options.savePassword(generatePassword(), true)
+    webui.resetToken()
+    log.info('配置里没有控制台密码：已删除 SnowLuma 旧凭据并生成新密码，重启 SnowLuma 后生效')
+    return true
+  }
+
+  /**
    * 记一条接入结论。
    * @param ok 成功与否。
    * @param message 说明。
@@ -319,6 +366,8 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       log.warn(`不能启动 SnowLuma：${inst.reason}`)
       return { ok: false, message: inst.reason }
     }
+    // 插件数据被清过、SnowLuma 还留着旧凭据：先用新密码替掉，否则拿空密码登录不上
+    await healMissingPassword()
     // 控制台在、或者 OneBot 端口在，都说明已经有一个实例：绝不再起第二个（会抢端口）
     if ((await webui.running()) || (await probeListening())) {
       log.info('SnowLuma 已经在运行，不再启动第二个实例')
@@ -728,6 +777,7 @@ export function createSnowLumaManager(options: SnowLumaManagerOptions): SnowLuma
       options.savePassword(generatePassword(), true)
       return startOnce()
     },
+    healMissingPassword,
     reset(): void {
       lastAttach = { at: 0, ok: false, message: '' }
       pendingVerify = null

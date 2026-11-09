@@ -263,6 +263,32 @@ test('清空插件数据：配置和日志回到初始状态', async () => {
   }
 })
 
+test('控制台密码丢了但 SnowLuma 还留着旧凭据：自动删旧凭据并生成新密码', async () => {
+  const dir = makeSnowLumaDir()
+  writeFileSync(join(dir, 'config', 'webui.json'), JSON.stringify({ pw: '旧密码' }))
+  const dataDir = useDataDir({
+    botQQ: BOT_UIN,
+    snowluma: { dir, webuiPort: 1, webuiPassword: '', passwordAuto: false },
+  })
+  const host = await mountHost()
+  try {
+    await call(host.routes, '/luma/api/status')
+    const healed = await waitFor(async () => {
+      const cfg = await call(host.routes, '/luma/api/config')
+      return cfg.config.snowluma.webuiPassword ? cfg.config : null
+    })
+    assert.ok(healed, '应该自动生成并保存新密码')
+    assert.equal(healed.snowluma.passwordAuto, true)
+    assert.equal(existsSync(join(dir, 'config', 'webui.json')), false, '旧凭据应该被删掉')
+    assert.ok(
+      readFileSync(join(dataDir, 'config.json'), 'utf8').includes(healed.snowluma.webuiPassword),
+      '新密码应该落盘',
+    )
+  } finally {
+    host.dispose()
+  }
+})
+
 test('保存配置会落盘（目录 / 机器人号 / 自动启动）', async () => {
   const dataDir = useDataDir(undefined)
   const host = await mountHost()
