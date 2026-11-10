@@ -25,6 +25,7 @@ DeepSeek Harness（DSH）插件。
 
 [文档目录](./markdown/)
   - [开发历史文档](./markdown/dev-history.md)
+  - [dsh-aurabot-qq 模块拆分参考方案](./markdown/模块拆分参考方案一.md)
 
 ## 开发规范
 
