@@ -1,16 +1,14 @@
 # QQ 聊天助手
 
 DeepSeek Harness（DSH）插件。
+让用户可以通过 QQ 指挥助手干活，助手拥有操作 QQ 的部分能力。
 
 ## 开发要求
 
 1. 基本框架和 `dsh-aurabot-qq` 一致
   - 同样以插件形式安装到 DSH 中
   - 使用方式和 `dsh-aurabot-qq` 基本相同
-2. 模块功能和 `dsh-aurabot-qq` 有差异
-  - 目前阶段预期实现的模块有 `聊天` 功能
-3. 采用分层架构
-  - 分层实现OneBot服务层、dsh连接层
+2. 代码组织方式和 `dsh-aurabot-qq` 并非一比一复刻
 
 ### 预期功能
 
@@ -26,7 +24,6 @@ DeepSeek Harness（DSH）插件。
 ## 文档
 
 [文档目录](./markdown/)
-  - [设计文档，仅供参考，以对话要求为准](./markdown/design.md)
   - [开发历史文档](./markdown/dev-history.md)
 
 ## 开发规范

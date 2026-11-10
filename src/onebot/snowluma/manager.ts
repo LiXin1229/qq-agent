@@ -198,7 +198,7 @@ export function pickBotProcess(list: readonly SnowLumaProcess[], botUin: string)
       reason: `${lone.pid} 进程的 QQ 未登录，请先登录 ${bot} 的 QQ 客户端`,
     }
   }
-  return { proc: null, reason: `没有打开 ${bot} 的 QQ 客户端` }
+  return { proc: null, reason: `请打开 ${bot} 的 QQ 客户端` }
 }
 
 /**
