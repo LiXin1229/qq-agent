@@ -137,7 +137,7 @@ export function LumaPage(): React.ReactElement {
   const [attaching, setAttaching] = React.useState(false)
   /** 刚点了「清空数据」，还没等到宿主返回。 */
   const [resettingData, setResettingData] = React.useState(false)
-  const { toast, showToast } = useToast()
+  const { toast, showToast, dismissToast } = useToast()
   const [tab, setTab] = React.useState<ModuleId>(readTab)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
@@ -663,7 +663,7 @@ export function LumaPage(): React.ReactElement {
           </div>
         </div>
       </div>
-      <ToastView toast={toast} />
+      <ToastView toast={toast} onDone={dismissToast} />
     </div>
   )
 }

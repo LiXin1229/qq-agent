@@ -86,7 +86,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
   const [testing, setTesting] = React.useState(false)
   /** 密码版本：重置后 +1，让正在显示的密码重新读取。 */
   const [passwordVersion, setPasswordVersion] = React.useState(0)
-  const { toast, showToast } = useToast()
+  const { toast, showToast, dismissToast } = useToast()
   /** 最近一次接入成功，且 SnowLuma 还在运行（停掉后旧结论不能算数）。 */
   const attached = props.snowlumaRunning && status?.snowluma.attach.ok === true
 
@@ -360,7 +360,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
         <LogList logs={logs} />
       </div>
 
-      <ToastView toast={toast} />
+      <ToastView toast={toast} onDone={dismissToast} />
     </>
   )
 }

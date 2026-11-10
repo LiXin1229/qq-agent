@@ -69,7 +69,9 @@ const options = {
   // 这样 DSH 仍然只加载 client.js 一个文件，不额外产出 .css。
   // 图片打成 data URI，同样内联进 client.js，避免插件再带额外静态资源。
   loader: { '.css': 'text', '.png': 'dataurl' },
-  external: ['react'],
+  // react 和 DSH 的共享 UI 基元都由宿主的模块表提供，不能打进插件包里：
+  // 打进包会复制一份实例，且 CSS Modules 会被 text loader 变成字符串而失效。
+  external: ['react', '@deepseek-ai/dsh-client-ui-primitives'],
   write: false,
   sourcemap: 'inline',
   legalComments: 'none',

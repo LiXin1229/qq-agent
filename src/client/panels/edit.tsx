@@ -59,7 +59,7 @@ export function EditPanel(props: EditPanelProps): React.ReactElement {
   const [consented, setConsented] = React.useState<boolean>(() => readConsent(getConsentStorage()))
   /** 指引图放大层是否打开。 */
   const [guideOpen, setGuideOpen] = React.useState(false)
-  const { toast, showToast } = useToast()
+  const { toast, showToast, dismissToast } = useToast()
   /** 进入助手号页时只自动读一次进程列表，避免每次渲染都请求。 */
   const autoLoaded = React.useRef(false)
 
@@ -221,7 +221,7 @@ export function EditPanel(props: EditPanelProps): React.ReactElement {
         )}
       </ol>
 
-      <ToastView toast={toast} />
+      <ToastView toast={toast} onDone={dismissToast} />
 
       {/* 指引图放大层：点任意位置或按 Esc 关闭。 */}
       {guideOpen ? (

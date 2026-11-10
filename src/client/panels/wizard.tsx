@@ -99,7 +99,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   /** 是否点过「发送」自测：尝试过就解锁「完成」，不要求成功。 */
   const [testTried, setTestTried] = React.useState(false)
   const [pending, setPending] = React.useState<Pending>('')
-  const { toast, showToast } = useToast()
+  const { toast, showToast, dismissToast } = useToast()
   /** 进入第 2 步时只自动读一次进程列表，避免每次渲染都请求。 */
   const autoLoaded = React.useRef(false)
 
@@ -529,7 +529,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         )}
       </div>
 
-      <ToastView toast={toast} />
+      <ToastView toast={toast} onDone={dismissToast} />
 
       {/* 指引图放大层：点任意位置或按 Esc 关闭。 */}
       {guideOpen ? (

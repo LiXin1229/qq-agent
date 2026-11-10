@@ -879,26 +879,7 @@
   flex: 1;
 }
 
-/* 底部提示气泡 */
-.luma-toast {
-  position: fixed;
-  left: 50%;
-  bottom: 32px;
-  z-index: 100;
-  box-sizing: border-box;
-  max-width: min(420px, calc(100vw - 48px));
-  padding: 8px 12px;
-  border-radius: var(--dsw-radius-md);
-  background: var(--dsw-alias-tooltip-bg);
-  color: var(--dsw-static-neutral-bluish-00);
-  font: var(--dsw-font-xs-13);
-  transform: translateX(-50%);
-  overflow-wrap: anywhere;
-}
-
-.luma-toast.err {
-  box-shadow: inset 3px 0 0 var(--dsw-alias-state-error-primary);
-}
+/* 提示气泡改用 DSH 内置 Toast（自带样式与动画），这里不再保留自定义规则。 */
 
 @media (hover: hover) {
   .luma-wiz-seg:hover:not(.on):not(:disabled) {
