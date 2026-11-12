@@ -22,7 +22,7 @@ export interface ActionResult {
  * @param timeoutMs 超时（毫秒）。
  * @returns 网关返回的 JSON；连不上 / 不是 JSON 时抛错。
  */
-async function callAction(
+export async function callAction(
   endpoint: OneBotEndpoint,
   action: string,
   payload: Record<string, unknown>,
@@ -50,7 +50,7 @@ async function callAction(
  * @param json 网关响应。
  * @returns 说明文字；网关没给就用通用措辞。
  */
-function failText(json: Record<string, unknown>): string {
+export function failText(json: Record<string, unknown>): string {
   const message = typeof json.message === 'string' ? json.message : ''
   const wording = typeof json.wording === 'string' ? json.wording : ''
   return message || wording || '网关没有说明原因'
@@ -61,7 +61,7 @@ function failText(json: Record<string, unknown>): string {
  * @param error catch 到的任意值。
  * @returns 一行说明。
  */
-function errorDetail(error: unknown): string {
+export function errorDetail(error: unknown): string {
   if (!(error instanceof Error)) return String(error)
   const cause = (error as { cause?: unknown }).cause
   const causeText = cause instanceof Error ? cause.message : cause ? String(cause) : ''

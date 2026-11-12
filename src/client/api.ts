@@ -86,6 +86,71 @@ export interface StatusPayload {
   logs: LogEntry[]
 }
 
+/** 一个会话的读写权限（与宿主 ChatPerms 对应）。 */
+export interface ChatPerms {
+  read: boolean
+  write: boolean
+  /** 读权限授予时刻（ms）；从未授予为 null。 */
+  readGrantedAt: number | null
+  /** 写权限授予时刻（ms）。 */
+  writeGrantedAt: number | null
+  /** 读权限撤销时刻（ms）。 */
+  revokedReadAt: number | null
+  /** 写权限撤销时刻（ms）。 */
+  revokedWriteAt: number | null
+}
+
+/** 带会话 id 的一条权限记录。 */
+export interface AccessEntry extends ChatPerms {
+  chatId: string
+}
+
+/** /luma/api/access 的响应。 */
+export interface AccessPayload {
+  ok: boolean
+  /** 主人私聊的会话 id（恒读写，不在 chats 里）。 */
+  owner: string
+  chats: AccessEntry[]
+  message?: string
+}
+
+/** PUT /luma/api/access/:chatId 的响应。 */
+export interface AccessChange extends AccessPayload {
+  chatId: string
+  read: boolean
+  write: boolean
+  /** 本次是否真的改了权限。 */
+  changed: boolean
+  /** 是否因此启动了历史回补。 */
+  backfillStarted: boolean
+  perms: ChatPerms
+}
+
+/** /luma/api/backfill 的响应：回补进度快照。 */
+export interface BackfillPayload {
+  ok: boolean
+  /** 正在回补的会话与进度；空闲时为 null。 */
+  current: { chatId: string; done: number; total: number } | null
+  /** 已入队但还没跑完的作业数。 */
+  pending: number
+  /** 最近一次回补完成的会话。 */
+  last: { chatId: string; at: number } | null
+  message?: string
+}
+
+/** 一个补不回来的缺口。 */
+export interface GapItem {
+  chatId: string
+  /** 记录缺口的时刻（ms）。 */
+  at: number
+  /** 原因文案：超上限 / 回溯不到游标 / grant回补到头。 */
+  reason: string
+  /** 缺口起点消息 id。 */
+  fromMid?: string | null
+  /** 是哪次回补发现的。 */
+  bf: string
+}
+
 /** 面板里可编辑的那几个字段。 */
 export interface ConfigDraft {
   botQQ: string
@@ -196,6 +261,59 @@ export function resetSnowLumaPassword(): Promise<{ ok: boolean; message: string 
  */
 export function readSnowLumaPassword(): Promise<{ ok: boolean; password: string; auto: boolean }> {
   return callApi<{ ok: boolean; password: string; auto: boolean }>('/snowluma/password')
+}
+
+/**
+ * 读全部会话的读写权限。
+ * @returns 权限列表与主人私聊 id。
+ */
+export function fetchAccess(): Promise<AccessPayload> {
+  return callApi<AccessPayload>('/access')
+}
+
+/**
+ * 改某个会话的读 / 写开关；打开读权限会顺带启动历史回补。
+ * @param chatId 会话 id（group:123 / private:789）。
+ * @param patch 要改的开关。
+ * @returns 改完的权限与是否启动了回补。
+ */
+export function setChatAccess(chatId: string, patch: { read?: boolean; write?: boolean }): Promise<AccessChange> {
+  return callApi<AccessChange>(`/access/${encodeURIComponent(chatId)}`, {
+    method: 'PUT',
+    body: JSON.stringify(patch),
+  })
+}
+
+/**
+ * 读回补进度快照（面板每 2 秒轮询一次）。
+ * @returns 当前会话、排队数与最近一次完成。
+ */
+export function fetchBackfill(): Promise<BackfillPayload> {
+  return callApi<BackfillPayload>('/backfill')
+}
+
+/**
+ * 读缺口列表。
+ * @param chatId 只查某个会话；不传查全部。
+ * @returns 缺口数组。
+ */
+export function fetchGaps(chatId?: string): Promise<{ ok: boolean; gaps: GapItem[]; message?: string }> {
+  const query = chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''
+  return callApi<{ ok: boolean; gaps: GapItem[]; message?: string }>(`/gaps${query}`)
+}
+
+/**
+ * 按会话清除消息、游标与缺口（不可恢复，后端会写 audit）。
+ * @param chatId 会话 id。
+ * @returns 删掉的消息 / 游标 / 缺口数量。
+ */
+export function clearChatFeed(
+  chatId: string,
+): Promise<{ ok: boolean; chatId: string; removed: number; cursors: boolean; gaps: number; message?: string }> {
+  return callApi<{ ok: boolean; chatId: string; removed: number; cursors: boolean; gaps: number; message?: string }>(
+    `/feed/${encodeURIComponent(chatId)}`,
+    { method: 'DELETE' },
+  )
 }
 
 /** 空配置：接口还没回来时先用它占位。 */

@@ -13,6 +13,7 @@
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
+import { createFeedRuntime } from './store/runtime.js'
 import type { HostContext } from './types/host-context.js'
 
 /** 插件名：与 cordis.patch.yml 里的 id 一致，日志和面板里都按这个名字找它。 */
@@ -32,6 +33,14 @@ export function apply(ctx: HostContext): void {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
   const control = createControl(logger)
+  // 权限 / 存储 / 回补的运行时；主人号与机器人号取当前配置快照，
+  // 配置改号后面板路由会用旧值——完整重建留给后续的宿主装配步骤。
+  const settings = control.config().config
+  const runtime = createFeedRuntime({
+    ownerUin: settings.userQQ,
+    selfUin: settings.botQQ,
+    log: logger.child('store'),
+  })
 
   const webServer = ctx.webServer
   if (!webServer) {
@@ -42,8 +51,17 @@ export function apply(ctx: HostContext): void {
       effect: (install, label) => ctx.effect(install, label),
       prefix: PREFIX,
       control,
+      runtime,
     })
   }
+
+  ctx.effect(
+    () => () => {
+      // 卸载即 flush，不挂 process.on('exit')
+      void runtime.close()
+    },
+    'luma: 感知层存储',
+  )
 
   ctx.effect(() => {
     // 勾了「自动启动」就把 SnowLuma 拉起来；没有就只等主人在面板里点

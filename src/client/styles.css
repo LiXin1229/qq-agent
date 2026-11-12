@@ -1063,3 +1063,120 @@
     font-size: 16px;
   }
 }
+
+/* ---------- 会话权限 ---------- */
+
+/* 新增会话：输入框吃掉剩余宽度 */
+.luma-add-chat .luma-input {
+  flex: 1;
+  min-width: 0;
+}
+
+/* 权限行：左边是会话与历史，右边是读 / 写开关和清除 */
+.luma-perm-list {
+  display: grid;
+  gap: 8px;
+  margin: 14px 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.luma-perm-row {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto auto;
+  align-items: center;
+  gap: 14px;
+  padding: 10px 12px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-perm-name {
+  display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+.luma-perm-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.luma-perm-meta {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-perm-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+
+/* 回补进度条 */
+.luma-progress {
+  height: 6px;
+  margin-top: 10px;
+  border-radius: 999px;
+  background: var(--dsw-alias-bg-layer-2);
+  overflow: hidden;
+}
+
+.luma-progress-fill {
+  height: 100%;
+  border-radius: 999px;
+  background: var(--dsw-alias-brand-primary);
+  transition: width 200ms var(--ds-ease-in-out);
+}
+
+/* 缺口列表：会话 id / 原因 / 时间三列 */
+.luma-gaps {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 220px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-gaps li {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto auto;
+  align-items: center;
+  gap: 12px;
+  padding: 6px 10px;
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
+}
+
+.luma-gaps li:last-child {
+  border-bottom: none;
+}
+
+.luma-gap-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.luma-gap-at {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+@media (max-width: 640px) {
+  .luma-perm-row {
+    grid-template-columns: minmax(0, 1fr) auto;
+    row-gap: 8px;
+  }
+
+  .luma-gaps li {
+    grid-template-columns: minmax(0, 1fr);
+    gap: 2px;
+  }
+}
+

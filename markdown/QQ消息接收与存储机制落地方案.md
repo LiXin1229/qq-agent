@@ -37,27 +37,35 @@
 
 ```
 src/
-  core/access.ts        权限模型 + 热表 + access.json 落盘（纯逻辑，无 OneBot 依赖）
+  core/store.ts         数据目录 + 原子 JSON 读写（已有，本方案只复用）
+  core/store/access.ts  权限模型 + 热表 + access.json 落盘（纯逻辑，无 OneBot 依赖）
   store/types.ts        FeedRecord / Cursor / Gap 等共享类型
   store/feed.ts         feed 追加、幂等、日切、保留期、按 at 排序读取（纯逻辑）
   store/cursors.ts      cursors.json / gaps.json 的小读写封装（纯逻辑）
   store/backfill.ts     回补 worker：队列、限速、上限、游标、缺口（依赖 history.ts）
   store/ingress.ts      事件入口：权限检查 → 落盘 → 分发（纯逻辑，消费连接层给的事件）
+  store/context.ts      消费边界：readContext（带权限闸）+ isFreshDirected（10 分钟新鲜度）
+  store/audit.ts        不可恢复动作留痕：audit.jsonl，一次动作一行（写前过 redact）
+  store/runtime.ts      感知层运行时装配：权限 / feed / 游标 / 缺口 / 回补 / 事件入口的单例，供路由与面板使用
   onebot/history.ts     get_group_msg_history / get_friend_msg_history 封装 + 归一化
 test/
   access.test.mjs       权限规则表全分支
   feed.test.mjs         幂等 / 坏行 / 乱序 / 日切 / 保留期
   backfill.test.mjs     假 history 网关：命中游标 / 翻到头 / 限速 / 串行
   ingress.test.mjs      假事件流：未授权丢弃 / 授权落盘 / request 只落盘
+  context.test.mjs      撤销读即时生效 / directed 新鲜度 / 过期积压前提
+  panel.test.mjs        面板路由端到端：授权→回补→游标、撤销读即时生效、清除+audit、日志脱敏
 ```
 
-`package.json` 的 `test` 聚合脚本同步加上四个新文件；纯逻辑三件（access / feed / cursors）也可并入 `test:pure`，二选一，以文件粒度清晰为先。
+`core/store.ts` 是文件（JSON 读写工具），`core/store/` 是目录（权限等基础数据模块）；两者并存，新增模块放进目录，不往 `core/store.ts` 里堆。
+
+`package.json` 的 `test` 聚合脚本同步加上本文提到的新测试文件（每个文件再配一条 `test:<name>` 单跑）；纯逻辑三件（access / feed / cursors）也可并入 `test:pure`，二选一，以文件粒度清晰为先。
 
 分层约束（沿用现有注释头惯例）：
 
-- `core/`、`store/` 不 import 任何 OneBot / DSH 代码；时间一律注入 `now: () => number`，测试不真 sleep；
+- `core/` 不 import 任何 OneBot / DSH 代码；`store/` 只以 `import type` 与 `history.ts` 的 `toFeedRecord` 单向依赖 `onebot/`；时间一律注入 `now: () => number`，测试不真 sleep；
 - `onebot/history.ts` 只做「调一次动作、归一化返回」，不做重试、不做策略；
-- `store/backfill.ts` 通过注入的 `fetch` 函数拿历史，不直接 import history.ts（测试好替身）。
+- `store/backfill.ts` 通过注入的 `fetch` 函数拿历史（测试可替身），只复用 `history.ts` 的 `toFeedRecord` 做归一化；
 
 ---
 
@@ -101,7 +109,7 @@ export interface Gap {
 
 ## 四、分步实现
 
-### 步骤 1：`core/access.ts` 权限模型（纯逻辑）
+### 步骤 1：`core/store/access.ts` 权限模型（纯逻辑）
 
 **做什么**
 
@@ -298,7 +306,7 @@ export function createIngress(opts: {
 
 **做什么**
 
-- `feed.read` 已提供 `src / bf` 标注，本步补一个面向下游的薄封装：
+- `feed.read` 已提供 `src / bf` 标注，本步在 `store/context.ts` 补一个面向下游的薄封装：
 
 ```ts
 export function readContext(feed: Feed, access: AccessStore, chatId: string, opts?): FeedRecord[]
@@ -331,7 +339,10 @@ export function isFreshDirected(rec: FeedRecord, now: number): boolean
 | `/luma/api/feed/:chatId` | DELETE | 按会话清除（二次确认由前端做，audit 后端记） |
 
 - 装配层把 `grantRead` 的 `changed:true` 接到 backfill 队列，进度回调挂到路由可读的状态上；
-- 面板新增「会话权限」区：开关、回补进度条（「正在同步历史：123/500」）、缺口查看、按会话清除（输入会话名二次确认）。
+- 落地时新增 `store/runtime.ts`（`createFeedRuntime`）承担这层装配：`setAccess` 统一改权限并在首次开读时入队回补，`backfillState()` 给 `/backfill` 提供「正在同步 / 排队数 / 上次完成」快照，`removeChat()` 把 feed 行、游标、缺口一起删并写 audit；
+- 为清除补三个 store 方法：`feed.removeChat`（重写日分片剔除行，先写临时文件再改名）、`cursors.remove`、`gaps.clear`；
+- 新增 `store/audit.ts`：`audit.jsonl` append-only，写入前过 `redact`；
+- 面板新增「会话权限」模块页（`src/client/panels/access.tsx`）：读写开关、回补进度条（「正在同步历史：123/500」）、缺口查看、按会话清除（输入会话 id 二次确认）。
 
 **验收标准**
 
@@ -351,12 +362,13 @@ export function isFreshDirected(rec: FeedRecord, now: number): boolean
 | `feed.test.mjs` | 纯逻辑 | 临时目录 + 假时钟（跨天、保留期不真等） |
 | `backfill.test.mjs` | 集成 | 假 history 网关（可配深度/翻页/抛错）+ 注入 sleep |
 | `ingress.test.mjs` | 集成 | 录制事件流回放 |
+| `panel.test.mjs` | 集成 | 假 webServer（只记录注册项）+ 假 history 网关 |
 
 统一原则：
 
 - **时间全部注入**：跨天、保留期清理、限速间隔、10 分钟新鲜度都用假时钟断言，任何用例不真 sleep 超过 1 秒；
 - **假 history 网关**独立成一个可复用的测试工具（参照 `startFakeWebui` 的 state 可变风格），支持：指定总深度、按 seq 翻页、指定页抛错、限流模拟；
-- `npm test` 聚合脚本扩到 7 个文件，CI 总时长控制在现有量级。
+- `npm test` 聚合脚本扩到 10 个文件，CI 总时长控制在现有量级。
 
 ## 六、真机验证清单（一次性，做完关闭）
 

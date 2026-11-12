@@ -1,10 +1,12 @@
 // Luma · 面板 HTTP 层：把 /luma/api/* 的路由挂到宿主 webServer 上。
 //
 // 分层：这里只做「HTTP 语义」——读请求体、拼 JSON 响应、包异常、解析查询参数；
-// 业务判断全部转发给 host/control.ts。所以加一条新接口时，只需要在 control 加一个方法。
+// 业务判断转发给 host/control.ts（SnowLuma 控制面）与 store/runtime.ts（感知层）。
+// 所以加一条新接口时，只需要在 control / runtime 加一个方法。
 
 import type { Disposable, HttpRequest, HttpResponse, WebServerService } from '../types/host-context.js'
 import { redact } from '../core/redact.js'
+import type { FeedRuntime } from '../store/runtime.js'
 import type { LumaControl } from './control.js'
 
 /** 一条路由的处理函数：返回的对象会被序列化成 JSON。 */
@@ -20,6 +22,8 @@ export interface RegisterRoutesOptions {
   prefix: string
   /** 连接控制面。 */
   control: LumaControl
+  /** 感知层运行时（权限 / 存储 / 回补 / 清除）。 */
+  runtime: FeedRuntime
 }
 
 /**
@@ -28,7 +32,7 @@ export interface RegisterRoutesOptions {
  * @returns 无（路由随插件生命周期自动注销）。
  */
 export function registerRoutes(options: RegisterRoutesOptions): void {
-  const { webServer, effect, prefix, control } = options
+  const { webServer, effect, prefix, control, runtime } = options
 
   /**
    * 返回 JSON 响应。
@@ -128,6 +132,78 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
     return 200
   }
 
+  /**
+   * 注册一条带会话 id 的面板接口（路径形如 /access/:chatId），插件卸载时自动摘掉。
+   * webServer 只认 exact / prefix 两种匹配，且前缀路径不能带结尾斜杠，
+   * 所以这里按无斜杠前缀注册，再自己从 URL 尾段取会话 id。
+   * @param base 相对 prefix 的前缀（不带结尾斜杠），例如 /access。
+   * @param handler 处理函数，第一个参数是解码后的会话 id。
+   * @returns 无。
+   */
+  function routePrefix(base: string, handler: (chatId: string, req: HttpRequest) => unknown | Promise<unknown>): void {
+    const full = prefix + base
+    effect(
+      () =>
+        webServer.register({
+          kind: 'prefix',
+          path: full,
+          handler: (req, res) => {
+            void answer(res, () => {
+              const chatId = chatIdFrom(req, `${full}/`)
+              if (chatId === null) return { ok: false, message: '缺少会话 id' }
+              return handler(chatId, req)
+            })
+          },
+        }),
+      `luma: 路由 ${base}/:chatId`,
+    )
+  }
+
+  /**
+   * 从 URL 里取出前缀后面的会话 id 并解码。
+   * @param req 请求对象。
+   * @param base 完整前缀（含结尾斜杠）。
+   * @returns 会话 id；路径不匹配或尾段为空时返回 null。
+   */
+  function chatIdFrom(req: HttpRequest, base: string): string | null {
+    const path = (req.url ?? '/').split('?')[0] ?? ''
+    if (!path.startsWith(base)) return null
+    const rest = path.slice(base.length)
+    if (rest === '') return null
+    try {
+      return decodeURIComponent(rest)
+    } catch {
+      return rest
+    }
+  }
+
+  /**
+   * 从请求体里取读写开关；非布尔值一律忽略。
+   * @param body 解析后的请求体。
+   * @returns 只含合法字段的补丁。
+   */
+  function accessPatch(body: unknown): { read?: boolean; write?: boolean } {
+    const src = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+    const patch: { read?: boolean; write?: boolean } = {}
+    if (typeof src.read === 'boolean') patch.read = src.read
+    if (typeof src.write === 'boolean') patch.write = src.write
+    return patch
+  }
+
+  /**
+   * 从查询串里取一个参数（取不到返回空串）。
+   * @param req 请求对象。
+   * @param name 参数名。
+   * @returns 参数值。
+   */
+  function queryValue(req: HttpRequest, name: string): string {
+    try {
+      return new URL(req.url ?? '/', 'http://x').searchParams.get(name) ?? ''
+    } catch {
+      return ''
+    }
+  }
+
   route('/status', () => control.status())
 
   route('/config', async (req) => {
@@ -168,4 +244,26 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   route('/snowluma/reset-password', () => control.snowlumaResetPassword())
 
   route('/snowluma/password', () => control.snowlumaPassword())
+
+  // ---------- 感知层：会话权限 / 回补进度 / 缺口 / 按会话清除 ----------
+
+  route('/access', () => ({ ok: true, owner: runtime.access.ownerChatId(), chats: runtime.access.list() }))
+
+  route('/backfill', () => ({ ok: true, ...runtime.backfillState() }))
+
+  route('/gaps', (req) => {
+    const chatId = queryValue(req, 'chatId')
+    return { ok: true, gaps: runtime.gaps.list(chatId === '' ? undefined : chatId) }
+  })
+
+  routePrefix('/access', async (chatId, req) => {
+    if ((req.method ?? 'GET').toUpperCase() !== 'PUT') return { ok: false, message: '请用 PUT 修改会话权限' }
+    return { ok: true, ...runtime.setAccess(chatId, accessPatch(await readBody(req))) }
+  })
+
+  // 前端会先做二次确认，但后端不依赖它：直接调也执行，audit 里照样留痕
+  routePrefix('/feed', async (chatId, req) => {
+    if ((req.method ?? 'GET').toUpperCase() !== 'DELETE') return { ok: false, message: '请用 DELETE 清除会话数据' }
+    return { ok: true, ...(await runtime.removeChat(chatId, 'api')) }
+  })
 }

@@ -19,6 +19,7 @@ import {
   unloadSnowLuma,
 } from './api'
 import type { AttachResult, ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
+import { AccessPanel } from './panels/access'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
 import { WIZARD_STEP_KEY, WizardPanel } from './panels/wizard'
@@ -32,10 +33,11 @@ const MODULES: readonly NavItem[] = [
   { id: 'wizard', label: '向导' },
   { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
+  { id: 'access', label: '会话权限' },
 ]
 
 /** 当前选中的模块。 */
-type ModuleId = 'wizard' | 'connect' | 'chat'
+type ModuleId = 'wizard' | 'connect' | 'chat' | 'access'
 
 /** 向导真正点过「完成」后写这个标记；导航栏只在它有值后显示。 */
 const ONBOARDED_KEY = 'luma.onboarded'
@@ -110,7 +112,7 @@ function toneDot(tone: Badge['tone']): string {
 function readTab(): ModuleId {
   try {
     const saved = localStorage.getItem('luma.tab')
-    if (saved === 'wizard' || saved === 'connect' || saved === 'chat') return saved
+    if (saved === 'wizard' || saved === 'connect' || saved === 'chat' || saved === 'access') return saved
   } catch {
     // 隐私模式下读不到 localStorage，按默认模块走
   }
@@ -522,7 +524,8 @@ export function LumaPage(): React.ReactElement {
    * @returns 无。
    */
   const selectTab = (id: string): void => {
-    const next: ModuleId = id === 'chat' ? 'chat' : id === 'wizard' ? 'wizard' : 'connect'
+    const next: ModuleId =
+      id === 'chat' ? 'chat' : id === 'wizard' ? 'wizard' : id === 'access' ? 'access' : 'connect'
     setTab(next)
     try {
       localStorage.setItem('luma.tab', next)
@@ -616,7 +619,9 @@ export function LumaPage(): React.ReactElement {
           ) : null}
 
           <div className="luma-main">
-            {effectiveTab === 'chat' ? (
+            {effectiveTab === 'access' ? (
+              <AccessPanel />
+            ) : effectiveTab === 'chat' ? (
               <ChatPanel snowlumaRunning={snowlumaRunning} />
             ) : effectiveTab === 'wizard' ? (
               <WizardPanel
