@@ -81,6 +81,7 @@ flowchart TB
 {
   "id": "auto_1",
   "enabled": true,
+  "dryRun": { "on": true, "promoteAt": "2025-11-13T22:00:00+08:00" },
   "scope": { "groups": ["123"], "eventTypes": ["message"] },
   "trigger": {
     "type": "semantic",
@@ -88,16 +89,33 @@ flowchart TB
     "positiveExamples": ["周六有人打球吗", "还差一个人凑局"],
     "negativeExamples": ["昨天打球好累", "作业什么时候交"],
     "threshold": 0.7,
+    "maybeBand": [0.4, 0.7],
     "contextWindow": 8,
     "episode": { "windowMs": 600000, "maxNotify": 1 },
     "cooldownMs": 1800000
   },
-  "delivery": { "target": "owner", "format": "signal+context", "approval": false },
-  "state": { "cursor": "msg_455", "seenIds": [], "episodeOpen": false, "lastNotifyAt": 0 }
+  "delivery": {
+    "target": "owner",
+    "format": "signal+context",
+    "approval": "false | true | always",
+    "sensitive": [{ "field": "phone", "allowedTargets": "signal.sender" }]
+  },
+  "state": { "cursor": "msg_455", "seenIds": [], "episodeOpen": false, "lastNotifyAt": 0, "failCount": 0, "pausedReason": null }
 }
 ```
 
-特征：**幂等、可枚举、可暂停、无人值守、失败不影响其他规则。**
+特征：**幂等、可枚举、可暂停、无人值守、失败不影响其他规则、可试运行、可熔断。**
+
+新增字段的语义：
+
+- `dryRun`：创建后先试运行——判定、聚合、格式化全链路照跑，但投递只写 capture 不真发；`promoteAt` 到点自动转正（或主人说“转正”）。对应“先试运行一天”。
+- `trigger.maybeBand`：confidence 落在 `[下限, threshold)` 的“可能”区间时不立即通知，进每日摘要队列（见 Policy.digest），边缘信号不刷屏也不漏。
+- `delivery.target` 三种取值：`owner`（通知主人）；`task:<id>`（转交任务上下文，**不通知主人**，任务内嵌订阅用）；`signal.sender`（发给命中的那个人，第三方投递，必配 `approval: "always"`）。
+- `delivery.approval`：`false` 不审批；`true` 按 Policy.approvalRequired；`always` 每次都审批（敏感投递用）。
+- `delivery.sensitive`：字段级绑定——标记消息里哪个字段（电话、住址）只允许发给谁，投递点按字段校验、按字段独立计限频，同一字段被不同 episode 命中也不反复外发。
+- `state.failCount / pausedReason`：连续失败计数，达阈值（默认 5）自动置 `enabled=false` 并通知 owner（熔断）；`pausedReason` 记录是熔断还是手动暂停。
+- 订阅可枚举可查询：owner 随时列出全部订阅、状态与 `lastResult`；手动触发（“现在总结一次”）立即执行一次，不重置下次 cron。
+- 多订阅命中同一信号默认各自独立通知；跨群同一事件可配 `dedupe` 合并为一条（配置项，默认关）。
 
 ### 3. Session（会话）——短时多轮
 
@@ -159,9 +177,15 @@ flowchart TB
 ```json
 {
   "principal": "owner",
+  "masterSwitch": true,
   "capabilities": ["group.read", "group.post", "user.dm", "file.send", "external.fetch"],
   "approvalRequired": ["group.post", "user.dm"],
   "rateLimit": { "group.post": "3/hour", "user.dm": "5/hour" },
+  "sensitiveFields": [
+    { "id": "sf_phone", "value": "138xxxx", "allowedTargets": "signal.sender", "rateLimit": "2/day" }
+  ],
+  "digest": { "at": "07:30", "sources": ["maybe-band", "quiet-hours", "rate-overflow", "expired-pending"] },
+  "contentFilter": { "sensitiveWords": [], "externalLinks": "confirm" },
   "disclosure": {
     "owner.private": ["owner.dm"],
     "thirdParty.content": ["owner.dm"],
@@ -171,12 +195,25 @@ flowchart TB
     "123": { "tone": "课程群：正式、简短", "taboo": ["私聊内容", "玩笑"] }
   },
   "quietHours": ["23:30-07:30"],
+  "quietHoursBehavior": { "default": "defer", "urgent": "bypass" },
+  "cronMissPolicy": "run-once",
+  "clockGuard": true,
   "recallWindowMs": 120000,
   "onDeny": "ask_owner"
 }
 ```
 
 关键原则：**能力、披露与审批不在业务代码里判断，只在投递点强制执行。** 能力回答“能不能发”，`disclosure` 回答“能不能说给这个对象听”，`scopeProfiles` 回答“在这个群该怎么说”。
+
+新增字段的语义：
+
+- `masterSwitch`：总开关。关闭时一切对外动作只写审计日志、不真发（对 owner 的通知也延迟到重开），对应“总开关关闭只记日志”。
+- `sensitiveFields`：字段级投递约束。一个具体值（电话、住址）绑定允许目标与独立限频——“这个值能出现在发给谁的消息里”由它在投递点裁决，`disclosure` 只管内容类别。
+- `digest`：每日摘要队列的出口，固定 07:30（静默时段结束）合并投递给 owner。四个来源：maybe 区间信号、静默时段延迟、限频溢出、过期审批告知。队列本身落盘，重启不丢。
+- `contentFilter`：审批/投递内容含敏感词或外部链接时，先过滤或找 owner 再确认。
+- `quietHoursBehavior`：静默时段**不是丢弃**——默认延迟到窗口结束并入早报；`urgency` 高的绕过立即投。
+- `cronMissPolicy / clockGuard`：进程停着错过 cron 的固定策略是“补跑一次并打‘当天已跑’标记，再错过则跳过并记录”；配合 `clockGuard`（当天已跑标记），时钟回拨不重复触发。
+- **热生效**：capabilities / rateLimit / sensitiveFields 每次投递点现读当前 Policy——运行中撤回授权，下一个动作即被拒，无需重启。
 
 ---
 
@@ -195,6 +232,12 @@ OneBot 事件
       └─ 无人点名 → 订阅漏斗
 ```
 
+补充规则：
+
+- `request` 类事件（好友申请等）只感知落盘，不产生任何自动动作——同意/拒绝只能由 owner 显式指令或审批触发。
+- 断线重连后在 feed 写 gap 标记（起止时间），不假装连续；gap 期间消息不补采。
+- feed.jsonl 遇损坏行：回退到上一完整行并告警，不崩溃。
+
 ### 2. 订阅判定：四级漏斗
 
 ```
@@ -206,7 +249,9 @@ OneBot 事件
 
 注意：**③ 是无状态分类调用，不建会话**；被点名、私聊、追问不走这个漏斗，直接进 Session。漏斗只回答“没人点名，但这件事是否值得打扰”。
 
-进入漏斗前先看 `validUntil` 与 `urgency`：过期信号直接丢弃，加急信号跳过冷却并优先投递。
+③ 的结果是三值的：`confidence ≥ threshold` 正常通知；落在 `maybeBand` 区间不打扰、进每日摘要队列；低于下限丢弃。模型超时/异常记“未判定”并计入订阅错误计数，**不重试轰炸**；连续失败达阈值触发熔断（订阅自动暂停并通知 owner）。消息洪泛（如 100 条/分钟）时 ③ 改为批量判定或直接降级“未判定”，精判次数远小于消息数。
+
+进入漏斗前先看 `validUntil` 与 `urgency`：过期信号直接丢弃，加急信号跳过冷却并优先投递。多条订阅命中同一信号默认各自独立通知（跨群去重合并为配置项，默认关）。
 
 ### 3. 任务状态机
 
@@ -237,15 +282,22 @@ draft ──澄清──▶ clarifying ──▶ planned ──▶ running
 ### 4. 审批回路
 
 ```
-Task 产出结果
-  → 命中 approvalRequired
-  → 写入 pending { id, target, content, expireAt }
+Task / Automation 产出对外动作
+  → 命中 approvalRequired 或 delivery.approval=always
+  → 写入 pending { id, target, content, expireAt, origin: task|automation }
   → 私聊主人：「准备发到课程群：… 回复『发』确认 / 『改』重写」
   → 主人回复命中 pending
   → 才真正投递
 ```
 
 这是“替人说话”类需求的安全阀，也是和第 3 条需求（发给别人）配套的必要机制。
+
+审批队列的硬规则：
+
+- **一次性**：pending 被消费（确认/拒绝/过期）立即作废，同一回复“发”两次只执行一次；
+- **只认主人**：审批回复只认 owner 私聊，群里或他人说“发”无效并记审计；
+- **过期告知**：pending 过 `expireAt` 作废时，往摘要队列塞一条“没发、已过期”，不静默消失；
+- **溢出合并**：待确认堆积超过限频额度时，多余的并入次日摘要，不刷屏。
 
 ### 5. 更正与撤回
 
@@ -270,6 +322,7 @@ Task 产出结果
 | checkpoint | 中途汇报/检查 | Task |
 | retry/backoff | 失败重试 | Policy |
 | expire | 信号/审批过 `validUntil` 即失效 | Policy |
+| manual | 主人说“现在做一次”：立即执行，不重置下次 cron | Automation |
 
 ### 7. 投递
 
@@ -288,7 +341,9 @@ typing(...)       正在输入（短时状态）
 none              只记录不打扰
 ```
 
-所有动作都经过：**目标解析 → 能力检查 → 披露检查 → 审批 → 限频 → 静默时段 → 审计日志 →（可撤回窗口）**。
+所有动作都经过：**目标解析 → 总开关 → 能力检查（现读 Policy，热生效） → 披露检查 → 字段级敏感校验 → 内容过滤 → 审批 → 限频（按动作 + 按敏感字段） → 静默时段（默认延迟并入早报，加急绕过） → 审计日志 →（可撤回窗口）**。
+
+dryRun 下的动作在同一条链上走到审计为止：capture 里有消息、QQ 上无消息。
 
 ---
 
@@ -403,7 +458,7 @@ none              只记录不打扰
 4. **Delivery + Policy**：唯一出口、披露、审批队列、限频、更正/撤回、审计；
 5. **Task**：状态机 + `runSystemTurn` + 截止唤醒 + 动态范围发现；
 6. **自然语言编译**：主人在私聊说目标 → 生成 Automation/Task 草稿 → 回读确认；
-7. **评估与反馈**：试运行、离线评估集、通知上的“有用/没用”。
+7. **评估与反馈**：试运行（dryRun 自动转正）、每日摘要队列、离线评估集、通知上的“有用/没用”。
 
 ---
 
@@ -413,4 +468,5 @@ none              只记录不打扰
 - **Session** 解决“被点名时把话接住”，**Automation** 解决“看到什么就通知/转发”，**Task** 解决“把一件事做完”，**Policy** 保证它们不越界：能力、披露、审批、时效。
 - **适用判断**：能即时接住的，用会话；能在创建时写清规格的，用订阅；需要探索、多步、产物、截止、协商的，用任务；三者可以嵌套。
 - **不适用**：纯闲聊、极低延迟、要求绝对确定性的动作。
+- **护栏清单**（对照《预期行为》验收补齐）：dryRun 试运行与自动转正、maybe 区间摘要队列、连续失败熔断、总开关、字段级敏感绑定与按字段限频、审批一次性/过期告知/溢出合并、静默时段延迟并入早报、cron 补跑与防时钟回拨、request 类只感知、断线 gap 标记、feed 损坏回退。
 - 对“像人一样用 QQ”的期望，答案是：**用 Session 接住即时交流，用 Task 表达意图和过程，用 Automation 做感知，用 Policy 做边界**，而不是把所有行为都塞进一条规则里。
