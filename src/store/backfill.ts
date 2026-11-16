@@ -82,6 +82,8 @@ const GAP_REASON = {
   cursorMiss: '回溯不到游标',
   /** 首次授予没有游标，翻到网关尽头为止。 */
   grantEnd: 'grant回补到头',
+  /** 开机 / 重连时没有游标，翻到网关尽头为止。 */
+  startEnd: '启动回补到头',
 }
 
 /**
@@ -227,7 +229,12 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
         gaps.record({
           chatId: job.chatId,
           at: now(),
-          reason: hitMid === null ? GAP_REASON.grantEnd : GAP_REASON.cursorMiss,
+          reason:
+            hitMid === null
+              ? job.reason === 'grant'
+                ? GAP_REASON.grantEnd
+                : GAP_REASON.startEnd
+              : GAP_REASON.cursorMiss,
           fromMid: hitMid,
           bf: job.reason,
         })

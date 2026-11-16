@@ -232,7 +232,12 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
     return control.checkDir(dir)
   })
 
-  route('/snowluma/start', () => control.snowlumaStart())
+  route('/snowluma/start', async () => {
+    const result = await control.snowlumaStart()
+    // 网关刚起来：把 DSH 关闭期间的消息补一次（失败不要紧，下次启动 / 重连会再试）
+    if (result.ok) runtime.start()
+    return result
+  })
 
   route('/snowluma/attach', async (req) => control.snowlumaAttach(pidOf(await readBody(req))))
   route('/snowluma/unload', async (req) => control.snowlumaUnload(pidOf(await readBody(req))))

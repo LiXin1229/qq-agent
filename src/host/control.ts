@@ -66,8 +66,8 @@ export interface PanelStatus {
 
 /** 控制面对外暴露的动作：路由层逐个转发，自身不做业务判断。 */
 export interface LumaControl {
-  /** 插件装载时调用：勾了「自动启动」就把 SnowLuma 拉起来。 */
-  start(): void
+  /** 插件装载时调用：勾了「自动启动」就把 SnowLuma 拉起来；resolve 时自动启动 / 自动接入已尽力做过。 */
+  start(): Promise<void>
   /** 插件卸载时调用：停掉自己启动的 SnowLuma。 */
   stop(): void
   /** 拼一份面板要的完整状态。 */
@@ -98,6 +98,8 @@ export interface LumaControl {
   snowlumaResetPassword(): Promise<{ ok: boolean; message: string }>
   /** 现在存的控制台密码（面板「显示密码」，只在本机面板里看）。 */
   snowlumaPassword(): { ok: true; password: string; auto: boolean }
+  /** 现读 OneBot 网关地址（回补每次都取最新配置，改端口后下一轮自动生效）。 */
+  endpoint(): DetectedEndpoint
 }
 
 /** 自动接入的重试窗口与间隔（毫秒）：QQ 登录慢时多等一会儿，超时就放弃。 */
@@ -444,10 +446,10 @@ export function createControl(logger: Logger): LumaControl {
   return {
     /**
      * 插件装载时调用：先按需拉起 SnowLuma，再按需自动接入助手号。
-     * @returns 无。
+     * @returns 两项都尽力做完（或失败记日志）后 resolve。
      */
-    start(): void {
-      void (async () => {
+    start(): Promise<void> {
+      return (async () => {
         if (cfg.snowluma.autoStart) await autoStartSnowLuma()
         if (cfg.autoAttach) await autoAttachBot()
       })().catch((error: unknown) => {
@@ -499,6 +501,9 @@ export function createControl(logger: Logger): LumaControl {
     snowlumaResetPassword,
     snowlumaPassword(): { ok: true; password: string; auto: boolean } {
       return { ok: true, password: snowluma.password(), auto: cfg.snowluma.passwordAuto }
+    },
+    endpoint(): DetectedEndpoint {
+      return snowlumaEndpoint()
     },
   }
 }

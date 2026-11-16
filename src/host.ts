@@ -13,6 +13,7 @@
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
+import { fetchFriendHistory, fetchGroupHistory } from './onebot/history.js'
 import { createFeedRuntime } from './store/runtime.js'
 import type { HostContext } from './types/host-context.js'
 
@@ -40,6 +41,20 @@ export function apply(ctx: HostContext): void {
     ownerUin: settings.userQQ,
     selfUin: settings.botQQ,
     log: logger.child('store'),
+    // 回补靠它拉网关历史；地址每次现读，面板改了配置下一轮自动生效
+    fetch: async (chatId, page) => {
+      const endpoint = control.endpoint()
+      if (chatId.startsWith('group:')) {
+        return fetchGroupHistory(endpoint, chatId.slice('group:'.length), { seq: page.seq, count: page.count })
+      }
+      if (chatId.startsWith('private:')) {
+        return fetchFriendHistory(endpoint, chatId.slice('private:'.length), {
+          seq: page.seq,
+          count: page.count,
+        })
+      }
+      throw new Error(`会话 id 不合法：${chatId}`)
+    },
   })
 
   const webServer = ctx.webServer
@@ -64,8 +79,9 @@ export function apply(ctx: HostContext): void {
   )
 
   ctx.effect(() => {
-    // 勾了「自动启动」就把 SnowLuma 拉起来；没有就只等主人在面板里点
-    control.start()
+    // 勾了「自动启动」就把 SnowLuma 拉起来；起来之后再补一次历史：
+    // DSH 关闭期间的消息还在网关里，太早拉会连不上
+    void control.start().then(() => runtime.start())
     return () => {
       control.stop()
     }

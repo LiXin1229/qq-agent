@@ -370,3 +370,46 @@ test('权限变更的日志不出现明文敏感值', async () => {
     await runtime.close()
   }
 })
+
+test('启动回补：主人私聊与已授权会话各补一次 restart，重复调用不重复入库', async () => {
+  const dir = tempDir()
+  const { fetch, calls } = gateway(5)
+  const runtime = createFeedRuntime({
+    dataDir: dir,
+    ownerUin: OWNER,
+    selfUin: BOT,
+    now: () => NOW,
+    fetch,
+    pageSize: 5,
+    sleep: async () => {},
+    limits: { grant: 50, restart: 50, reconnect: 50 },
+  })
+  try {
+    // 先让群拿到读权限并补完，游标落在最新一条
+    runtime.setAccess('group:1', { read: true })
+    await runtime.idle()
+    calls.length = 0
+
+    runtime.start()
+    assert.equal(runtime.backfillState().pending, 2, '主人私聊 + 已授权群各一次')
+    await runtime.idle()
+
+    const chats = [...new Set(calls.map((item) => item.chatId))].sort()
+    assert.deepEqual(chats, ['group:1', `private:${OWNER}`], '两个会话各拉了一次历史')
+    assert.equal(runtime.feed.read(`private:${OWNER}`).length, 5, '主人私聊历史入库')
+    assert.ok(runtime.cursors.get(`private:${OWNER}`), '主人私聊游标已写')
+
+    const gaps = runtime.gaps.list(`private:${OWNER}`)
+    assert.equal(gaps[0]?.reason, '启动回补到头', '首次启动补到网关尽头要留痕')
+    assert.equal(gaps[0]?.bf, 'restart')
+
+    // 再补一次（比如面板里重新启动 SnowLuma）：有游标了，只拉一页就停，不产生重复行
+    calls.length = 0
+    runtime.start()
+    await runtime.idle()
+    assert.equal(runtime.feed.read(`private:${OWNER}`).length, 5, '重复回补不新增行')
+    assert.ok(calls.length <= 2, '命中游标就停，每个会话最多一次请求')
+  } finally {
+    await runtime.close()
+  }
+})

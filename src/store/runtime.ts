@@ -104,6 +104,8 @@ export interface FeedRuntime {
   backfill: BackfillWorker
   /** 事件入口（连接层接上后由它喂事件）。 */
   ingress: Ingress
+  /** 排一次 restart 回补（主人私聊 + 已授权会话），补上 DSH 关闭期间的消息；可重复调用，幂等靠 feed 与游标。 */
+  start(): void
   /** 改读 / 写权限；授予读权限且真的变更时自动排回补。 */
   setAccess(chatId: string, patch: { read?: boolean; write?: boolean }): AccessChange
   /** 取回补进度快照（面板轮询）。 */
@@ -223,6 +225,16 @@ export function createFeedRuntime(options: FeedRuntimeOptions): FeedRuntime {
     audit,
     backfill,
     ingress,
+
+    start(): void {
+      // 主人私聊不在 access.list() 里（恒读写、不落盘），要单独加进来
+      const chats = new Set<string>()
+      const owner = access.ownerChatId()
+      if (owner !== '') chats.add(owner)
+      for (const item of access.list()) if (item.read) chats.add(item.chatId)
+      for (const chatId of chats) enqueueBackfill(chatId, 'restart')
+      if (chats.size > 0) log?.info(`启动回补：${chats.size} 个会话（含主人私聊）`)
+    },
 
     setAccess(chatId: string, patch: { read?: boolean; write?: boolean }): AccessChange {
       let changed = false
