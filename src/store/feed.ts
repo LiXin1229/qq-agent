@@ -200,6 +200,7 @@ export function openFeed(options: OpenFeedOptions): Feed {
       readSync(fd, last, 0, 1, size - 1)
       if (last[0] === 0x0a) return
       writeSync(fd, '\n', size)
+      log?.warn(`feed 分片 ${name} 末尾缺换行（疑似崩溃半行），已补换行隔离，读取时会跳过该行`)
     } catch (err) {
       log?.warn(`feed 分片补换行失败：${name} ${err instanceof Error ? err.message : String(err)}`)
     } finally {

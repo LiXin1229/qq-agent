@@ -55,10 +55,14 @@ export interface Gap {
   chatId: string
   /** 记录缺口的时刻（ms）。 */
   at: number
-  /** 原因：'grant回补到头' | '回溯不到游标' | '超上限' 等。 */
+  /** 原因：'grant回补到头' | '回溯不到游标' | '超上限' | '连接中断' 等。 */
   reason: string
   /** 缺口起点消息 id（不知道时为 null）。 */
   fromMid?: string | null
-  /** 是哪次回补发现的。 */
+  /** 是哪次回补发现的（连接中断缺口固定记 reconnect）。 */
   bf: 'grant' | 'restart' | 'reconnect'
+  /** 断线窗口起点（ms）：「连接中断」类缺口才有，其他缺口为 null。 */
+  fromAt?: number | null
+  /** 断线窗口终点（ms）：「连接中断」类缺口才有，其他缺口为 null。 */
+  toAt?: number | null
 }

@@ -5,7 +5,9 @@
 //   - host/control.ts：配置、SnowLuma 进程与接入、状态快照（不认 HTTP）
 //   - host/routes.ts：/luma/api/* 的 HTTP 语义（不做业务判断）
 //   - onebot/snowluma/：SnowLuma 检测、控制台客户端、进程管理
-// 还没做的：QQ 网关连接（OneBot v11，正在重写）、聊天中枢。
+//   - onebot/gateway.ts：OneBot 事件接入（正向 WS + 断线重连）
+//   - store/runtime.ts：感知层运行时（权限 / feed / 回补 / 事件入口）
+// 还没做的：聊天中枢（Signal / 会话 / 投递，见 markdown/分步实现方案.md 第 1 步起）。
 //
 // 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
 // 改完必须 `npm run build:host` 并重启 DSH。
@@ -13,6 +15,7 @@
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
+import { createEventClient } from './onebot/gateway.js'
 import { fetchFriendHistory, fetchGroupHistory } from './onebot/history.js'
 import { createFeedRuntime } from './store/runtime.js'
 import type { HostContext } from './types/host-context.js'
@@ -70,6 +73,22 @@ export function apply(ctx: HostContext): void {
     })
   }
 
+  // OneBot 事件接入（分步实现方案第 0 步）：连 SnowLuma 的正向 WS 收全量事件。
+  // 地址每次尝试都现读，面板改了 SnowLuma 目录 / 机器人号下一轮自动生效。
+  const live = createEventClient({
+    endpoint: () => control.endpoint(),
+    expectUin: settings.botQQ,
+    onEvent: (ev) => {
+      // log.debug(`raw event: ${ev.post_type} ${JSON.stringify(ev).slice(0, 300)}`)
+      runtime.ingress.onEvent(ev)
+    },
+    // 连接就绪 + 登录号核对通过（self_id 不符的会被丢弃并断开）→ 排一次 restart 回补；
+    // 上面 SnowLuma 启动后那条仍然保留：没配 WS 地址时靠它兜底
+    onReady: () => runtime.start(),
+    onReconnect: ({ from, to }) => runtime.noteDisconnect(from, to),
+    log: logger.child('gateway'),
+  })
+
   ctx.effect(
     () => () => {
       // 卸载即 flush，不挂 process.on('exit')
@@ -86,4 +105,12 @@ export function apply(ctx: HostContext): void {
       control.stop()
     }
   }, 'luma: SnowLuma 管理')
+
+  ctx.effect(() => {
+    // 事件客户端：连接循环自带重试与退避，SnowLuma 没起来就先空转重探
+    live.start()
+    return () => {
+      void live.stop()
+    }
+  }, 'luma: OneBot 事件接入')
 }

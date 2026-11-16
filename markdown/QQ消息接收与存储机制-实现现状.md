@@ -1,13 +1,13 @@
 # QQ 消息接收与存储机制 · 实现现状
 
 > 本文记录**代码里已经做到什么**，不是设计方案。设计看《[QQ 消息接收与存储机制](./QQ消息接收与存储机制.md)》，工程拆解看《[落地方案](./QQ消息接收与存储机制落地方案.md)》，验收口径看《[预期行为](./QQ消息接收与存储机制预期行为.md)》。
-> 范围：感知层（L1）的存储与治理。实时事件连接与聊天中枢尚未接入，见文末「尚未完成」。
+> 范围：感知层（L1）的实时接入与存储治理。聊天中枢尚未接入，见文末「尚未完成」。
 
 ---
 
 ## 一、一句话现状
 
-授权会话的消息能**落盘、能按会话回补、能查缺口、能一键清除并留痕**；权限一开就自动补历史，一关就立即停止接收与消费。数据面已闭环，但**还没有实时入口**——目前库里的消息全部来自回补（HTTP 拉取历史）。
+授权会话的消息能**实时进来、落盘、能按会话回补、能查缺口、能一键清除并留痕**；权限一开就自动补历史，一关就立即停止接收与消费。实时入口走 SnowLuma 的正向 WS（`onebot/gateway.ts`）：断线指数退避自动重连，重连后给授权会话记「连接中断」缺口（带起止时间）并排 `reconnect` 回补。
 
 ---
 
@@ -17,6 +17,7 @@
 src/
   core/store.ts          数据目录 + 原子 JSON 读写
   core/store/access.ts   权限热表 + access.json（准入闸）
+  onebot/gateway.ts      OneBot 事件接入：正向 WS、token 鉴权、重连、登录号核对
   store/types.ts         FeedRecord / Cursor / Gap
   store/feed.ts          日分片追加、幂等、缓冲、保留期、墓碑、按会话清除
   store/cursors.ts       cursors.json / gaps.json
@@ -26,7 +27,7 @@ src/
   store/audit.ts         audit.jsonl 留痕
   store/runtime.ts       上面的单例装配（路由与面板只认它）
   host/routes.ts         /luma/api/* 的 HTTP 语义
-  host.ts                建运行时、注入 fetch、启动回补、挂生命周期
+  host.ts                建运行时、注入 fetch、接事件网关、启动回补、挂生命周期
 ```
 
 依赖方向：`core/` 不认 OneBot / DSH；`store/` 只以 `import type` 与归一化函数单向依赖 `onebot/`；时间一律注入 `now()`，测试不真 sleep。
@@ -37,18 +38,19 @@ src/
 
 ```mermaid
 flowchart LR
-  subgraph 回补["回补（当前唯一数据入口）"]
-    R[runtime.start / 授予读权限] --> BW[backfill worker]
+  subgraph 回补["回补"]
+    R[runtime.start / 授予读权限 / 重连] --> BW[backfill worker]
     BW -->|HTTP: get_group_msg_history / get_friend_msg_history| GW[SnowLuma OneBot]
     GW --> BW
     BW -->|appendIfAbsent| F[(feed 日分片)]
     BW --> C[(cursors.json)]
     BW --> G[(gaps.json)]
   end
-  subgraph 实时["实时（未接通）"]
-    WS[OneBot 事件] --> IN[ingress.onEvent]
+  subgraph 实时["实时"]
+    WS[OneBot 事件<br/>gateway.ts 正向 WS] --> IN[ingress.onEvent]
     IN -->|权限闸 + 硬过滤| F
     IN -->|新增才 dispatch| D[dispatch 挂点]
+    WS -.->|断线窗口| G
   end
   面板[面板 /luma/api] --> RT[runtime]
   RT --> F
@@ -61,9 +63,9 @@ flowchart LR
 | 入口 | 谁触发 | 写到哪 |
 |---|---|---|
 | 回补 `grant` | 面板授予读权限且真的从关到开 | feed + cursors + gaps |
-| 回补 `restart` | 插件启动（SnowLuma 起来后）、面板启动 SnowLuma 成功 | 同上 |
-| 实时 `live` | `ingress.onEvent`（**尚无调用方**） | feed，新增才 dispatch |
-| 回补 `reconnect` | 已定义上限，**尚未接线** | — |
+| 回补 `restart` | 插件启动（SnowLuma 起来后）、面板启动 SnowLuma 成功、事件网关首次连上 | 同上 |
+| 实时 `live` | `onebot/gateway.ts` 收到 WS 推送 → `ingress.onEvent` | feed，新增才 dispatch |
+| 回补 `reconnect` | 断线重连成功后（`runtime.noteDisconnect`，先记「连接中断」缺口） | feed + gaps（带起止时间） |
 
 ---
 
@@ -78,7 +80,7 @@ flowchart LR
 
 ### 2. 事件入口（`store/ingress.ts`）
 
-`onEvent(ev)` 的处理顺序：
+入口由 `onebot/gateway.ts` 驱动：正向 WS 连 SnowLuma，事件原样转给 `onEvent`（空消息 / 登错号的过滤在两侧各有一道——网关丢错号，入口丢自发与空消息）。`onEvent(ev)` 的处理顺序：
 
 1. 解析 `chatId`：`group:<群号>` / `private:<QQ号>`；心跳等解析不出的直接忽略；
 2. **权限闸**：没有读权限 → 直接 return（不落盘、不 dispatch）；
@@ -108,13 +110,14 @@ flowchart LR
 ### 4. 游标与缺口（`store/cursors.ts`）
 
 - `Cursor = { lastMid, lastSeq, lastAt }`：回补完成后写「本次拉到的最新一条」，下次从这里往上接；
-- `Gap = { chatId, at, reason, fromMid?, bf }`：明确回答「更早的为什么没有」。
+- `Gap = { chatId, at, reason, fromMid?, bf, fromAt?, toAt? }`：明确回答「更早的为什么没有」；`bf` 记是哪次回补发现的（`grant` / `restart` / `reconnect`）。
 
 | gap.reason | 含义 |
 |---|---|
 | `超上限` | 已拉满本次上限（grant 500 / restart 200 / reconnect 50） |
 | `回溯不到游标` | 有游标但翻到网关尽头也没命中，中间有断层 |
 | `grant回补到头` | 首次授予、无游标，翻到网关尽头 |
+| `连接中断` | 实时 WS 掉线到重连的窗口，起止时间落在 `fromAt` / `toAt`，窗口内的消息靠 `reconnect` 回补补 |
 | `启动回补到头` | 开机 / 重连、无游标，翻到网关尽头 |
 
 ### 5. 回补 worker（`store/backfill.ts`）
@@ -131,7 +134,7 @@ flowchart LR
 
 - 对象：**主人私聊**（不在 `access.list()` 里，单独加）+ 所有 `read: true` 的会话；
 - 原因固定 `restart`，上限 200 条；
-- 时机：排在 `control.start()` 之后（SnowLuma 起来再拉，否则连不上），面板 `/snowluma/start` 成功后再排一次；
+- 时机：排在 `control.start()` 之后（SnowLuma 起来再拉，否则连不上），面板 `/snowluma/start` 成功后再排一次；事件网关首次连上（`onReady`，此时登录号已核对）再排一次；
 - 可重复调用：已有游标时命中即停，不会重复入库。
 
 ### 7. 消费边界（`store/context.ts`）
@@ -184,11 +187,12 @@ flowchart LR
 
 ## 七、测试覆盖
 
-`npm test` 共 **121 例**，全部用假宿主 / 假 SnowLuma / 假 OneBot，不碰真 QQ。与本文直接相关的文件：
+`npm test` 共 **127 例**，全部用假宿主 / 假 SnowLuma / 假 OneBot / 假 OneBot WS，不碰真 QQ。与本文直接相关的文件：
 
 | 文件 | 覆盖 |
 |---|---|
 | `test/access.test.mjs` | 主人短路、授予/撤销、重启恢复、坏文件容错 |
+| `test/live.test.mjs` | 假 WS 网关推 100 条混合事件、重启幂等、断线 30 秒重连 + 缺口 + 回补、崩溃半行、token 被拒 / 没配地址不谎报 ready |
 | `test/feed.test.mjs` | 幂等三级回退、乱序读取、坏行、崩溃半行、日切与保留期、缓冲、墓碑、窗口读取 |
 | `test/history.test.mjs` | 群/私聊历史请求参数、响应兼容、失败路径、`toFeedRecord` 归一化 |
 | `test/backfill.test.mjs` | 命中游标、翻到头、上限、限速串行、与 live 重叠、单页失败、落盘恢复 |
@@ -202,10 +206,8 @@ flowchart LR
 
 | 项 | 影响 |
 |---|---|
-| **实时事件连接**（OneBot WS）未实现 | `ingress.onEvent` 没有调用方：正在发生的消息不会入库，只能靠回补拉历史 |
 | `dispatch` 目前是空实现 | 落盘后没有 Signal 生成 / 会话路由；`runtime.dispatch` 由装配层注空函数 |
-| `reconnect` 回补未接线 | 断线期间的消息要等下次启动或面板重启 SnowLuma 才补 |
-| 回补不重试 | 单页失败即结束本次作业，网关抖动会留下空档 |
+| 回补不重试 | 单页失败即结束本次作业，网关抖动会留下空档（断线窗口靠 `reconnect` 回补重排，单页失败仍不重试） |
 | 回补不过自发过滤 | 网关历史里机器人自己发的消息会入库（`live` 路径会过滤，两条路径暂不对称） |
 | 单进程假设 | 多实例共用数据目录会撞幂等索引 |
 

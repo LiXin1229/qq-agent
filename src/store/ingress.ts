@@ -148,7 +148,10 @@ export function createIngress(options: IngressOptions): Ingress {
 
     const rec = toFeedRecord(ev, chatId, null, { selfUin })
     // 幂等命中（重复投递）不再分发，避免下游把同一条处理两次
-    if (feed.append([rec]) > 0) dispatch(rec)
+    if (feed.append([rec]) > 0) {
+      log?.debug(`${chatId} [${rec.src}] ${rec.nick}(${rec.uid}): ${rec.text}`)
+      dispatch(rec)
+    }
   }
 
   return {

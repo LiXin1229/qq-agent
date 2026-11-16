@@ -1,7 +1,7 @@
 // Luma · OneBot 相关的类型（纯类型，运行时零成本）
 //
-// 连接逻辑（客户端、事件解析、状态机）已移除，等着重写；
-// 这里先给出「地址形状」与「事件形状」，供探测与 store/ingress.ts 消费。
+// 事件接入在 onebot/gateway.ts（正向 WS 客户端 + 断线重连）；
+// 这里给出「地址形状」与「事件形状」，供探测、网关与 store/ingress.ts 消费。
 
 /** 网关地址：从 SnowLuma 配置读出来的 OneBot HTTP / WS 地址。 */
 export interface OneBotEndpoint {

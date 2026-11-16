@@ -106,6 +106,8 @@ export interface FeedRuntime {
   ingress: Ingress
   /** 排一次 restart 回补（主人私聊 + 已授权会话），补上 DSH 关闭期间的消息；可重复调用，幂等靠 feed 与游标。 */
   start(): void
+  /** 实时连接断线后重新连上（from→to 窗口没在收）：给授权会话记缺口并排 reconnect 回补。 */
+  noteDisconnect(from: number, to: number): void
   /** 改读 / 写权限；授予读权限且真的变更时自动排回补。 */
   setAccess(chatId: string, patch: { read?: boolean; write?: boolean }): AccessChange
   /** 取回补进度快照（面板轮询）。 */
@@ -234,6 +236,23 @@ export function createFeedRuntime(options: FeedRuntimeOptions): FeedRuntime {
       for (const item of access.list()) if (item.read) chats.add(item.chatId)
       for (const chatId of chats) enqueueBackfill(chatId, 'restart')
       if (chats.size > 0) log?.info(`启动回补：${chats.size} 个会话（含主人私聊）`)
+    },
+
+    noteDisconnect(from: number, to: number): void {
+      // 只有授权会话才可能丢实时消息，缺口也就只为它们记
+      const chats = new Set<string>()
+      const owner = access.ownerChatId()
+      if (owner !== '') chats.add(owner)
+      for (const item of access.list()) if (item.read) chats.add(item.chatId)
+      if (chats.size === 0) return
+      for (const chatId of chats) {
+        // 先记缺口再排回补：回补补得上的部分会被幂等索引挡住重复入库，补不上的留着缺口可解释
+        gaps.record({ chatId, at: to, reason: '连接中断', fromAt: from, toAt: to, bf: 'reconnect' })
+        enqueueBackfill(chatId, 'reconnect')
+      }
+      log?.info(
+        redact(`实时连接断线 ${Math.round((to - from) / 1000)} 秒后恢复：${chats.size} 个会话记缺口并排重连回补`),
+      )
     },
 
     setAccess(chatId: string, patch: { read?: boolean; write?: boolean }): AccessChange {

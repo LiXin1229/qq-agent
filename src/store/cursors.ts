@@ -93,6 +93,8 @@ function normalizeGap(raw: unknown): Gap | null {
     reason: src.reason,
     fromMid: typeof src.fromMid === 'string' ? src.fromMid : null,
     bf,
+    fromAt: numberOrNull(src.fromAt),
+    toAt: numberOrNull(src.toAt),
   }
 }
 
