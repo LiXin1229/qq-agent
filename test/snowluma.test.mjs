@@ -856,6 +856,14 @@ test('自测发送：走 SnowLuma 配置里的 OneBot HTTP 地址，把消息发
     assert.equal(sent.body.auto_escape, true)
     assert.match(sent.body.message, /【Luma 自测】/)
     assert.equal(sent.headers.authorization, 'Bearer ob-token-xyz')
+
+    const audit = JSON.parse(
+      readFileSync(join(process.env.LUMA_DATA_DIR, 'delivery.jsonl'), 'utf8').trim().split('\n').at(-1),
+    )
+    assert.equal(audit.who, 'self-test', '自测也必须留下投递审计')
+    assert.equal(audit.result, 'sent')
+    assert.deepEqual(audit.target, { kind: 'private', userId: '10002' })
+    assert.equal(audit.action, 'send_private_msg')
   } finally {
     host.dispose()
     webui.close()

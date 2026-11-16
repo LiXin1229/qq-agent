@@ -13,7 +13,8 @@ import type { LumaConfig } from '../core/config.js'
 import type { Logger, LogEntry } from '../core/logger.js'
 import { registerSecret } from '../core/redact.js'
 import { configFile, dataDir, ensureDir } from '../core/store.js'
-import { sendPrivateMessage } from '../onebot/action.js'
+import { createDelivery } from '../delivery/delivery.js'
+import type { Delivery } from '../delivery/delivery.js'
 import { detectInstall, DOWNLOAD_PAGE, readOneBotEndpoint } from '../onebot/snowluma/detect.js'
 import type { DetectedEndpoint, InstallInfo } from '../onebot/snowluma/detect.js'
 import { createSnowLumaManager, describeProcessListError } from '../onebot/snowluma/manager.js'
@@ -100,6 +101,8 @@ export interface LumaControl {
   snowlumaPassword(): { ok: true; password: string; auto: boolean }
   /** 现读 OneBot 网关地址（回补每次都取最新配置，改端口后下一轮自动生效）。 */
   endpoint(): DetectedEndpoint
+  /** 唯一投递出口：自测与后续 Session / Automation / Task 共用同一个实例。 */
+  delivery: Delivery
 }
 
 /** 自动接入的重试窗口与间隔（毫秒）：QQ 登录慢时多等一会儿，超时就放弃。 */
@@ -205,6 +208,13 @@ export function createControl(logger: Logger): LumaControl {
     if (!cfg.snowluma.dir) return { httpUrl: '', wsUrl: '', httpToken: '', wsToken: '', found: false }
     return readOneBotEndpoint(cfg.snowluma.dir, cfg.botQQ)
   }
+
+  // 唯一投递出口：Policy 每次现读，地址每次现读；自测与后续模块都走这一个实例
+  const delivery = createDelivery({
+    dataDir: dataDir(),
+    endpoint: () => snowlumaEndpoint(),
+    log: logger.child('delivery'),
+  })
 
   const snowluma: SnowLumaManager = createSnowLumaManager({
     dir: () => cfg.snowluma.dir,
@@ -389,7 +399,7 @@ export function createControl(logger: Logger): LumaControl {
   }
 
   /**
-   * 让机器人号给管理员发一条自测消息：先确认配置和 SnowLuma 都在位，再走 OneBot HTTP。
+   * 让机器人号给管理员发一条自测消息：先确认配置和 SnowLuma 都在位，再走统一投递出口。
    * @returns 发送结果与一句话说明。
    */
   async function snowlumaTestSend(): Promise<{ ok: boolean; message: string }> {
@@ -401,15 +411,18 @@ export function createControl(logger: Logger): LumaControl {
     const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
     if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先把它启动起来' }
-    const result = await sendPrivateMessage(
-      snowlumaEndpoint(),
-      owner,
-      '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
-      { log },
-    )
-    if (result.ok) log.info('自测消息已发到管理员 QQ')
-    else log.warn(`自测消息没发出去：${result.message}`)
-    return result
+    const result = await delivery.deliver({
+      target: { kind: 'private', userId: owner },
+      text: '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
+      origin: 'self-test',
+      reason: '向导 / 连接面板的自测消息',
+    })
+    if (result.status === 'sent') {
+      log.info('自测消息已发到管理员 QQ')
+      return { ok: true, message: '自测消息已发出' }
+    }
+    log.warn(`自测消息没发出去：${result.message}`)
+    return { ok: false, message: result.message }
   }
 
   /**
@@ -505,5 +518,6 @@ export function createControl(logger: Logger): LumaControl {
     endpoint(): DetectedEndpoint {
       return snowlumaEndpoint()
     },
+    delivery,
   }
 }

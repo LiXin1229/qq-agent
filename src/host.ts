@@ -7,7 +7,9 @@
 //   - onebot/snowluma/：SnowLuma 检测、控制台客户端、进程管理
 //   - onebot/gateway.ts：OneBot 事件接入（正向 WS + 断线重连）
 //   - store/runtime.ts：感知层运行时（权限 / feed / 回补 / 事件入口）
-// 还没做的：聊天中枢（Signal / 会话 / 投递，见 markdown/分步实现方案.md 第 1 步起）。
+//   - perception/：Signal 生成（feed → 信号）
+//   - delivery/：唯一投递出口（Policy / 总开关 / 能力 / 限频 / 审计）
+// 还没做的：会话 / 订阅 / 任务 / 审批回路（见 markdown/分步实现方案.md 第 3 步起）。
 //
 // 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
 // 改完必须 `npm run build:host` 并重启 DSH。
