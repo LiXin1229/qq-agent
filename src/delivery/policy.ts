@@ -1,9 +1,13 @@
-// Luma · 投递策略（Policy 骨架）
+// Luma · 投递策略（全局姿态）
 //
-// Policy 是「能不能发、发多快」的唯一配置来源，落在 <dataDir>/policy.json：
+// Policy 是「整体能不能发、发多快」的唯一配置来源，落在 <dataDir>/policy.json：
 //   - 每次投递都现读文件，改完不用重启，下一条动作立即生效（设计文档要求的热生效）；
 //   - 文件不存在 / JSON 坏掉 / 字段类型不对时退回默认值，不阻塞投递；
-//   - approvalRequired / disclosure / sensitiveFields 本步只保留字段，审批与披露在后续步骤实现。
+//   - 审批 / 披露 / 敏感字段等维度等对应步骤落地时，带着消费逻辑一起回到这里，不提前占位。
+//
+// 与「会话权限」（access.json，见 core/store/access.ts）的分工：
+//   Policy 管全局姿态（人手调、热生效），access 管单个会话的读写授权（机器写、撤销即生效）；
+//   两边都过才发，任何一边都能拒，谁也不能越过另一边放行。
 //
 // 默认值刻意与设计文档对齐：群消息 3 条/小时、私聊 5 条/小时，总开关默认开。
 
@@ -14,33 +18,21 @@ import { readJson } from '../core/store.js'
 /** Policy 文件名。 */
 export const POLICY_FILE = 'policy.json'
 
-/** 策略结构（当前只消费 masterSwitch / capabilities / rateLimit）。 */
+/** 策略结构：只有这三项在投递链路里生效，其余维度后续步骤再带回来。 */
 export interface Policy {
-  /** 策略主体；当前固定为 owner。 */
-  principal: string
-  /** 总开关：关闭时一切对外动作只写审计、不真发。 */
+  /** 总开关：关闭时一切对外动作只写审计、不真发（主人通道也不例外）。 */
   masterSwitch: boolean
   /** 允许的动作能力，例如 group.post / user.dm。 */
   capabilities: string[]
-  /** 需要审批的能力；本步只保留字段，不执行审批。 */
-  approvalRequired: string[]
-  /** 限频规则，例如 { "group.post": "3/hour" }。 */
+  /** 限频规则，例如 { "group.post": "3/hour" }；主人通道免限频（保底通知不受洪泛拖累）。 */
   rateLimit: Record<string, string>
-  /** 披露边界；本步只保留字段，不执行披露检查。 */
-  disclosure: Record<string, string[]>
-  /** 字段级敏感约束；本步只保留字段，不执行字段校验。 */
-  sensitiveFields: unknown[]
 }
 
 /** 默认策略：总开关开、群 3 条/小时、私聊 5 条/小时。 */
 export const DEFAULT_POLICY: Policy = {
-  principal: 'owner',
   masterSwitch: true,
   capabilities: ['group.read', 'group.post', 'user.dm'],
-  approvalRequired: [],
   rateLimit: { 'group.post': '3/hour', 'user.dm': '5/hour' },
-  disclosure: {},
-  sensitiveFields: [],
 }
 
 /**
@@ -73,39 +65,17 @@ function asRateLimit(value: unknown, fallback: Record<string, string>): Record<s
 }
 
 /**
- * 把未知值收窄成「披露类别 → 允许目标」表；非法项直接忽略。
- * @param value 外部值。
- * @returns 收窄后的披露表。
- */
-function asDisclosure(value: unknown): Record<string, string[]> {
-  if (value === null || typeof value !== 'object' || Array.isArray(value)) return {}
-  const out: Record<string, string[]> = {}
-  for (const [key, targets] of Object.entries(value as Record<string, unknown>)) {
-    if (Array.isArray(targets)) {
-      out[key] = targets.filter((item): item is string => typeof item === 'string')
-    }
-  }
-  return out
-}
-
-/**
  * 把外部数据收窄成完整 Policy；缺字段填默认值。
+ * 文件里多出来的未知字段（比如旧版占位字段）直接忽略，不报错。
  * @param raw 未知结构。
  * @returns 完整策略。
  */
 export function normalizePolicy(raw: unknown): Policy {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
   return {
-    principal:
-      typeof src.principal === 'string' && src.principal.trim() !== ''
-        ? src.principal.trim()
-        : DEFAULT_POLICY.principal,
     masterSwitch: typeof src.masterSwitch === 'boolean' ? src.masterSwitch : DEFAULT_POLICY.masterSwitch,
     capabilities: asStringArray(src.capabilities, DEFAULT_POLICY.capabilities),
-    approvalRequired: asStringArray(src.approvalRequired, DEFAULT_POLICY.approvalRequired),
     rateLimit: asRateLimit(src.rateLimit, DEFAULT_POLICY.rateLimit),
-    disclosure: asDisclosure(src.disclosure),
-    sensitiveFields: Array.isArray(src.sensitiveFields) ? [...src.sensitiveFields] : [],
   }
 }
 

@@ -1,7 +1,8 @@
 // Delivery 统一出口 + Policy 骨架单测（分步实现方案第 2 步）：
-//   - masterSwitch 关闭：假网关零请求，审计记 blocked；
+//   - masterSwitch 关闭：假网关零请求，审计记 blocked（主人通道也拦）；
+//   - access 写权限：无权限的会话被拒并记审计；未注入权限表时记 skip 放行；
 //   - capabilities 缺能力：拒绝并记审计；
-//   - 限频 3/hour：前 3 条到达假网关，第 4 条被拒；
+//   - 限频 3/hour：前 3 条到达假网关，第 4 条被拒；主人通道免限频；
 //   - Policy 改文件即热生效，不用重建 Delivery；
 //   - 每次尝试都写 delivery.jsonl，能回答谁 / 发到哪 / 内容 / 过了哪道检查；
 //   - 旧的 sendPrivateMessage 直发路径已删除。
@@ -78,7 +79,7 @@ function readAudit(dir) {
 /**
  * 建一个带假传输的 Delivery。
  * @param {string} dir 数据目录。
- * @param {object} over 覆盖项（send / endpoint 等）。
+ * @param {object} over 覆盖项（send / endpoint / access 等）。
  * @returns {{ delivery: object, calls: object[], advance: (ms: number) => void }}
  */
 function makeDelivery(dir, over = {}) {
@@ -95,6 +96,8 @@ function makeDelivery(dir, over = {}) {
     endpoint: () => ENDPOINT,
     send,
     now: () => clock,
+    // 默认注入「全部可写、无主人」的权限表，贴近宿主装配；要测权限行为时用 over.access 覆盖
+    access: () => ({ canWrite: () => true, ownerChatId: () => '' }),
     ...over,
   })
   return { delivery, calls, advance: (ms) => (clock += ms) }
@@ -296,6 +299,110 @@ test('网关地址缺失：发送前拦下，错误文案和以前一样能指�
       .checks.find((item) => item.name === 'endpoint').status,
     'fail',
   )
+})
+
+test('会话写权限：无写权限的会话被拒并记审计，主人通道恒可写', async () => {
+  const dir = makeDir({ capabilities: ['group.post', 'user.dm'], rateLimit: {} })
+  const { delivery, calls } = makeDelivery(dir, {
+    access: () => ({
+      // 只有群 123 和主人私聊可写
+      canWrite: (chatId) => chatId === 'group:123' || chatId === 'private:10001',
+      ownerChatId: () => 'private:10001',
+    }),
+  })
+
+  const denied = await delivery.deliver({
+    target: { kind: 'group', groupId: '999' },
+    text: '这个群没有写权限',
+    origin: 'session',
+  })
+  assert.equal(denied.status, 'blocked')
+  assert.match(denied.message, /会话未授权写入：group:999/)
+  assert.equal(calls.length, 0, '无写权限的会话不能到网关')
+  const deniedAudit = readAudit(dir).at(-1)
+  assert.equal(deniedAudit.checks.find((item) => item.name === 'access').status, 'fail')
+  assert.equal(deniedAudit.checks.find((item) => item.name === 'masterSwitch').status, 'skip')
+
+  const ownerOk = await delivery.deliver({
+    target: { kind: 'private', userId: '10001' },
+    text: '主人通道恒可写',
+    origin: 'session',
+  })
+  assert.equal(ownerOk.status, 'sent')
+  assert.equal(calls.length, 1)
+  const ownerAudit = readAudit(dir).at(-1)
+  const accessCheck = ownerAudit.checks.find((item) => item.name === 'access')
+  assert.equal(accessCheck.status, 'pass')
+  assert.match(accessCheck.detail, /主人通道/)
+})
+
+test('主人免限频：user.dm 额度用光后普通私聊被拒，主人通道照发且不占额度', async () => {
+  const dir = makeDir({ capabilities: ['user.dm'], rateLimit: { 'user.dm': '2/hour' } })
+  const { delivery, calls } = makeDelivery(dir, {
+    access: () => ({ canWrite: () => true, ownerChatId: () => 'private:10001' }),
+  })
+
+  for (let index = 1; index <= 2; index += 1) {
+    const result = await delivery.deliver({
+      target: { kind: 'private', userId: '20002' },
+      text: `普通私聊第 ${index} 条`,
+      origin: 'automation',
+    })
+    assert.equal(result.status, 'sent')
+  }
+  const third = await delivery.deliver({
+    target: { kind: 'private', userId: '20002' },
+    text: '普通私聊第 3 条，应该吃限频',
+    origin: 'automation',
+  })
+  assert.equal(third.status, 'rate-limited')
+
+  for (let index = 1; index <= 3; index += 1) {
+    const result = await delivery.deliver({
+      target: { kind: 'private', userId: '10001' },
+      text: `主人通道第 ${index} 条，不受额度影响`,
+      origin: 'session',
+    })
+    assert.equal(result.status, 'sent')
+  }
+  assert.equal(calls.length, 5, '2 条普通 + 3 条主人；主人不占限频窗口')
+
+  const ownerAudit = readAudit(dir).at(-1)
+  const rateCheck = ownerAudit.checks.find((item) => item.name === 'rateLimit')
+  assert.equal(rateCheck.status, 'pass')
+  assert.match(rateCheck.detail, /主人通道免限频/)
+})
+
+test('总开关拦主人：masterSwitch 关闭时主人通道也只写审计', async () => {
+  const dir = makeDir({ masterSwitch: false, capabilities: ['user.dm'], rateLimit: {} })
+  const { delivery, calls } = makeDelivery(dir, {
+    access: () => ({ canWrite: () => true, ownerChatId: () => 'private:10001' }),
+  })
+  const result = await delivery.deliver({
+    target: { kind: 'private', userId: '10001' },
+    text: '总开关关着，主人也不该收到',
+    origin: 'self-test',
+  })
+  assert.equal(result.status, 'blocked')
+  assert.equal(calls.length, 0)
+  const audit = readAudit(dir).at(-1)
+  assert.equal(audit.checks.find((item) => item.name === 'access').status, 'pass')
+  assert.equal(audit.checks.find((item) => item.name === 'masterSwitch').status, 'fail')
+})
+
+test('未注入权限表：access 检查记 skip 并放行（单测 / 降级路径）', async () => {
+  const dir = makeDir({ capabilities: ['user.dm'], rateLimit: {} })
+  const { delivery, calls } = makeDelivery(dir, { access: undefined })
+  const result = await delivery.deliver({
+    target: { kind: 'private', userId: '20002' },
+    text: '没有权限表也能发（降级）',
+    origin: 'self-test',
+  })
+  assert.equal(result.status, 'sent')
+  assert.equal(calls.length, 1)
+  const accessCheck = readAudit(dir).at(-1).checks.find((item) => item.name === 'access')
+  assert.equal(accessCheck.status, 'skip')
+  assert.match(accessCheck.detail, /未接入权限表/)
 })
 
 test('唯一出口：旧 sendPrivateMessage 已删除，发送只能走 Delivery', () => {

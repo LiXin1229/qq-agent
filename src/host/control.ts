@@ -14,7 +14,7 @@ import type { Logger, LogEntry } from '../core/logger.js'
 import { registerSecret } from '../core/redact.js'
 import { configFile, dataDir, ensureDir } from '../core/store.js'
 import { createDelivery } from '../delivery/delivery.js'
-import type { Delivery } from '../delivery/delivery.js'
+import type { Delivery, DeliveryAccess } from '../delivery/delivery.js'
 import { detectInstall, DOWNLOAD_PAGE, readOneBotEndpoint } from '../onebot/snowluma/detect.js'
 import type { DetectedEndpoint, InstallInfo } from '../onebot/snowluma/detect.js'
 import { createSnowLumaManager, describeProcessListError } from '../onebot/snowluma/manager.js'
@@ -176,12 +176,20 @@ function describeConfigChanges(before: LumaConfig, after: LumaConfig): string {
   return parts.join('；')
 }
 
+/** createControl 的可选依赖：宿主装配层注入，单测不传用默认行为。 */
+export interface ControlDeps {
+  /** 会话写权限热表（access.json）；每次投递现取。
+   *  control 先于 store runtime 创建，所以这里收惰性取值函数，取不到（未装配）时投递链路记 skip。 */
+  access?: () => DeliveryAccess | undefined
+}
+
 /**
  * 创建控制面。
  * @param logger 插件日志器（内部按区域取 core / snowluma 两个出口）。
+ * @param deps 可选依赖（宿主装配层注入 access 热表）。
  * @returns 控制面实例，状态全部封装在闭包里。
  */
-export function createControl(logger: Logger): LumaControl {
+export function createControl(logger: Logger, deps?: ControlDeps): LumaControl {
   const log = logger.child('core')
 
   let cfg: LumaConfig = loadConfig()
@@ -209,10 +217,12 @@ export function createControl(logger: Logger): LumaControl {
     return readOneBotEndpoint(cfg.snowluma.dir, cfg.botQQ)
   }
 
-  // 唯一投递出口：Policy 每次现读，地址每次现读；自测与后续模块都走这一个实例
+  // 唯一投递出口：Policy 每次现读，地址每次现读；自测与后续模块都走这一个实例。
+  // access 热表由宿主装配层注入（host.ts 接 runtime.access），没注入时检查记 skip。
   const delivery = createDelivery({
     dataDir: dataDir(),
     endpoint: () => snowlumaEndpoint(),
+    access: deps?.access,
     log: logger.child('delivery'),
   })
 

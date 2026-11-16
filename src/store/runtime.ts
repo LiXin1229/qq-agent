@@ -66,8 +66,9 @@ export interface RemoveResult {
 export interface FeedRuntimeOptions {
   /** 插件数据根目录；不传用 store.ts 的 dataDir()（受 LUMA_DATA_DIR 影响）。 */
   dataDir?: string
-  /** 主人 QQ 号：主人私聊恒读写、不落 access.json。 */
-  ownerUin: string
+  /** 主人 QQ 号：主人私聊恒读写、不落 access.json。
+   *  传函数时每次现取（面板改号后立即生效）。 */
+  ownerUin: string | (() => string)
   /** 机器人 QQ 号：硬过滤自发消息、判定 atBot。 */
   selfUin: string
   /** 取当前时刻，默认 Date.now；测试注入假时钟。 */

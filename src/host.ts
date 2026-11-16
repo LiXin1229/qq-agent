@@ -38,12 +38,16 @@ const PREFIX = '/luma/api'
 export function apply(ctx: HostContext): void {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
-  const control = createControl(logger)
-  // 权限 / 存储 / 回补的运行时；主人号与机器人号取当前配置快照，
-  // 配置改号后面板路由会用旧值——完整重建留给后续的宿主装配步骤。
+  const control = createControl(logger, {
+    // 会话写权限热表：runtime 在 control 之后创建，这里用惰性取值接上（与 endpoint 同款模式）
+    access: () => runtime?.access,
+  })
+  // 权限 / 存储 / 回补的运行时；机器人号取当前配置快照（改号后靠重启跟随），
+  // 主人号每次现取（权限短路与投递判定立即跟随）。
   const settings = control.config().config
   const runtime = createFeedRuntime({
-    ownerUin: settings.userQQ,
+    // 主人号每次现取：面板改号后权限短路与回补立即跟随（与 Policy 热生效口径一致）
+    ownerUin: () => control.config().config.userQQ,
     selfUin: settings.botQQ,
     log: logger.child('store'),
     // 回补靠它拉网关历史；地址每次现读，面板改了配置下一轮自动生效

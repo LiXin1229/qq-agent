@@ -1,15 +1,18 @@
 // Luma · 投递唯一出口（分步实现方案第 2 步）
 //
 // 所有对外发送都必须走这里，顺序固定：
-//   目标解析 → masterSwitch → capabilities → 网关地址 → 限频 → 发送 → 审计
+//   目标解析 → 会话写权限 → masterSwitch → capabilities → 网关地址 → 限频 → 发送 → 审计
 //
-// 本步只实现最小链路：
+// 两层权限在这里收口，取交集（AND），谁都只能拒、不能越过对方放行：
+//   - access（access.json 热表）：这个会话准不准写，机器授予 / 撤销，撤销下一条即生效；
+//   - policy（policy.json 全局姿态）：整体准不准、发多快，人手改、热生效。
+// 主人私聊通道：access 恒可写（代码短路）、限频豁免（保底通知不被洪泛拖累），
+//   但总开关 / 能力检查照拦——那是人肉急停与全局姿态。
+//
 //   - Policy 每次现读（src/delivery/policy.ts），改文件不用重启；
-//   - masterSwitch 关闭时只写审计，不碰网关；
-//   - capabilities 按动作校验（group.post / user.dm），运行中撤回授权下一条即被拒；
 //   - 限频按动作做内存滑动窗口（重启清零，本步不落盘）；
 //   - 每次尝试都写 <dataDir>/delivery.jsonl：谁、发到哪、内容、每道检查的结果；
-//   - 披露 / 审批 / 敏感字段只在 Policy 里保留结构，留到后续步骤实现。
+//   - 披露 / 审批 / 敏感字段等后续维度到对应步骤再往这条管道里插检查。
 //
 // 默认传输就是 OneBot HTTP（callAction）。测试注入 send 即可换成假网关。
 
@@ -25,6 +28,14 @@ import type { Policy } from './policy.js'
 
 /** 投递目标：私聊某人，或发到某个群。 */
 export type DeliveryTarget = { kind: 'private'; userId: string } | { kind: 'group'; groupId: string }
+
+/** 会话写权限出口：AccessStore（core/store/access.ts）结构上就满足它。 */
+export interface DeliveryAccess {
+  /** 该会话现在能不能写（access.json 热表；主人私聊恒 true）。 */
+  canWrite(chatId: string): boolean
+  /** 主人私聊的会话 id（形如 private:10001）；没配主人号时为空串。 */
+  ownerChatId(): string
+}
 
 /** 投递结果：sent 表示真的发出去了，其余都只写审计。 */
 export type DeliveryStatus = 'sent' | 'blocked' | 'rate-limited' | 'failed'
@@ -119,6 +130,9 @@ export interface DeliveryOptions {
   now?: () => number
   /** 单次请求超时（ms），默认 5000。 */
   timeoutMs?: number
+  /** 会话写权限热表；每次投递现取，撤销下一条即生效。
+   *  不注入时本道检查记 skip 并放行（单测 / 降级路径用；宿主装配恒注入）。 */
+  access?: () => DeliveryAccess | undefined
   /** 日志出口。 */
   log?: LogSink
 }
@@ -134,10 +148,20 @@ export interface Delivery {
 }
 
 /** 检查顺序：审计里固定的字段顺序，方便人读。 */
-const CHECK_ORDER = ['target', 'masterSwitch', 'capability', 'endpoint', 'rateLimit', 'send'] as const
+const CHECK_ORDER = [
+  'target',
+  'access',
+  'masterSwitch',
+  'capability',
+  'endpoint',
+  'rateLimit',
+  'send',
+] as const
 
 /** 解析后的目标：动作、能力、参数名与服务端 id。 */
 interface ResolvedTarget {
+  /** access.json 用的会话 id（group:123 / private:456）。 */
+  chatId: string
   /** 私聊 userId / 群 groupId。 */
   id: number
   /** OneBot 参数名。 */
@@ -178,8 +202,14 @@ function resolveTarget(target: DeliveryTarget): ResolvedTarget | null {
   const id = Number(text)
   if (!Number.isSafeInteger(id) || id <= 0) return null
   return target.kind === 'private'
-    ? { id, idField: 'user_id', action: 'send_private_msg', capability: 'user.dm' }
-    : { id, idField: 'group_id', action: 'send_group_msg', capability: 'group.post' }
+    ? {
+        chatId: `private:${id}`,
+        id,
+        idField: 'user_id',
+        action: 'send_private_msg',
+        capability: 'user.dm',
+      }
+    : { chatId: `group:${id}`, id, idField: 'group_id', action: 'send_group_msg', capability: 'group.post' }
 }
 
 /**
@@ -338,6 +368,18 @@ export function createDelivery(options: DeliveryOptions): Delivery {
     capability = resolved.capability
     mark('target', 'pass', describeTarget(request.target))
 
+    // 会话写权限（access.json 热表）：每次投递现取，撤销下一条即生效
+    const access = options.access?.()
+    const isOwner = access !== undefined && access.ownerChatId() === resolved.chatId
+    if (access === undefined) {
+      mark('access', 'skip', '未接入权限表（单测 / 降级路径）')
+    } else if (!access.canWrite(resolved.chatId)) {
+      mark('access', 'fail', `${resolved.chatId} 无写权限`)
+      return finish('blocked', `会话未授权写入：${resolved.chatId}`)
+    } else {
+      mark('access', 'pass', isOwner ? `${resolved.chatId}（主人通道，恒可写）` : resolved.chatId)
+    }
+
     // 每次投递现读 Policy：改文件后下一条动作立即生效
     const policy: Policy = policies.current()
     if (!policy.masterSwitch) {
@@ -359,13 +401,18 @@ export function createDelivery(options: DeliveryOptions): Delivery {
     }
     mark('endpoint', 'pass', endpoint.httpUrl)
 
-    const rate = checkRate(capability, policy.rateLimit[capability], at)
-    if (!rate.ok) {
-      mark('rateLimit', 'fail', rate.detail)
-      return finish('rate-limited', `触发限频：${capability} ${policy.rateLimit[capability] ?? ''}；本次只写审计`)
+    if (isOwner) {
+      // 保底通道不受限频拖累：额度被某处 bug 洪泛耗光时，熔断 / 审批通知仍要能到主人手里
+      mark('rateLimit', 'pass', '主人通道免限频')
+    } else {
+      const rate = checkRate(capability, policy.rateLimit[capability], at)
+      if (!rate.ok) {
+        mark('rateLimit', 'fail', rate.detail)
+        return finish('rate-limited', `触发限频：${capability} ${policy.rateLimit[capability] ?? ''}；本次只写审计`)
+      }
+      mark('rateLimit', 'pass', rate.detail)
+      if (rate.limit !== null) buckets.set(capability, [...rate.hits, at])
     }
-    mark('rateLimit', 'pass', rate.detail)
-    if (rate.limit !== null) buckets.set(capability, [...rate.hits, at])
 
     const payload: Record<string, unknown> = {
       [resolved.idField]: resolved.id,

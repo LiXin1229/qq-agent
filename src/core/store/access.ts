@@ -55,8 +55,9 @@ export interface AccessStore {
 export interface AccessOptions {
   /** 数据目录；不传则用 store.ts 的 dataDir()（受 LUMA_DATA_DIR 影响）。 */
   dataDir?: string
-  /** 主人 QQ 号（来自配置）；为空时不做「主人私聊恒读写」短路。 */
-  ownerUin: string
+  /** 主人 QQ 号（来自配置）；为空时不做「主人私聊恒读写」短路。
+   *  传函数时每次现取（面板改号后立即生效，与 Policy 热生效口径一致）。 */
+  ownerUin: string | (() => string)
   /** 取当前时刻，默认 Date.now；测试注入假时钟。 */
   now?: () => number
   /** 日志出口；access.json 坏掉时在这里告警。 */
@@ -121,7 +122,15 @@ export function createAccessStore(options: AccessOptions): AccessStore {
   const file = join(options.dataDir ?? lumaDataDir(), ACCESS_FILE)
   const now = options.now ?? Date.now
   const log = options.log
-  const ownerId = options.ownerUin ? `private:${options.ownerUin}` : ''
+
+  /**
+   * 现取主人私聊的会话 id（配置改号后立即跟随，不缓存）。
+   * @returns 形如 private:10001；没配主人号时为空串。
+   */
+  function currentOwnerId(): string {
+    const uin = typeof options.ownerUin === 'function' ? options.ownerUin() : options.ownerUin
+    return uin ? `private:${uin}` : ''
+  }
 
   /** 内存热表：事件入口每条消息都要查，所以只查这里、不查磁盘。 */
   const table = new Map<string, ChatPerms>()
@@ -141,6 +150,7 @@ export function createAccessStore(options: AccessOptions): AccessStore {
    * @returns 是主人私聊返回 true。
    */
   function isOwner(chatId: string): boolean {
+    const ownerId = currentOwnerId()
     return ownerId !== '' && chatId === ownerId
   }
 
@@ -217,6 +227,7 @@ export function createAccessStore(options: AccessOptions): AccessStore {
     },
 
     list(): Array<{ chatId: string } & ChatPerms> {
+      const ownerId = currentOwnerId()
       return [...table.entries()]
         .filter(([chatId]) => chatId !== ownerId)
         .map(([chatId, perms]) => ({ chatId, ...perms }))
@@ -224,7 +235,7 @@ export function createAccessStore(options: AccessOptions): AccessStore {
     },
 
     ownerChatId(): string {
-      return ownerId
+      return currentOwnerId()
     },
   }
 }
