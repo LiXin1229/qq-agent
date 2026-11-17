@@ -74,6 +74,10 @@ export interface DeliveryResult {
   action: string | null
   /** 解析出的能力；目标不合法时为 null。 */
   capability: string | null
+  /** 被哪道权限闸拦下：'writePerm' = 会话写权限（行为表 W-02）；未被闸拦时为 null。 */
+  gate: 'writePerm' | null
+  /** 被闸拦下时的投递目标（结构化拒绝的一部分，编排层据此汇报是哪个会话拒的）；未被拦时为 null。 */
+  target: DeliveryTarget | null
   /** 本次审计记录 id（delivery.jsonl 里可查）。 */
   auditId: string
   /** 每道检查的结果（未执行的标记 skip）。 */
@@ -148,15 +152,7 @@ export interface Delivery {
 }
 
 /** 检查顺序：审计里固定的字段顺序，方便人读。 */
-const CHECK_ORDER = [
-  'target',
-  'access',
-  'masterSwitch',
-  'capability',
-  'endpoint',
-  'rateLimit',
-  'send',
-] as const
+const CHECK_ORDER = ['target', 'access', 'masterSwitch', 'capability', 'endpoint', 'rateLimit', 'send'] as const
 
 /** 解析后的目标：动作、能力、参数名与服务端 id。 */
 interface ResolvedTarget {
@@ -304,6 +300,10 @@ export function createDelivery(options: DeliveryOptions): Delivery {
     const checks = new Map<string, DeliveryCheck>()
     let action: string | null = null
     let capability: string | null = null
+    /** 被哪道权限闸拦下（当前只有 writePerm）；未被闸拦时保持 null。 */
+    let gate: 'writePerm' | null = null
+    /** 被闸拦下时的投递目标；未被拦时保持 null。 */
+    let gatedTarget: DeliveryTarget | null = null
 
     /**
      * 记一道检查。
@@ -353,6 +353,8 @@ export function createDelivery(options: DeliveryOptions): Delivery {
         message,
         action,
         capability,
+        gate,
+        target: gatedTarget,
         auditId,
         checks: list,
         ...(extra.retcode === undefined ? {} : { retcode: extra.retcode }),
@@ -368,13 +370,17 @@ export function createDelivery(options: DeliveryOptions): Delivery {
     capability = resolved.capability
     mark('target', 'pass', describeTarget(request.target))
 
-    // 会话写权限（access.json 热表）：每次投递现取，撤销下一条即生效
+    // 会话写权限（access.json 热表）：每次投递现取，撤销下一条即生效。
+    // 拒绝走结构化 gate（行为表 W-02）：{gate:"writePerm", target} 返回编排层，
+    // 不是抛异常、不是静默吞——Task 据此汇报「这个群现在不允许我说话」
     const access = options.access?.()
     const isOwner = access !== undefined && access.ownerChatId() === resolved.chatId
     if (access === undefined) {
       mark('access', 'skip', '未接入权限表（单测 / 降级路径）')
     } else if (!access.canWrite(resolved.chatId)) {
       mark('access', 'fail', `${resolved.chatId} 无写权限`)
+      gate = 'writePerm'
+      gatedTarget = request.target
       return finish('blocked', `会话未授权写入：${resolved.chatId}`)
     } else {
       mark('access', 'pass', isOwner ? `${resolved.chatId}（主人通道，恒可写）` : resolved.chatId)

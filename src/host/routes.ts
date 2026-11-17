@@ -234,8 +234,10 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
 
   route('/snowluma/start', async () => {
     const result = await control.snowlumaStart()
-    // 网关刚起来：把 DSH 关闭期间的消息补一次（失败不要紧，下次启动 / 重连会再试）
-    if (result.ok) runtime.start()
+    // 网关刚起来：把 DSH 关闭期间的消息补一次（失败不要紧，下次启动 / 重连会再试）。
+    // 只兜底「没配 WS 地址」的场景；配了 WS 就等登录号核对通过的 onReady——
+    // 连的不是助手自己的号时绝不拉历史（行为表 S-01）
+    if (result.ok && control.endpoint().wsUrl === '') runtime.start()
     return result
   })
 

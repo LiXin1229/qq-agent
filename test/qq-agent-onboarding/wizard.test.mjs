@@ -13,7 +13,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { buildSync } from 'esbuild'
 
-const UTILS = new URL('../src/client/utils/', import.meta.url)
+const UTILS = new URL('../../src/client/utils/', import.meta.url)
 
 /**
  * 把指定的 TS 工具文件打成临时 ESM 并载入。

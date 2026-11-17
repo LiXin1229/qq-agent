@@ -105,8 +105,12 @@ export function apply(ctx: HostContext): void {
 
   ctx.effect(() => {
     // 勾了「自动启动」就把 SnowLuma 拉起来；起来之后再补一次历史：
-    // DSH 关闭期间的消息还在网关里，太早拉会连不上
-    void control.start().then(() => runtime.start())
+    // DSH 关闭期间的消息还在网关里，太早拉会连不上。
+    // 只兜底「没配 WS 地址」的场景（那时 onReady 永远不会来）；配了 WS 就等
+    // 「连接就绪且登录号核对通过」的 onReady——连的不是助手自己的号时绝不拉历史（行为表 S-01）
+    void control.start().then(() => {
+      if (control.endpoint().wsUrl === '') runtime.start()
+    })
     return () => {
       control.stop()
     }

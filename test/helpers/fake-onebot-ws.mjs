@@ -1,6 +1,6 @@
 // 假 OneBot WS 网关：用 node:http 手写最小握手与文本帧（服务端→客户端单向推送）。
 //
-// 用途：给 test/live.test.mjs 提供一个「真的能连」的本地 WS 服务——
+// 用途：给 test/qq-agent-onboarding/live.test.mjs 提供一个「真的能连」的本地 WS 服务——
 // 客户端是 Node 自带的真 WebSocket，握手 / 关闭 / 断线都走真实协议栈，不需要 ws 依赖。
 // 客户端发来的帧（ping / close）一律不回，断线模拟直接 destroy socket。
 

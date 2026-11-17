@@ -1,4 +1,9 @@
-// feed 存储单测：幂等（mid → seq → 内容哈希）、乱序排序、坏行、日切与保留期、缓冲刷盘、撤回墓碑。
+// feed 存储细则回归：只保留行为表覆盖不到的边界。
+//
+// 分工：
+//   - 契约（F-01 ~ F-07）在 test/qq-msg-receive-store/02-feed.test.mjs，行为变了改那边；
+//   - 这里只放实现细则：崩溃半行补换行、保留期删旧分片、墓碑落盘与缓冲可见、
+//     按时间窗口 / limit 读取、目录里只认 yyyy-MM-dd.jsonl。
 //
 // 跑法：npm run test:feed（或 npm test）
 // 时间全部由假时钟给，跨天与保留期都不真等；源码用 esbuild 打成临时 ESM 后 import。
@@ -34,7 +39,7 @@ async function loadSource(relativePath) {
   return import(pathToFileURL(file).href)
 }
 
-const { openFeed, idempotencyKey } = await loadSource('store/feed')
+const { openFeed } = await loadSource('store/feed')
 
 /**
  * 造一个临时数据目录（每个用例一份）。
@@ -109,72 +114,6 @@ function shardLines(dir, day) {
   return readFileSync(file, 'utf8').split('\n').filter(Boolean)
 }
 
-test('幂等三级回退：同 mid、mid 缺失退 seq、都缺失退内容哈希', async () => {
-  const dir = tempDir()
-  const c = clock()
-  const feed = openFeed({ dataDir: dir, now: c.now })
-
-  assert.equal(feed.append([rec({ mid: 'm1' })]), 1)
-  assert.equal(feed.append([rec({ mid: 'm1' })]), 0, '同 mid 第二次不该新增')
-  assert.equal(feed.append([rec({ mid: 'm1' }), rec({ mid: 'm1' })]), 0, '同一批内的重复也只算一条')
-
-  const bySeq = rec({ mid: null, seq: 42, at: 2000 })
-  assert.equal(feed.append([bySeq]), 1)
-  assert.equal(feed.append([{ ...bySeq }]), 0, 'mid 缺失时用 seq 去重')
-
-  const byHash = rec({ mid: null, seq: null, at: 3000, uid: 'u1', text: '同一句' })
-  assert.equal(feed.append([byHash]), 1)
-  assert.equal(feed.append([{ ...byHash }]), 0, 'mid 与 seq 都缺失时用内容哈希去重')
-  assert.equal(feed.append([{ ...byHash, text: '另一句' }]), 1, '内容不同就是新消息')
-
-  assert.equal(idempotencyKey(rec({ mid: 'm1' })), 'group:123#m1')
-  assert.equal(idempotencyKey(bySeq), 'group:123#42')
-
-  await feed.close()
-  assert.equal(shardLines(dir, dayKey(c.now())).length, 4)
-})
-
-test('乱序写入：读取按 at 升序，live 与 backfill 混排正确', async () => {
-  const dir = tempDir()
-  const c = clock()
-  const feed = openFeed({ dataDir: dir, now: c.now })
-
-  feed.append([rec({ mid: 'm9', at: 9000 })])
-  feed.appendIfAbsent([rec({ mid: 'm3', at: 3000, src: 'backfill', bf: 'grant' })])
-  feed.append([rec({ mid: 'm7', at: 7000 })])
-  feed.appendIfAbsent([rec({ mid: 'm1', at: 1000, src: 'backfill', bf: 'restart' })])
-  await feed.flush()
-
-  assert.deepEqual(
-    feed.read('group:123').map((item) => item.mid),
-    ['m1', 'm3', 'm7', 'm9'],
-  )
-  assert.deepEqual(feed.read('group:999'), [], '只按 chatId 过滤')
-  await feed.close()
-})
-
-test('坏行：读取跳过半行 JSON、只计一次、进程不崩', async () => {
-  const dir = tempDir()
-  const c = clock()
-  const first = openFeed({ dataDir: dir, now: c.now })
-  first.append([rec({ mid: 'ok' })])
-  await first.close()
-
-  const shard = join(dir, 'feed', `${dayKey(c.now())}.jsonl`)
-  appendFileSync(shard, '{"chatId":"group:123","at":', 'utf8')
-
-  const feed = openFeed({ dataDir: dir, now: c.now })
-  const got = feed.read('group:123')
-  assert.deepEqual(
-    got.map((item) => item.mid),
-    ['ok'],
-  )
-  assert.equal(feed.stats().badLines, 1)
-  feed.read('group:123')
-  assert.equal(feed.stats().badLines, 1, '同一坏行重复读取不重复计数')
-  await feed.close()
-})
-
 test('崩溃残留半行：重启补换行，后续记录不粘连', async () => {
   const dir = tempDir()
   const c = clock()
@@ -233,32 +172,6 @@ test('日切与保留期：跨天产生两个分片，保留期 1 天时旧分�
   assert.equal(again.stats().files, 1)
   assert.deepEqual(readdirSync(join(dir, 'feed')), [`${dayKey(c.now())}.jsonl`])
   await again.close()
-})
-
-test('缓冲：30 条不落盘但可读，close 后全在盘', async () => {
-  const dir = tempDir()
-  const c = clock()
-  const feed = openFeed({ dataDir: dir, now: c.now })
-
-  feed.append(Array.from({ length: 30 }, (_, i) => rec({ mid: `b${i}`, seq: i, at: i + 1 })))
-  assert.equal(feed.stats().buffered, 30)
-  assert.equal(feed.stats().files, 0, '没到阈值也没到时间，不该落盘')
-  assert.equal(feed.read('group:123').length, 30, '缓冲里的记录读取时也要能看见')
-
-  await feed.close()
-  assert.equal(shardLines(dir, dayKey(c.now())).length, 30)
-})
-
-test('缓冲：达到 50 条阈值立即自动刷盘', async () => {
-  const dir = tempDir()
-  const c = clock()
-  const feed = openFeed({ dataDir: dir, now: c.now })
-
-  feed.append(Array.from({ length: 51 }, (_, i) => rec({ mid: `t${i}`, seq: i, at: i + 1 })))
-  assert.equal(feed.stats().buffered, 0, '到阈值应当当场开批次')
-  await feed.flush()
-  assert.equal(shardLines(dir, dayKey(c.now())).length, 51)
-  await feed.close()
 })
 
 test('撤回墓碑：改 recalled 不删原文，重启后仍生效', async () => {

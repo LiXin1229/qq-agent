@@ -1,5 +1,5 @@
 // Luma · 设置向导第 1 步的纯逻辑：启动按钮能不能点、协议同意是否记住。
-// 抽成独立文件是为了脱离 React / 浏览器跑单测（test/wizard.test.mjs）。
+// 抽成独立文件是为了脱离 React / 浏览器跑单测（test/qq-agent-onboarding/wizard.test.mjs）。
 
 /** 协议同意记录的 localStorage key。 */
 export const CONSENT_KEY = 'luma.wizard.consent'

@@ -29,6 +29,10 @@ DeepSeek Harness（DSH）插件。
 
 [旧文档目录 没有参考价值](./markdown/archive/)
 
+### 文档和单测
+
+- [QQ消息接收存储机制文档](./markdown/qq-msg-receive-store.md) 和 [测试用例](./test/qq-msg-receive-store/) 是对应关系。
+
 ## 开发规范
 
 - 使用 typescript

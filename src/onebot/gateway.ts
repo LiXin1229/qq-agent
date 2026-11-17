@@ -8,6 +8,8 @@
 //     由装配层记缺口并排 reconnect 回补（连接层自己不知道 feed 与回补）；
 //   - 登录号核对：事件 self_id 与期望机器人号不符时丢弃该事件并断开，
 //     按最长退避重试——主人换回正确的登录号后能自愈；
+//   - onReady / onReconnect 都以「登录号核对通过」为前提（配了 expectUin 时以第一条
+//     self_id 对得上的事件为准）：连的不是助手自己的号，上层绝不据此拉历史（行为表 S-01）；
 //   - token 走 URL 查询参数 access_token：Node 自带的 WebSocket 不支持自定义请求头，
 //     OneBot v11 允许查询参数鉴权。
 //
@@ -47,9 +49,9 @@ export interface EventClientOptions {
   onEvent: (ev: OnebotEvent) => void
   /** 期望的机器人号：事件 self_id 不符时丢弃并断开；空串表示不核对。 */
   expectUin?: string
-  /** 第一次连上时回调（装配层在这里排 restart 回补）。 */
+  /** 第一次「连接就绪且登录号核对通过」时回调（装配层在这里排 restart 回补）。 */
   onReady?: () => void
-  /** 曾经连上过、掉线后再连上时回调（装配层记缺口、排 reconnect 回补）。 */
+  /** 曾经就绪过、掉线后再连上且核对通过时回调（装配层记缺口、排 reconnect 回补）。 */
   onReconnect?: (info: ReconnectInfo) => void
   /** 取当前时刻，默认 Date.now；测试注入假时钟。 */
   now?: () => number
@@ -146,7 +148,8 @@ export function createEventClient(options: EventClientOptions): EventClient {
   let stopped = false
   let connected = false
   let attempts = 0
-  let everOpen = false
+  /** onReady 是否已触发过：触发过之后，「掉线→再连上」才算 onReconnect（而不是第一次就绪）。 */
+  let everReady = false
   let warnedNoUrl = false
   let consecutiveFails = 0
   let loopDone: Promise<void> = Promise.resolve()
@@ -172,39 +175,40 @@ export function createEventClient(options: EventClientOptions): EventClient {
   /**
    * 处理一条推送：JSON → 事件 → onEvent。非 JSON、非事件、登错号都就地丢弃。
    * @param data 一帧原文（只可能是文本帧，二进制帧直接丢）。
-   * @returns 无。
+   * @returns 该事件是否证明了登录号正确（self_id 与期望一致）——onReady / onReconnect 的触发依据。
    */
-  function handleMessage(data: unknown): void {
-    if (typeof data !== 'string') return
+  function handleMessage(data: unknown): boolean {
+    if (typeof data !== 'string') return false
     let parsed: unknown
     try {
       parsed = JSON.parse(data)
     } catch {
       log?.warn('OneBot 推来的不是 JSON，已丢弃')
-      return
+      return false
     }
-    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return
+    if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) return false
     const ev = parsed as Record<string, unknown>
     // echo 是 WS 动作响应（将来在 WS 上调动作才有），不是事件
-    if (typeof ev.echo === 'string' && ev.echo !== '') return
-    if (typeof ev.post_type !== 'string') return
+    if (typeof ev.echo === 'string' && ev.echo !== '') return false
+    if (typeof ev.post_type !== 'string') return false
 
     const expected = (options.expectUin ?? '').trim()
-    if (expected !== '') {
-      const self = ev.self_id
-      if (self !== undefined && self !== null && String(self) !== expected) {
-        log?.error(`OneBot 登错号：事件 self_id=${String(self)}，期望 ${expected}。断开连接并丢弃该事件`)
-        // 按最长退避重试：主人换回正确登录号后能自愈
-        consecutiveFails = 99
-        try {
-          current?.close()
-        } catch {
-          // 已断开
-        }
-        return
+    const self = ev.self_id
+    if (expected !== '' && self !== undefined && self !== null && String(self) !== expected) {
+      log?.error(`OneBot 登错号：事件 self_id=${String(self)}，期望 ${expected}。断开连接并丢弃该事件`)
+      // 按最长退避重试：主人换回正确登录号后能自愈
+      consecutiveFails = 99
+      try {
+        current?.close()
+      } catch {
+        // 已断开
       }
+      return false
     }
     options.onEvent(ev as OnebotEvent)
+    // 登录号核对通过的判据：没配 expectUin 无需核对；配了就要有一条 self_id 对得上的事件
+    // （没带 self_id 的事件照常投给 onEvent，但证明不了登录号，就绪继续等）
+    return expected === '' || (self !== undefined && self !== null)
   }
 
   /**
@@ -227,6 +231,29 @@ export function createEventClient(options: EventClientOptions): EventClient {
       current = sock
       let settled = false
       let opened = false
+      /** 本次连接是否已通过登录号核对（没配 expectUin 时建连即视为通过）。 */
+      let verified = (options.expectUin ?? '').trim() === ''
+
+      /**
+       * 连接就绪（登录号核对通过才算）：首次触发 onReady；之后每次「掉线→再连上」触发 onReconnect。
+       * 核对通过前绝不触发——连的不是助手自己的号时，上层不该据此拉历史（行为表 S-01）。
+       * @returns 无。
+       */
+      const markReady = (): void => {
+        const at = now()
+        if (!everReady) {
+          everReady = true
+          log?.info(`OneBot 事件连接已建立：${hostOf(target.wsUrl)}`)
+          options.onReady?.()
+          return
+        }
+        const from = disconnectedAt
+        if (from !== null) {
+          log?.info(`OneBot 事件连接已恢复（断线 ${Math.round((at - from) / 1000)} 秒）`)
+          options.onReconnect?.({ from, to: at })
+        }
+        disconnectedAt = null
+      }
 
       /** 收尾：只 resolve 一次，停掉建连超时定时器。 */
       const finish = (): void => {
@@ -253,23 +280,17 @@ export function createEventClient(options: EventClientOptions): EventClient {
         opened = true
         connected = true
         consecutiveFails = 0
-        const at = now()
-        if (!everOpen) {
-          everOpen = true
-          log?.info(`OneBot 事件连接已建立：${hostOf(target.wsUrl)}`)
-          options.onReady?.()
-        } else {
-          const from = disconnectedAt
-          if (from !== null) {
-            log?.info(`OneBot 事件连接已恢复（断线 ${Math.round((at - from) / 1000)} 秒）`)
-            options.onReconnect?.({ from, to: at })
-          }
-          disconnectedAt = null
-        }
+        // 没配 expectUin 时无从核对，建连即视为就绪；配了就等第一条 self_id 对得上的事件
+        if (verified) markReady()
       })
 
       sock.addEventListener('message', (event) => {
-        if (opened) handleMessage(event.data)
+        if (!opened) return
+        // 登录号核对通过的第一条事件才触发就绪；登错号（核对不通过）在 handleMessage 里断开
+        if (handleMessage(event.data) && !verified) {
+          verified = true
+          markReady()
+        }
       })
 
       sock.addEventListener('error', () => {

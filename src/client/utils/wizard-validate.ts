@@ -1,5 +1,5 @@
 // Luma · 设置向导第一步的纯校验：两个 QQ 号的格式与互不相同。
-// 抽成独立文件是为了能脱离 React / 浏览器跑单测（test/wizard.test.mjs）。
+// 抽成独立文件是为了能脱离 React / 浏览器跑单测（test/qq-agent-onboarding/wizard.test.mjs）。
 
 /** 第一步的校验结果。 */
 export interface QQCheck {

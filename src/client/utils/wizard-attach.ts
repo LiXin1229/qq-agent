@@ -1,5 +1,5 @@
 // Luma · 设置向导第 2 步的纯逻辑：怎么认助理号、进程列表怎么显示、按钮何时可点。
-// 抽成独立文件是为了脱离 React / 浏览器跑单测（test/wizard.test.mjs）。
+// 抽成独立文件是为了脱离 React / 浏览器跑单测（test/qq-agent-onboarding/wizard.test.mjs）。
 
 import type { SnowLumaProcess } from '../api'
 

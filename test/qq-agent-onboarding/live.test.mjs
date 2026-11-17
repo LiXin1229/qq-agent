@@ -18,7 +18,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { buildSync } from 'esbuild'
 
-import { startFakeOneBotWs } from './helpers/fake-onebot-ws.mjs'
+import { startFakeOneBotWs } from '../helpers/fake-onebot-ws.mjs'
 
 /**
  * 把指定的 TS 模块打成临时 ESM 并载入。
@@ -26,7 +26,7 @@ import { startFakeOneBotWs } from './helpers/fake-onebot-ws.mjs'
  * @returns {Promise<Record<string, any>>} 模块导出。
  */
 async function loadSource(relativePath) {
-  const source = fileURLToPath(new URL(`../src/${relativePath}.ts`, import.meta.url))
+  const source = fileURLToPath(new URL(`../../src/${relativePath}.ts`, import.meta.url))
   const result = buildSync({
     entryPoints: [source],
     bundle: true,
@@ -385,6 +385,9 @@ test('验收2：断线 30 秒重连，gaps 里出现带起止时间的「连接�
     // 断线 30 秒后放行重连
     NOW = t0 + 30_000
     releaseGates(gates)
+    await waitFor(() => client.state().connected, '重连上')
+    // 重连后也要等登录号核对通过（一条 self_id 对得上的事件，心跳即可）才报恢复
+    gw.push(heartbeat())
     await waitFor(() => info.reconnects.length === 1, '重连成功并回调一次')
     assert.deepEqual(info.reconnects[0], { from: t0, to: t0 + 30_000 })
 

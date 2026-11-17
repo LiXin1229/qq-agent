@@ -1,5 +1,5 @@
 // Luma · 设置向导第一步的纯判断：目录检查结果怎么算「通过」、怎么显示。
-// 抽成独立文件是为了脱离 React 跑单测（test/wizard.test.mjs）。
+// 抽成独立文件是为了脱离 React 跑单测（test/qq-agent-onboarding/wizard.test.mjs）。
 
 /** 一次目录检查的结果；dir 记录检查时的输入，用来判断结果是否属于当前目录。 */
 export interface GatewayDirCheck {
