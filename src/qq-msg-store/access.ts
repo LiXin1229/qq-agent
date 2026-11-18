@@ -12,8 +12,8 @@
 import { existsSync } from 'node:fs'
 import { join } from 'node:path'
 
-import type { LogSink } from '../logger.js'
-import { dataDir as lumaDataDir, readJson, writeJson } from '../store.js'
+import type { LogSink } from '../core/logger.js'
+import { dataDir as lumaDataDir, readJson, writeJson } from '../core/store.js'
 
 /** 一个会话的权限记录（access.json 的一格）。 */
 export interface ChatPerms {

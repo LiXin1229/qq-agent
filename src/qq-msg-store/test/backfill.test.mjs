@@ -1,7 +1,7 @@
 // 游标 / 缺口落盘细则回归：只保留行为表覆盖不到的存储边界。
 //
 // 分工：
-//   - 回补行为（S-02 / S-03 / S-04）在 test/qq-msg-receive-store/05-start-reconnect.test.mjs，
+//   - 回补行为（S-02 / S-03 / S-04）在 src/qq-msg-store/test/05-start-reconnect.test.mjs，
 //     行为变了改那边；
 //   - 这里只放它没测到的：重开 store 后游标与缺口能读回、坏文件按空数据启动并告警。
 //
@@ -22,7 +22,8 @@ import { buildSync } from 'esbuild'
  * @returns {Promise<Record<string, any>>} 模块导出。
  */
 async function loadSource(relativePath) {
-  const source = fileURLToPath(new URL(`../src/${relativePath}.ts`, import.meta.url))
+  // 本文件位于 src/qq-msg-store/test/，上溯三级到仓库根，再进 src/。
+  const source = fileURLToPath(new URL(`../../../src/${relativePath}.ts`, import.meta.url))
   const result = buildSync({
     entryPoints: [source],
     bundle: true,
@@ -38,7 +39,7 @@ async function loadSource(relativePath) {
   return import(pathToFileURL(file).href)
 }
 
-const { openCursors, openGaps } = await loadSource('store/cursors')
+const { openCursors, openGaps } = await loadSource('qq-msg-store/cursors')
 
 /**
  * 造一个临时数据目录（每个用例一份）。

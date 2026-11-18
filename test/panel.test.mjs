@@ -35,7 +35,7 @@ async function loadSource(relativePath) {
   return import(pathToFileURL(file).href)
 }
 
-const { createFeedRuntime } = await loadSource('store/runtime')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 const { registerRoutes } = await loadSource('host/routes')
 
 /** 固定时刻：feed 的日分片与保留期都靠它。 */

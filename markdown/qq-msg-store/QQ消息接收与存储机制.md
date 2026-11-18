@@ -226,10 +226,10 @@ for chat of 有游标的授权会话（按最近活跃排序）:
 
 顺序（每步的产出是下一步的依赖）：
 
-1. `src/core/store/access.ts`：权限模型 + 热表 + `access.json` 读写，单测覆盖规则表（§2.2）全部分支；
-2. `src/store/feed.ts`：append / appendIfAbsent / 幂等 / 日切 / 保留期 / 按 `at` 排序读取，单测（幂等、坏行、乱序）；
+1. `src/qq-msg-store/access.ts`：权限模型 + 热表 + `access.json` 读写，单测覆盖规则表（§2.2）全部分支；
+2. `src/qq-msg-store/feed.ts`：append / appendIfAbsent / 幂等 / 日切 / 保留期 / 按 `at` 排序读取，单测（幂等、坏行、乱序）；
 3. 事件入口埋点（连接逻辑重写时一并做）：权限检查 → feed 落盘 → 分发；
-4. `src/store/backfill.ts`：授予回补 + 开机补齐 + gaps，单测（命中游标、翻到头、限速）；
+4. `src/qq-msg-store/backfill.ts`：授予回补 + 开机补齐 + gaps，单测（命中游标、翻到头、限速）；
 5. 消费边界：backlog 的 Signal 生成走 validUntil 过滤（对接感知—编排—投递落地文档第 1 步）；
 6. 面板：权限开关、回补进度、缺口查看、按会话清除。
 

@@ -10,7 +10,7 @@ import { test } from 'node:test'
 
 import { BOT, OWNER, NOW, apiCall, loadSource, mountPanel, tempDir, waitFor } from './helpers.mjs'
 
-const { createFeedRuntime } = await loadSource('store/runtime')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 const { registerRoutes } = await loadSource('host/routes')
 
 /**

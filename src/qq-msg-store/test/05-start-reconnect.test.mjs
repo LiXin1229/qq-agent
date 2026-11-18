@@ -23,11 +23,11 @@ import {
   writeAccessFile,
 } from './helpers.mjs'
 
-const { createFeedRuntime } = await loadSource('store/runtime')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 const { createEventClient } = await loadSource('onebot/gateway')
-const { createBackfillWorker } = await loadSource('store/backfill')
-const { openFeed } = await loadSource('store/feed')
-const { openCursors, openGaps } = await loadSource('store/cursors')
+const { createBackfillWorker } = await loadSource('qq-msg-store/backfill')
+const { openFeed } = await loadSource('qq-msg-store/feed')
+const { openCursors, openGaps } = await loadSource('qq-msg-store/cursors')
 
 /**
  * 造一套「重启前已授权 group:1」的运行时（预写 access.json，避免授予回补的噪声）。

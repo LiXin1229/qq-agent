@@ -43,7 +43,7 @@ async function loadSource(relativePath) {
 }
 
 const { createEventClient } = await loadSource('onebot/gateway')
-const { createFeedRuntime } = await loadSource('store/runtime')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 
 /** 机器人号：登录号核对、自发消息硬过滤。 */
 const BOT = '9999'

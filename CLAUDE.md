@@ -24,20 +24,16 @@ DeepSeek Harness（DSH）插件。
 ## 文档
 
 [文档目录](./markdown/)
-  - [开发历史文档](./markdown/dev-history.md)
-  - [dsh-aurabot-qq 模块拆分参考方案](./markdown/模块拆分参考方案一.md)
-
-[旧文档目录 没有参考价值](./markdown/archive/)
+  - [旧文档目录 没有参考价值](./markdown/archive/)
 
 ### 文档和单测
 
-- [QQ消息接收存储机制文档](./markdown/qq-msg-receive-store.md) 和 [测试用例](./test/qq-msg-receive-store/) 是对应关系。
+- [QQ消息接收存储机制文档](./markdown/qq-msg-store.md) 和 [测试用例](./src/qq-msg-store/test/) 是对应关系。
 
 ## 开发规范
 
 - 使用 typescript
 - 每个函数要有注释，解释其作用
-- 当开发者说 `总结本次修改内容` 时，结合上下文和 [开发历史文档](./markdown/dev-history.md)，更新 [开发历史文档](./markdown/dev-history.md)
 
 ### UI规范
 - 使用 [dsh UI风格 skill](./deepseek-harness/.agents/skills/dsh-ui-style)

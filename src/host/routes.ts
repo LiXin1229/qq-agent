@@ -1,12 +1,12 @@
 // Luma · 面板 HTTP 层：把 /luma/api/* 的路由挂到宿主 webServer 上。
 //
 // 分层：这里只做「HTTP 语义」——读请求体、拼 JSON 响应、包异常、解析查询参数；
-// 业务判断转发给 host/control.ts（SnowLuma 控制面）与 store/runtime.ts（感知层）。
+// 业务判断转发给 host/control.ts（SnowLuma 控制面）与 qq-msg-store（感知层）。
 // 所以加一条新接口时，只需要在 control / runtime 加一个方法。
 
 import type { Disposable, HttpRequest, HttpResponse, WebServerService } from '../types/host-context.js'
 import { redact } from '../core/redact.js'
-import type { FeedRuntime } from '../store/runtime.js'
+import type { FeedRuntime } from '../qq-msg-store/index.js'
 import type { LumaControl } from './control.js'
 
 /** 一条路由的处理函数：返回的对象会被序列化成 JSON。 */

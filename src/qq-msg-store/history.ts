@@ -1,14 +1,14 @@
 // Luma · OneBot 历史消息动作与归一化
 //
 // 本层只做两件事：调一次 get_group_msg_history / get_friend_msg_history，把原始消息归一化成 FeedRecord。
-// 不做重试、不做限流、不做策略——排队与预算在 store/backfill.ts。
+// 不做重试、不做限流、不做策略——排队与预算在 backfill.ts。
 //
 // 实时事件与回补共用 toFeedRecord，保证两边写出来的幂等键口径一致（见《QQ消息接收与存储机制》§3.3）。
 // 翻页参数用 message_seq（设计文档标了「必须真机验证」；网关不支持时只能取最近 N 条靠 mid 命中）。
 
-import type { FeedRecord } from '../store/types.js'
-import { callAction, errorDetail, failText } from './action.js'
-import type { OneBotEndpoint } from './types.js'
+import type { FeedRecord } from './types.js'
+import { callAction, errorDetail, failText } from '../onebot/action.js'
+import type { OneBotEndpoint } from '../onebot/types.js'
 
 /** 网关返回的一条历史消息：OneBot v11 消息事件去掉推送外壳后的形状。 */
 export interface HistoryMsg {

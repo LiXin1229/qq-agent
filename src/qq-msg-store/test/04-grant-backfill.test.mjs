@@ -9,7 +9,7 @@ import { test } from 'node:test'
 
 import { BOT, OWNER, historyGateway, loadSource, tempDir } from './helpers.mjs'
 
-const { createFeedRuntime } = await loadSource('store/runtime')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 
 /**
  * 造一套运行时（默认假网关全空、dispatch 收集、不真等）。

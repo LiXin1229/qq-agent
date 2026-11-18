@@ -1,7 +1,7 @@
 // Luma · OneBot 事件接入（分步实现方案第 0 步）：连 SnowLuma 的正向 WS，收全量事件。
 //
 // 职责刻意收窄：
-//   - 只负责「连接 → 收事件 → 回调 onEvent」，不解析、不过滤、不落盘（那是 store/ingress.ts 的事）；
+//   - 只负责「连接 → 收事件 → 回调 onEvent」，不解析、不过滤、不落盘（那是 qq-msg-store/ingress.ts 的事）；
 //   - 断线自动重连：指数退避（默认 5s 起步、60s 封顶），每次尝试都现读 endpoint，
 //     面板里改了 SnowLuma 目录 / 机器人号，下一轮自动生效；
 //   - 「曾经连上过 → 掉线 → 再连上」视为断线窗口，回调 onReconnect({ from, to })，

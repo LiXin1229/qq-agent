@@ -11,10 +11,10 @@
 // notice 类只处理撤回，改成墓碑，不新增行。
 // 感知层不做业务过滤（头衔、连发合并属于编排层），但权限属于准入，必须在这一层。
 
-import type { AccessStore } from '../core/store/access.js'
+import type { AccessStore } from './access.js'
 import type { LogSink } from '../core/logger.js'
 import type { OnebotEvent } from '../onebot/types.js'
-import { toFeedRecord } from '../onebot/history.js'
+import { toFeedRecord } from './history.js'
 import type { Feed } from './feed.js'
 import type { FeedRecord } from './types.js'
 

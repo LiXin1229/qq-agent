@@ -10,9 +10,8 @@ import { test } from 'node:test'
 
 import { BOT, OWNER, NOW, dirSize, ev, historyGateway, loadSource, spyLog, tempDir } from './helpers.mjs'
 
-const { createAccessStore } = await loadSource('core/store/access')
-const { createFeedRuntime } = await loadSource('store/runtime')
-const { createDelivery } = await loadSource('delivery/delivery')
+const { createAccessStore } = await loadSource('qq-msg-store/access')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 
 /**
  * 造一套运行时（默认假网关全空、dispatch 收集、不真等）。
@@ -102,32 +101,6 @@ test('A-02 未授权会话（群 / 陌生人私聊）：事件入口直接丢弃
     assert.equal(runtime.feed.read('private:666').length, 0)
     assert.equal(dispatched.length, 0)
     assert.equal(runtime.feed.stats().buffered, 0, '连内存缓冲都不该有')
-  } finally {
-    await runtime.close()
-  }
-})
-
-test('A-03 只读（观察模式）：消息进库、可被消费，但任何对外发送被投递层拦截', async () => {
-  const { runtime, dispatched } = makeRuntime()
-  const delivery = createDelivery({
-    dataDir: tempDir('a03-delivery'),
-    endpoint: () => ({ httpUrl: 'http://gw', wsUrl: '', httpToken: '', wsToken: '' }),
-    send: async () => ({ status: 'ok', retcode: 0 }),
-    access: () => runtime.access,
-    now: () => NOW,
-  })
-  try {
-    runtime.setAccess('group:1', { read: true })
-    await runtime.idle()
-
-    runtime.ingress.onEvent(ev({ message_id: 1, message_seq: 1, time: 1_700_000_100 }))
-    assert.equal(runtime.feed.read('group:1').length, 1, '消息进库')
-    assert.equal(dispatched.length, 1, '可被消费（dispatch 正常）')
-
-    // 观察模式：只授予了读，投递层必须拦下对外发送
-    const result = await delivery.deliver({ target: { kind: 'group', groupId: '1' }, text: '我想说话', origin: 'test' })
-    assert.equal(result.ok, false, '发送被拦截')
-    assert.equal(result.status, 'blocked')
   } finally {
     await runtime.close()
   }

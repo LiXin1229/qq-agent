@@ -13,8 +13,7 @@ import type { LumaConfig } from '../core/config.js'
 import type { Logger, LogEntry } from '../core/logger.js'
 import { registerSecret } from '../core/redact.js'
 import { configFile, dataDir, ensureDir } from '../core/store.js'
-import { createDelivery } from '../delivery/delivery.js'
-import type { Delivery, DeliveryAccess } from '../delivery/delivery.js'
+import { callAction, failText } from '../onebot/action.js'
 import { detectInstall, DOWNLOAD_PAGE, readOneBotEndpoint } from '../onebot/snowluma/detect.js'
 import type { DetectedEndpoint, InstallInfo } from '../onebot/snowluma/detect.js'
 import { createSnowLumaManager, describeProcessListError } from '../onebot/snowluma/manager.js'
@@ -101,8 +100,6 @@ export interface LumaControl {
   snowlumaPassword(): { ok: true; password: string; auto: boolean }
   /** 现读 OneBot 网关地址（回补每次都取最新配置，改端口后下一轮自动生效）。 */
   endpoint(): DetectedEndpoint
-  /** 唯一投递出口：自测与后续 Session / Automation / Task 共用同一个实例。 */
-  delivery: Delivery
 }
 
 /** 自动接入的重试窗口与间隔（毫秒）：QQ 登录慢时多等一会儿，超时就放弃。 */
@@ -176,20 +173,12 @@ function describeConfigChanges(before: LumaConfig, after: LumaConfig): string {
   return parts.join('；')
 }
 
-/** createControl 的可选依赖：宿主装配层注入，单测不传用默认行为。 */
-export interface ControlDeps {
-  /** 会话写权限热表（access.json）；每次投递现取。
-   *  control 先于 store runtime 创建，所以这里收惰性取值函数，取不到（未装配）时投递链路记 skip。 */
-  access?: () => DeliveryAccess | undefined
-}
-
 /**
  * 创建控制面。
  * @param logger 插件日志器（内部按区域取 core / snowluma 两个出口）。
- * @param deps 可选依赖（宿主装配层注入 access 热表）。
  * @returns 控制面实例，状态全部封装在闭包里。
  */
-export function createControl(logger: Logger, deps?: ControlDeps): LumaControl {
+export function createControl(logger: Logger): LumaControl {
   const log = logger.child('core')
 
   let cfg: LumaConfig = loadConfig()
@@ -216,15 +205,6 @@ export function createControl(logger: Logger, deps?: ControlDeps): LumaControl {
     if (!cfg.snowluma.dir) return { httpUrl: '', wsUrl: '', httpToken: '', wsToken: '', found: false }
     return readOneBotEndpoint(cfg.snowluma.dir, cfg.botQQ)
   }
-
-  // 唯一投递出口：Policy 每次现读，地址每次现读；自测与后续模块都走这一个实例。
-  // access 热表由宿主装配层注入（host.ts 接 runtime.access），没注入时检查记 skip。
-  const delivery = createDelivery({
-    dataDir: dataDir(),
-    endpoint: () => snowlumaEndpoint(),
-    access: deps?.access,
-    log: logger.child('delivery'),
-  })
 
   const snowluma: SnowLumaManager = createSnowLumaManager({
     dir: () => cfg.snowluma.dir,
@@ -409,7 +389,7 @@ export function createControl(logger: Logger, deps?: ControlDeps): LumaControl {
   }
 
   /**
-   * 让机器人号给管理员发一条自测消息：先确认配置和 SnowLuma 都在位，再走统一投递出口。
+   * 让机器人号给管理员发一条自测消息：先确认配置和 SnowLuma 都在位，再直连 OneBot HTTP 发送。
    * @returns 发送结果与一句话说明。
    */
   async function snowlumaTestSend(): Promise<{ ok: boolean; message: string }> {
@@ -421,18 +401,37 @@ export function createControl(logger: Logger, deps?: ControlDeps): LumaControl {
     const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
     if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先把它启动起来' }
-    const result = await delivery.deliver({
-      target: { kind: 'private', userId: owner },
-      text: '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
-      origin: 'self-test',
-      reason: '向导 / 连接面板的自测消息',
-    })
-    if (result.status === 'sent') {
-      log.info('自测消息已发到管理员 QQ')
-      return { ok: true, message: '自测消息已发出' }
+    const endpoint = snowlumaEndpoint()
+    if (!endpoint.httpUrl) {
+      return {
+        ok: false,
+        message: 'SnowLuma 配置里没读到 OneBot HTTP 地址：在 SnowLuma 控制台里给它开一个 HTTP 服务',
+      }
     }
-    log.warn(`自测消息没发出去：${result.message}`)
-    return { ok: false, message: result.message }
+    let json: Record<string, unknown>
+    try {
+      json = await callAction(
+        endpoint,
+        'send_private_msg',
+        {
+          user_id: Number(owner),
+          message: '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
+          auto_escape: true,
+        },
+        5000,
+      )
+    } catch (error) {
+      const message = `没连上 QQ 网关：${error instanceof Error ? error.message : String(error)}`
+      log.warn(`自测消息没发出去：${message}`)
+      return { ok: false, message }
+    }
+    if (json.status !== 'ok' && json.retcode !== 0) {
+      const message = `发送失败：${failText(json)}`
+      log.warn(`自测消息没发出去：${message}`)
+      return { ok: false, message }
+    }
+    log.info('自测消息已发到管理员 QQ')
+    return { ok: true, message: '自测消息已发出' }
   }
 
   /**
@@ -528,6 +527,5 @@ export function createControl(logger: Logger, deps?: ControlDeps): LumaControl {
     endpoint(): DetectedEndpoint {
       return snowlumaEndpoint()
     },
-    delivery,
   }
 }

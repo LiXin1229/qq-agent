@@ -10,10 +10,10 @@ import { test } from 'node:test'
 
 import { BOT, NOW, clock, localDayKey, loadSource, msg, rec, spyLog, tempDir } from './helpers.mjs'
 
-const { openFeed } = await loadSource('store/feed')
-const { toFeedRecord } = await loadSource('onebot/history')
-const { createAccessStore } = await loadSource('core/store/access')
-const { createIngress } = await loadSource('store/ingress')
+const { openFeed } = await loadSource('qq-msg-store/feed')
+const { toFeedRecord } = await loadSource('qq-msg-store/history')
+const { createAccessStore } = await loadSource('qq-msg-store/access')
+const { createIngress } = await loadSource('qq-msg-store/ingress')
 
 test('F-01 record 结构与分片：字段齐全；live 为 src:"live",bf:null；回补为 src:"backfill"+三种 bf；按天分片', async () => {
   const dir = tempDir('f01')

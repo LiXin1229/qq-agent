@@ -1,7 +1,7 @@
 // 历史消息封装单测：请求参数 / token / 翻页、响应兼容、失败路径，以及 toFeedRecord 的表驱动归一化。
 //
 // 跑法：npm run test:history（或 npm test）
-// 假网关在 test/helpers/fake-onebot.mjs，可配 handler、断线、原样文本回包。
+// 假网关在仓库 test/helpers/fake-onebot.mjs，可配 handler、断线、原样文本回包。
 
 import assert from 'node:assert/strict'
 import { mkdtempSync, writeFileSync } from 'node:fs'
@@ -12,7 +12,7 @@ import { fileURLToPath, pathToFileURL } from 'node:url'
 
 import { buildSync } from 'esbuild'
 
-import { startFakeOneBot } from './helpers/fake-onebot.mjs'
+import { startFakeOneBot } from '../../../test/helpers/fake-onebot.mjs'
 
 /**
  * 把指定的 TS 模块打成临时 ESM 并载入。
@@ -20,7 +20,8 @@ import { startFakeOneBot } from './helpers/fake-onebot.mjs'
  * @returns {Promise<Record<string, any>>} 模块导出。
  */
 async function loadSource(relativePath) {
-  const source = fileURLToPath(new URL(`../src/${relativePath}.ts`, import.meta.url))
+  // 本文件位于 src/qq-msg-store/test/，上溯三级到仓库根，再进 src/。
+  const source = fileURLToPath(new URL(`../../../src/${relativePath}.ts`, import.meta.url))
   const result = buildSync({
     entryPoints: [source],
     bundle: true,
@@ -36,7 +37,7 @@ async function loadSource(relativePath) {
   return import(pathToFileURL(file).href)
 }
 
-const { fetchGroupHistory, fetchFriendHistory, toFeedRecord } = await loadSource('onebot/history')
+const { fetchGroupHistory, fetchFriendHistory, toFeedRecord } = await loadSource('qq-msg-store/history')
 
 /** 机器人号：只用来判定 atBot。 */
 const BOT = '9999'

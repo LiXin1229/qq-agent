@@ -8,7 +8,7 @@
 //   - 某页失败只记日志、不自动重试，继续下一个会话（错误计数与重试留给策略层）。
 
 import type { LogSink } from '../core/logger.js'
-import { toFeedRecord, type HistoryMsg } from '../onebot/history.js'
+import { toFeedRecord, type HistoryMsg } from './history.js'
 import type { Feed } from './feed.js'
 import type { CursorStore, GapStore } from './cursors.js'
 import type { Cursor, FeedRecord } from './types.js'

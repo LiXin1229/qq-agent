@@ -5,7 +5,7 @@
 //   - 回补积压里的 directed 信号只有「新鲜」的才允许开/续会话，超过 10 分钟的只进上下文。
 // validUntil / 语义订不订阅不在这层，那是 Signal 生成的事；这层只保证数据面干净。
 
-import type { AccessStore } from '../core/store/access.js'
+import type { AccessStore } from './access.js'
 import type { Feed, ReadOptions } from './feed.js'
 import type { FeedRecord } from './types.js'
 

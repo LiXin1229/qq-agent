@@ -6,9 +6,7 @@
 //   - host/routes.ts：/luma/api/* 的 HTTP 语义（不做业务判断）
 //   - onebot/snowluma/：SnowLuma 检测、控制台客户端、进程管理
 //   - onebot/gateway.ts：OneBot 事件接入（正向 WS + 断线重连）
-//   - store/runtime.ts：感知层运行时（权限 / feed / 回补 / 事件入口）
-//   - perception/：Signal 生成（feed → 信号）
-//   - delivery/：唯一投递出口（Policy / 总开关 / 能力 / 限频 / 审计）
+//   - qq-msg-store/：感知层（权限 / feed / 回补 / 事件入口），只从 index.ts 导入
 // 还没做的：会话 / 订阅 / 任务 / 审批回路（见 markdown/分步实现方案.md 第 3 步起）。
 //
 // 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
@@ -18,8 +16,7 @@ import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
 import { createEventClient } from './onebot/gateway.js'
-import { fetchFriendHistory, fetchGroupHistory } from './onebot/history.js'
-import { createFeedRuntime } from './store/runtime.js'
+import { createFeedRuntime, fetchFriendHistory, fetchGroupHistory } from './qq-msg-store/index.js'
 import type { HostContext } from './types/host-context.js'
 
 /** 插件名：与 cordis.patch.yml 里的 id 一致，日志和面板里都按这个名字找它。 */
@@ -38,10 +35,7 @@ const PREFIX = '/luma/api'
 export function apply(ctx: HostContext): void {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
-  const control = createControl(logger, {
-    // 会话写权限热表：runtime 在 control 之后创建，这里用惰性取值接上（与 endpoint 同款模式）
-    access: () => runtime?.access,
-  })
+  const control = createControl(logger)
   // 权限 / 存储 / 回补的运行时；机器人号取当前配置快照（改号后靠重启跟随），
   // 主人号每次现取（权限短路与投递判定立即跟随）。
   const settings = control.config().config

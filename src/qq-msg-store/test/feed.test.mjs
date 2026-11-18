@@ -1,7 +1,7 @@
 // feed 存储细则回归：只保留行为表覆盖不到的边界。
 //
 // 分工：
-//   - 契约（F-01 ~ F-07）在 test/qq-msg-receive-store/02-feed.test.mjs，行为变了改那边；
+//   - 契约（F-01 ~ F-07）在 src/qq-msg-store/test/02-feed.test.mjs，行为变了改那边；
 //   - 这里只放实现细则：崩溃半行补换行、保留期删旧分片、墓碑落盘与缓冲可见、
 //     按时间窗口 / limit 读取、目录里只认 yyyy-MM-dd.jsonl。
 //
@@ -23,7 +23,8 @@ import { buildSync } from 'esbuild'
  * @returns {Promise<Record<string, any>>} 模块导出。
  */
 async function loadSource(relativePath) {
-  const source = fileURLToPath(new URL(`../src/${relativePath}.ts`, import.meta.url))
+  // 本文件位于 src/qq-msg-store/test/，上溯三级到仓库根，再进 src/。
+  const source = fileURLToPath(new URL(`../../../src/${relativePath}.ts`, import.meta.url))
   const result = buildSync({
     entryPoints: [source],
     bundle: true,
@@ -39,7 +40,7 @@ async function loadSource(relativePath) {
   return import(pathToFileURL(file).href)
 }
 
-const { openFeed } = await loadSource('store/feed')
+const { openFeed } = await loadSource('qq-msg-store/feed')
 
 /**
  * 造一个临时数据目录（每个用例一份）。

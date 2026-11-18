@@ -1,7 +1,7 @@
 // Luma · OneBot 相关的类型（纯类型，运行时零成本）
 //
 // 事件接入在 onebot/gateway.ts（正向 WS 客户端 + 断线重连）；
-// 这里给出「地址形状」与「事件形状」，供探测、网关与 store/ingress.ts 消费。
+// 这里给出「地址形状」与「事件形状」，供探测、网关与 qq-msg-store 消费。
 
 /** 网关地址：从 SnowLuma 配置读出来的 OneBot HTTP / WS 地址。 */
 export interface OneBotEndpoint {
@@ -13,7 +13,7 @@ export interface OneBotEndpoint {
 
 /**
  * OneBot v11 推上来的一个事件（宽进：字段都当可选，用到的才按类型取）。
- * 连接层重写后负责把 WS/HTTP 事件原样回调给 store/ingress.ts。
+ * 连接层重写后负责把 WS/HTTP 事件原样回调给 qq-msg-store 的事件入口。
  */
 export interface OnebotEvent {
   /** 事件大类：message / message_sent / notice / request / meta_event。 */

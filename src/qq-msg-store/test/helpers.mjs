@@ -26,7 +26,8 @@ export const BASE_SEC = 1_700_000_000
  * @returns {Promise<Record<string, any>>} 模块导出。
  */
 export async function loadSource(relativePath) {
-  const source = fileURLToPath(new URL(`../../src/${relativePath}.ts`, import.meta.url))
+  // 本文件位于 src/qq-msg-store/test/，上溯三级到仓库根，再进 src/。
+  const source = fileURLToPath(new URL(`../../../src/${relativePath}.ts`, import.meta.url))
   const result = buildSync({
     entryPoints: [source],
     bundle: true,

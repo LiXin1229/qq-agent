@@ -1,7 +1,6 @@
-// 行为验证表 · 七、消费边界（C-01 ~ C-03），与 Signal 层的接口，逐行 1:1。
+// 行为验证表 · 七、消费边界（C-01、C-03）。
 //
 // 跑法：npm run test:behavior（或 npm test）
-// C-02 按「Signal 落地前先保证过期记录可识别」的口径：生成时丢弃 + isExpired 下游可判。
 // C-03 的「（离线期间发生）」通知措辞属编排层通知文案，当前无实现载体，本行只验数据面新鲜度。
 
 import assert from 'node:assert/strict'
@@ -9,9 +8,8 @@ import { test } from 'node:test'
 
 import { BOT, OWNER, NOW, loadSource, rec, tempDir } from './helpers.mjs'
 
-const { createFeedRuntime } = await loadSource('store/runtime')
-const { readContext, isFreshDirected, FRESH_DIRECTED_MS } = await loadSource('store/context')
-const { generateSignals, isExpired } = await loadSource('perception/signal')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
+const { readContext, isFreshDirected, FRESH_DIRECTED_MS } = await loadSource('qq-msg-store/context')
 
 test('C-01 上下文组装：backfill 消息正常参与——能答「授权前/停机期间群里聊了什么」', async () => {
   const dir = tempDir('c01')
@@ -54,40 +52,6 @@ test('C-01 上下文组装：backfill 消息正常参与——能答「授权前
   } finally {
     await runtime.close()
   }
-})
-
-test('C-02 Signal / 订阅漏斗：回补消息照常走；validUntil 已过期的一律丢弃、零打扰（过期记录可识别）', () => {
-  // 两条回补来的 @机器人 消息（directed，TTL 10 分钟）：一条还新鲜，一条已过期 10 分钟
-  const fresh = rec({
-    mid: 'a',
-    at: NOW - 5 * 60_000,
-    atBot: true,
-    src: 'backfill',
-    bf: 'restart',
-    text: '现在来的饭局',
-  })
-  const expired = rec({
-    mid: 'b',
-    at: NOW - 20 * 60_000,
-    atBot: true,
-    src: 'backfill',
-    bf: 'restart',
-    text: '过期饭局',
-  })
-
-  // 不传 now：全部返回，交给下游用 isExpired 挡——「过期记录可识别」
-  const all = generateSignals([fresh, expired], { selfUin: BOT })
-  assert.equal(all.length, 2, '回补消息照常走信号生成（停机期间的事仍有效就提醒的来源）')
-  const expiredSignal = all.find((s) => s.source.messageId === 'b')
-  const freshSignal = all.find((s) => s.source.messageId === 'a')
-  assert.equal(isExpired(expiredSignal, NOW), true, '过期信号可识别')
-  assert.equal(isExpired(freshSignal, NOW), false, '新鲜信号不误伤')
-
-  // 传 now：生成时就把过期的丢掉——零打扰
-  const kept = generateSignals([fresh, expired], { now: NOW, selfUin: BOT })
-  assert.equal(kept.length, 1, '过期的一律丢弃')
-  assert.equal(kept[0].source.messageId, 'a')
-  assert.equal(kept[0].content, '现在来的饭局')
 })
 
 test('C-03 积压新鲜度：directed 的 at 距今 ≤ 10 分钟按实时处理，超过只进上下文；live 恒实时', () => {

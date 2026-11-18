@@ -10,9 +10,8 @@ import { test } from 'node:test'
 
 import { BOT, NOW, apiCall, ev, historyGateway, loadSource, mountPanel, tempDir } from './helpers.mjs'
 
-const { createFeedRuntime } = await loadSource('store/runtime')
-const { readContext } = await loadSource('store/context')
-const { generateSignals } = await loadSource('perception/signal')
+const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
+const { readContext } = await loadSource('qq-msg-store/context')
 const { registerRoutes } = await loadSource('host/routes')
 
 /**
@@ -59,7 +58,7 @@ test('X-01 撤销读：热表立即生效，撤销后新消息不入库（无重
   }
 })
 
-test('X-02 消费链跳过：readContext 返回 []，Signal 生成随之跳过；每次消费现查热表，不缓存', async () => {
+test('X-02 消费链跳过：readContext 返回 []；每次消费现查热表，不缓存', async () => {
   const { runtime } = makeRuntime()
   try {
     runtime.setAccess('group:1', { read: true })
@@ -71,9 +70,6 @@ test('X-02 消费链跳过：readContext 返回 []，Signal 生成随之跳过�
 
     // 同一组 feed / access 实例再查：每次现查热表，不缓存判定结果
     assert.deepEqual(readContext(runtime.feed, runtime.access, 'group:1'), [], '撤销后上下文组装跳过')
-    // Signal 生成挂在 readContext 之后，数据面为空即整体跳过（订阅漏斗 / 任务读取同口径）
-    const signals = generateSignals(readContext(runtime.feed, runtime.access, 'group:1'), { now: NOW, selfUin: BOT })
-    assert.deepEqual(signals, [], 'Signal 生成跳过 read=false 会话')
   } finally {
     await runtime.close()
   }
