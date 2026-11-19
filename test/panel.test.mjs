@@ -308,9 +308,25 @@ test('按会话清除：日分片无该会话行、游标缺口一并删、audit
     await runtime.idle()
     const otherBefore = runtime.feed.read('group:2').length
 
-    // 先确认非 DELETE 方法会被拒绝
-    const wrong = await call(routes, '/luma/api/feed/group%3A1')
+    // 非 GET / DELETE 方法会被拒绝
+    const wrong = await call(routes, '/luma/api/feed/group%3A1', { method: 'POST' })
     assert.equal(wrong.ok, false)
+
+    // GET 给调试页读取：按时间升序返回该会话最近 limit 条
+    const listed = await call(routes, '/luma/api/feed/group%3A1?limit=5')
+    assert.equal(listed.ok, true)
+    assert.equal(listed.chatId, 'group:1')
+    assert.equal(listed.messages.length, 5, 'limit 生效')
+    assert.ok(
+      listed.messages.every((item) => item.chatId === 'group:1'),
+      '只返回该会话的消息',
+    )
+    const times = listed.messages.map((item) => item.at)
+    assert.deepEqual(
+      times,
+      [...times].sort((a, b) => a - b),
+      '按 at 升序',
+    )
 
     const result = await call(routes, '/luma/api/feed/group%3A1', { method: 'DELETE' })
     assert.equal(result.ok, true)

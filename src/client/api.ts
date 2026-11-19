@@ -151,6 +151,40 @@ export interface GapItem {
   bf: string
 }
 
+/** feed 里的一条消息（与宿主 FeedRecord 对应）。 */
+export interface FeedMessage {
+  v: 1
+  /** 会话 id：'group:123' | 'private:789'。 */
+  chatId: string
+  kind: 'group' | 'private'
+  /** QQ 消息 id；拿不到时为 null。 */
+  mid: string | null
+  /** OneBot message_seq；拿不到时为 null。 */
+  seq: number | null
+  /** 事件时间（ms）。 */
+  at: number
+  /** 发送者 QQ 号。 */
+  uid: string
+  /** 发送者昵称。 */
+  nick: string
+  /** 群名片角色（owner / admin / member），私聊为空串。 */
+  role: string
+  /** 归一化纯文字。 */
+  text: string
+  /** 消息段类型列表，如 ['text', 'image']。 */
+  segs: string[]
+  /** 是否 @ 了机器人。 */
+  atBot: boolean
+  /** 回复的目标消息 id；不是回复时为 null。 */
+  replyTo: string | null
+  /** 已撤回（原文保留）。 */
+  recalled: boolean
+  /** live = 实时收到；backfill = 从网关历史回补。 */
+  src: 'live' | 'backfill'
+  /** 回补原因；live 时为 null。 */
+  bf: 'grant' | 'restart' | 'reconnect' | null
+}
+
 /** 面板里可编辑的那几个字段。 */
 export interface ConfigDraft {
   botQQ: string
@@ -300,6 +334,21 @@ export function fetchBackfill(): Promise<BackfillPayload> {
 export function fetchGaps(chatId?: string): Promise<{ ok: boolean; gaps: GapItem[]; message?: string }> {
   const query = chatId ? `?chatId=${encodeURIComponent(chatId)}` : ''
   return callApi<{ ok: boolean; gaps: GapItem[]; message?: string }>(`/gaps${query}`)
+}
+
+/**
+ * 读某个会话最近的消息（消息调试页用）。
+ * @param chatId 会话 id。
+ * @param limit 最多取多少条（按时间升序返回最后 limit 条）。
+ * @returns 消息数组与失败原因。
+ */
+export function fetchMessages(
+  chatId: string,
+  limit = 200,
+): Promise<{ ok: boolean; chatId?: string; messages: FeedMessage[]; message?: string }> {
+  return callApi<{ ok: boolean; chatId?: string; messages: FeedMessage[]; message?: string }>(
+    `/feed/${encodeURIComponent(chatId)}?limit=${limit}`,
+  )
 }
 
 /**

@@ -1,9 +1,10 @@
-// Luma · 网页半边入口：向 DSH 注册侧栏入口和主面板。
+﻿// Luma · 网页半边入口：向 DSH 注册侧栏入口和主面板。
 //
 // 目录结构：
 //   page.tsx          面板容器：取数、模块路由、常驻头部（头像 / 状态 / 总开关）
 //   panels/connect.tsx 「连接」模块页
 //   panels/chat.tsx    「聊天」模块页（占位）
+//   panels/messages.tsx「消息调试」模块页（按会话查看本地聊天记录）
 //   components/help-tip.tsx 问号图标 + 悬停补充说明气泡
 //   ui.tsx            样式表、图标、警示条、模块导航
 //   api.ts            宿主接口调用与类型

@@ -1180,3 +1180,140 @@
   }
 }
 
+/* ---------- 消息调试 ---------- */
+
+/* 左会话列表 + 右消息记录 */
+.luma-msg-layout {
+  display: grid;
+  grid-template-columns: 232px minmax(0, 1fr);
+  gap: 16px;
+  align-items: start;
+  margin-top: 16px;
+}
+
+.luma-msg-layout .luma-card {
+  margin-top: 0;
+}
+
+/* 会话列表：可滚动，当前项用导航选中底色 */
+.luma-msg-chats {
+  display: grid;
+  gap: 4px;
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 480px;
+  overflow: auto;
+}
+
+.luma-msg-chat {
+  box-sizing: border-box;
+  display: grid;
+  gap: 2px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: inherit;
+  text-align: left;
+  cursor: pointer;
+}
+
+.luma-msg-chat.on {
+  background: var(--dsw-specific-sidebar-nav-item-active);
+}
+
+.luma-msg-chat-id {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.luma-msg-chat-kind {
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+/* 消息列表：等宽小字，贴底滚动 */
+.luma-msg-list {
+  display: grid;
+  gap: 8px;
+  margin-top: 12px;
+  padding: 10px;
+  max-height: 560px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-msg {
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+/* 已撤回：整条压低透明度，原文仍然可见 */
+.luma-msg.recalled {
+  opacity: 0.6;
+}
+
+.luma-msg-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.luma-msg-time {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+.luma-msg-nick {
+  font: var(--dsw-font-xxs-strong-12);
+}
+
+.luma-msg-uid {
+  color: var(--dsw-alias-label-tertiary);
+}
+
+/* 行内小标签：角色 / 来源 / @ / 撤回 */
+.luma-msg-tag {
+  padding: 0 6px;
+  border-radius: var(--dsw-radius-sm);
+  background: var(--dsw-alias-bg-layer-2);
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-msg-tag.recalled {
+  color: var(--dsw-alias-state-warn-label);
+}
+
+.luma-msg-text {
+  margin-top: 4px;
+  white-space: pre-wrap;
+  overflow-wrap: anywhere;
+}
+
+.luma-msg-meta {
+  margin-top: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  overflow-wrap: anywhere;
+}
+
+@media (hover: hover) {
+  .luma-msg-chat:hover:not(.on) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+@media (max-width: 767px) {
+  .luma-msg-layout {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}
+

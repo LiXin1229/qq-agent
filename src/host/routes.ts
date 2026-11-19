@@ -133,6 +133,17 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   }
 
   /**
+   * 从查询串里取消息条数（1–1000，默认 200）。
+   * @param req 请求对象。
+   * @returns 合法条数。
+   */
+  function messageLimit(req: HttpRequest): number {
+    const query = queryValue(req, 'limit')
+    if (query) return Math.max(1, Math.min(1000, Number(query) || 200))
+    return 200
+  }
+
+  /**
    * 注册一条带会话 id 的面板接口（路径形如 /access/:chatId），插件卸载时自动摘掉。
    * webServer 只认 exact / prefix 两种匹配，且前缀路径不能带结尾斜杠，
    * 所以这里按无斜杠前缀注册，再自己从 URL 尾段取会话 id。
@@ -268,9 +279,12 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
     return { ok: true, ...runtime.setAccess(chatId, accessPatch(await readBody(req))) }
   })
 
-  // 前端会先做二次确认，但后端不依赖它：直接调也执行，audit 里照样留痕
+  // GET 读最近 N 条（开发调试用）；DELETE 清除（前端会先做二次确认，但后端不依赖它：
+  // 直接调也执行，audit 里照样留痕）
   routePrefix('/feed', async (chatId, req) => {
-    if ((req.method ?? 'GET').toUpperCase() !== 'DELETE') return { ok: false, message: '请用 DELETE 清除会话数据' }
-    return { ok: true, ...(await runtime.removeChat(chatId, 'api')) }
+    const method = (req.method ?? 'GET').toUpperCase()
+    if (method === 'DELETE') return { ok: true, ...(await runtime.removeChat(chatId, 'api')) }
+    if (method === 'GET') return { ok: true, chatId, messages: runtime.feed.read(chatId, { limit: messageLimit(req) }) }
+    return { ok: false, message: '请用 GET 读取 / DELETE 清除会话数据' }
   })
 }

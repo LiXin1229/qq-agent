@@ -22,6 +22,7 @@ import type { AttachResult, ConfigDraft, SnowLumaProcess, StatusPayload } from '
 import { AccessPanel } from './panels/access'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
+import { MessagesPanel } from './panels/messages'
 import { WIZARD_STEP_KEY, WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
 import { ChatGlyph, NavBar } from './ui'
@@ -34,10 +35,11 @@ const MODULES: readonly NavItem[] = [
   { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
   { id: 'access', label: '会话权限' },
+  { id: 'messages', label: '消息调试' },
 ]
 
 /** 当前选中的模块。 */
-type ModuleId = 'wizard' | 'connect' | 'chat' | 'access'
+type ModuleId = 'wizard' | 'connect' | 'chat' | 'access' | 'messages'
 
 /** 向导真正点过「完成」后写这个标记；导航栏只在它有值后显示。 */
 const ONBOARDED_KEY = 'luma.onboarded'
@@ -112,7 +114,9 @@ function toneDot(tone: Badge['tone']): string {
 function readTab(): ModuleId {
   try {
     const saved = localStorage.getItem('luma.tab')
-    if (saved === 'wizard' || saved === 'connect' || saved === 'chat' || saved === 'access') return saved
+    if (saved === 'wizard' || saved === 'connect' || saved === 'chat' || saved === 'access' || saved === 'messages') {
+      return saved
+    }
   } catch {
     // 隐私模式下读不到 localStorage，按默认模块走
   }
@@ -524,8 +528,7 @@ export function LumaPage(): React.ReactElement {
    * @returns 无。
    */
   const selectTab = (id: string): void => {
-    const next: ModuleId =
-      id === 'chat' ? 'chat' : id === 'wizard' ? 'wizard' : id === 'access' ? 'access' : 'connect'
+    const next: ModuleId = id === 'wizard' || id === 'chat' || id === 'access' || id === 'messages' ? id : 'connect'
     setTab(next)
     try {
       localStorage.setItem('luma.tab', next)
@@ -621,6 +624,8 @@ export function LumaPage(): React.ReactElement {
           <div className="luma-main">
             {effectiveTab === 'access' ? (
               <AccessPanel />
+            ) : effectiveTab === 'messages' ? (
+              <MessagesPanel />
             ) : effectiveTab === 'chat' ? (
               <ChatPanel snowlumaRunning={snowlumaRunning} />
             ) : effectiveTab === 'wizard' ? (
