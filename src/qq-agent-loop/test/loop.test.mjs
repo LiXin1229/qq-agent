@@ -181,9 +181,9 @@ test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里�
   assert.equal(replySub.trigger.type, 'reply')
   assert.equal(replySub.status, 'active')
   assert.equal(replySub.once, true)
-  // 提问落到了主人私聊（主人原话 + 机器人问题 + 最后一轮兜底回复）
+  // 提问落到了主人私聊（主人原话 + 机器人问题）；最后一轮的文字与 ask 重复，不再二次发送
   let ownerFeed = mock.provider.readMessages('private:10000')
-  assert.equal(ownerFeed.length, 3)
+  assert.equal(ownerFeed.length, 2)
   assert.equal(ownerFeed[1].uid, '88888')
   assert.match(ownerFeed[1].text, /要通知您测试群的所有新消息吗/)
 
@@ -204,6 +204,9 @@ test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里�
   assert.deepEqual(keywordSub.trigger.keywords, [])
   assert.equal(keywordSub.scope[0].chatId, 'group:30001')
   assert.equal(keywordSub.once, false)
+  // 这一步没给主人发过工具消息，最后一轮的文字照常送达
+  ownerFeed = mock.provider.readMessages('private:10000')
+  assert.match(ownerFeed[ownerFeed.length - 1].text, /已经盯上了/)
 
   // ── 第三步：群成员发消息 ──
   clock += 1_000

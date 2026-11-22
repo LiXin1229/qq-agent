@@ -48,6 +48,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
   ]
   /** 当前归属任务：工具没指定 jobId 时用它记账。 */
   let jobId = initialJobId(store, wake)
+  /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
+  let sentToOwner = false
 
   for (let round = 1; round <= maxRounds; round += 1) {
     if (!options.alive()) return
@@ -66,7 +68,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
     // 没有工具调用：本轮结束
     if (reply.toolCalls.length === 0) {
       const text = reply.text.trim()
-      if (text !== '') await handleFinalText(text, wake, provider)
+      // 本次唤醒已经通过 ask / sendMessage 给主人发过同样内容时，不再重复发送
+      if (text !== '' && !(wake.kind === 'master' && sentToOwner)) await handleFinalText(text, wake, provider)
       log('stop', '没有更多工具调用，本轮结束')
       return
     }
@@ -106,6 +109,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
         store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
       }
       log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${summarize(call.args, returns)}`)
+      // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
+      if (returns.ok !== false && sendsToOwner(call.name, call.args, provider)) sentToOwner = true
       messages.push({
         role: 'tool',
         toolCallId: call.id,
@@ -128,6 +133,19 @@ async function handleFinalText(text: string, wake: WakeCause, provider: ChatProv
   // 本轮没有后续工具时，只有主人私聊的纯文字才当作回复发出去
   if (wake.kind !== 'master') return
   await provider.sendMessage({ kind: 'private', chatId: `private:${provider.ownerUin}` }, text)
+}
+
+/**
+ * 判断一次工具调用是不是在给主人私聊发消息。
+ * @param name 工具名。
+ * @param args 调用参数。
+ * @param provider QQ 抽象（取主人号）。
+ * @returns 是 ask / sendMessage 且 target 为主人私聊时为 true。
+ */
+function sendsToOwner(name: string, args: Record<string, unknown>, provider: ChatProvider): boolean {
+  if (name !== 'ask' && name !== 'sendMessage') return false
+  const target = args.target as { chatId?: unknown } | undefined
+  return target?.chatId === `private:${provider.ownerUin}`
 }
 
 /**

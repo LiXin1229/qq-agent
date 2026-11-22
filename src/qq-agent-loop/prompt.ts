@@ -31,6 +31,7 @@ export function buildSystemPrompt(): string {
     '- 任务状态含义：needs_info 缺信息、running 推进中、done 完成、stopped 停止。任务有新进展就及时更新 abstract。',
     '- 普通消息需要回应时才调用 sendMessage；群里没 @ 你的闲聊不要插话。',
     '- 最后一轮如果你有话要说，且当前是主人私聊，可以直接输出文字（会发给主人）；其他场景请用 sendMessage。',
+    '- 已经用 ask / sendMessage 发给同一个会话的内容，不要在最后一轮再复述一遍；没有新信息就输出空文字。',
     '- 不要输出与工具无关的解释性长文。',
   ].join('\n')
 }
