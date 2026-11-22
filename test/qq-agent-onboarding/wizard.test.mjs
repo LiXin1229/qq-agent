@@ -246,18 +246,12 @@ test('助理号进程：整行显示 pid / 进程 / 号（昵称）', () => {
 })
 
 test('别的号进程：整行不额外标注', () => {
-  const line = describeProcess(
-    { pid: 5678, name: 'QQ.exe', uin: '987654321', nickname: '', error: '' },
-    '123456789',
-  )
+  const line = describeProcess({ pid: 5678, name: 'QQ.exe', uin: '987654321', nickname: '', error: '' }, '123456789')
   assert.deepEqual(line, { bot: false, text: 'pid 5678 · QQ.exe · 987654321' })
 })
 
 test('还没选助理号：不把其他进程标成管理员号', () => {
-  const line = describeProcess(
-    { pid: 5678, name: 'QQ.exe', uin: '987654321', nickname: '', error: '' },
-    '',
-  )
+  const line = describeProcess({ pid: 5678, name: 'QQ.exe', uin: '987654321', nickname: '', error: '' }, '')
   assert.deepEqual(line, { bot: false, text: 'pid 5678 · QQ.exe · 987654321' })
 })
 

@@ -1317,3 +1317,36 @@
   }
 }
 
+/* ---------- agent 调试页 ---------- */
+
+/* 会话列表项里的最近一条消息预览：单行省略 */
+.luma-agent-preview {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+/* 发送条：身份选择 + 输入框 + 发送按钮 一行排开 */
+.luma-agent-send {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  gap: 8px;
+  align-items: center;
+  margin-top: 12px;
+}
+
+.luma-agent-send .luma-input {
+  min-height: 34px;
+}
+
+@media (max-width: 767px) {
+  .luma-agent-send {
+    grid-template-columns: minmax(0, 1fr) auto;
+  }
+
+  .luma-agent-send select {
+    grid-column: 1 / -1;
+  }
+}

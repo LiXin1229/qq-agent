@@ -69,11 +69,6 @@ export function canLeaveLaunchStep(installed: boolean, running: boolean, consent
  * @param consented 是否已同意协议。
  * @returns 是否可点。
  */
-export function canStartSnowLuma(
-  installed: boolean,
-  running: boolean,
-  starting: boolean,
-  consented: boolean,
-): boolean {
+export function canStartSnowLuma(installed: boolean, running: boolean, starting: boolean, consented: boolean): boolean {
   return installed && consented && !running && !starting
 }

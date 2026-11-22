@@ -118,7 +118,11 @@ export function createLogger(options: { dsh?: DshLoggerHost; retainDays?: number
     ring.push(entry)
     if (ring.length > RING_SIZE) ring.shift()
     try {
-      appendFileSync(join(ensureDir(dataDir('logs')), `luma-${day}.log`), `${day} ${time} [${level}] [${area}] ${text}\n`, 'utf8')
+      appendFileSync(
+        join(ensureDir(dataDir('logs')), `luma-${day}.log`),
+        `${day} ${time} [${level}] [${area}] ${text}\n`,
+        'utf8',
+      )
     } catch {
       // 磁盘满 / 权限不足时只留内存里的
     }

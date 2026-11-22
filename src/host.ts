@@ -15,6 +15,7 @@
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
+import { createMockQQ, registerMockRoutes } from './mock-qq/index.js'
 import { createEventClient } from './onebot/gateway.js'
 import { createFeedRuntime, fetchFriendHistory, fetchGroupHistory } from './qq-msg-store/index.js'
 import type { HostContext } from './types/host-context.js'
@@ -70,6 +71,18 @@ export function apply(ctx: HostContext): void {
       prefix: PREFIX,
       control,
       runtime,
+    })
+
+    // mock-qq：agent 调试面板用的模拟 QQ（内存态，不连 SnowLuma、不写 feed）。
+    // agent-loop 接入点：实现 router 后在这里挂
+    //   mock.setAgent((rec) => agentRouter.handle(rec))
+    // 面板上以人类身份发的每条消息都会回调到它。
+    const mock = createMockQQ()
+    registerMockRoutes({
+      webServer,
+      effect: (install, label) => ctx.effect(install, label),
+      prefix: PREFIX,
+      mock,
     })
   }
 

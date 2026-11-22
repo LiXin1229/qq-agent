@@ -26,11 +26,7 @@ export interface GatewayCheckHint {
  * @param savedInstalled 宿主已保存的配置是否指向一个可用目录。
  * @returns 是否放行。
  */
-export function isGatewayInstalled(
-  dir: string,
-  check: GatewayDirCheck | null,
-  savedInstalled: boolean,
-): boolean {
+export function isGatewayInstalled(dir: string, check: GatewayDirCheck | null, savedInstalled: boolean): boolean {
   const current = dir.trim()
   if (check && check.dir.trim() === current) return check.installed
   return savedInstalled === true

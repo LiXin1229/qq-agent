@@ -22,7 +22,9 @@ export function ChatPanel({ snowlumaRunning }: ChatPanelProps): React.ReactEleme
       <h2>聊天</h2>
       <p className="luma-sub">每个 QQ 会话会对应一个 DSH 会话，聊天记录留在 DSH 侧，可在侧栏直接查看和插话。</p>
       <Alert tone={snowlumaRunning ? 'idle' : 'warn'}>
-        {snowlumaRunning ? 'SnowLuma 已经在跑。聊天中枢还没做完，这里暂时没有会话和消息。' : 'SnowLuma 还没启动，先去「连接」把它跑起来。'}
+        {snowlumaRunning
+          ? 'SnowLuma 已经在跑。聊天中枢还没做完，这里暂时没有会话和消息。'
+          : 'SnowLuma 还没启动，先去「连接」把它跑起来。'}
       </Alert>
     </div>
   )

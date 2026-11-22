@@ -5,7 +5,10 @@ const PATTERNS: ReadonlyArray<readonly [RegExp, string]> = [
   // Authorization: Bearer xxx（要先于下面的 key=value，否则只剩 "Bearer" 被抹掉）
   [/(Authorization["']?\s*[:=]\s*["']?)(?:Bearer\s+)?[A-Za-z0-9._~+/=-]{8,}/gi, '$1***'],
   // key=value / key: value
-  [/((?:access[_-]?token|token|password|passwd|pwd|secret|api[_-]?key|cookie|authorization)["']?\s*[:=]\s*["']?)([^\s"',;&]{4,})/gi, '$1***'],
+  [
+    /((?:access[_-]?token|token|password|passwd|pwd|secret|api[_-]?key|cookie|authorization)["']?\s*[:=]\s*["']?)([^\s"',;&]{4,})/gi,
+    '$1***',
+  ],
   // Bearer xxx
   [/(Bearer\s+)[A-Za-z0-9._~+/=-]{8,}/g, '$1***'],
   // sk- 开头的密钥

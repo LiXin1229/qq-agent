@@ -373,6 +373,85 @@ export const EMPTY_DRAFT: ConfigDraft = {
   snowluma: { dir: '', autoStart: false },
 }
 
+/** mock 世界里一个可扮演的发送者。 */
+export interface MockSender {
+  uin: string
+  nick: string
+}
+
+/** 「agent 调试」面板左侧的一个会话（与宿主 MockChatView 对应）。 */
+export interface MockChat {
+  chatId: string
+  kind: 'group' | 'private'
+  name: string
+  /** master 是否在这个会话里。 */
+  ownerIn: boolean
+  /** 群成员数（含机器人）；私聊为 2。 */
+  memberCount: number
+  /** 面板上可扮演的发送者。 */
+  senders: MockSender[]
+  /** 已累积的消息条数。 */
+  count: number
+  /** 最近一条消息；还没消息时为 null。 */
+  last: { nick: string; text: string; at: number } | null
+}
+
+/** GET /luma/api/mock/chats 的响应。 */
+export interface MockChatsPayload {
+  ok: boolean
+  chats: MockChat[]
+  message?: string
+}
+
+/**
+ * 读 mock 世界的会话列表（agent 调试页左侧）。
+ * @returns 会话数组与失败原因。
+ */
+export function fetchMockChats(): Promise<MockChatsPayload> {
+  return callApi<MockChatsPayload>('/mock/chats')
+}
+
+/**
+ * 读 mock 世界某个会话的消息。
+ * @param chatId 会话 id。
+ * @param limit 最多取多少条，默认 200。
+ * @returns 消息数组与失败原因。
+ */
+export function fetchMockFeed(
+  chatId: string,
+  limit = 200,
+): Promise<{ ok: boolean; chatId?: string; messages: FeedMessage[]; message?: string }> {
+  return callApi<{ ok: boolean; chatId?: string; messages: FeedMessage[]; message?: string }>(
+    `/mock/feed/${encodeURIComponent(chatId)}?limit=${limit}`,
+  )
+}
+
+/**
+ * 在 mock 世界里以某个人类身份发消息（落库后会触发 agent 接入点）。
+ * @param chatId 会话 id。
+ * @param senderUin 发送者 QQ 号（从会话的 senders 里选）。
+ * @param text 消息内容。
+ * @returns 是否成功与失败原因。
+ */
+export function sendMockMessage(
+  chatId: string,
+  senderUin: string,
+  text: string,
+): Promise<{ ok: boolean; mid?: string; message?: string }> {
+  return callApi<{ ok: boolean; mid?: string; message?: string }>('/mock/send', {
+    method: 'POST',
+    body: JSON.stringify({ chatId, senderUin, text }),
+  })
+}
+
+/**
+ * 清空 mock 世界的全部消息（agent 调试页「重置模拟」）。
+ * @returns 是否成功与失败原因。
+ */
+export function resetMockWorld(): Promise<{ ok: boolean; message?: string }> {
+  return callApi<{ ok: boolean; message?: string }>('/mock/reset', { method: 'POST' })
+}
+
 /**
  * 调一次宿主接口；网络或 JSON 出错都包成同一形状，面板只判断 ok。
  * @param path 相对 /luma/api 的路径。

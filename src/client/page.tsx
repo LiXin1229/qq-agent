@@ -20,6 +20,7 @@ import {
 } from './api'
 import type { AttachResult, ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
 import { AccessPanel } from './panels/access'
+import { AgentDebugPanel } from './panels/agent-debug'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
 import { MessagesPanel } from './panels/messages'
@@ -36,10 +37,11 @@ const MODULES: readonly NavItem[] = [
   { id: 'chat', label: '聊天' },
   { id: 'access', label: '会话权限' },
   { id: 'messages', label: '消息调试' },
+  { id: 'agent-debug', label: 'agent 调试' },
 ]
 
 /** 当前选中的模块。 */
-type ModuleId = 'wizard' | 'connect' | 'chat' | 'access' | 'messages'
+type ModuleId = 'wizard' | 'connect' | 'chat' | 'access' | 'messages' | 'agent-debug'
 
 /** 向导真正点过「完成」后写这个标记；导航栏只在它有值后显示。 */
 const ONBOARDED_KEY = 'luma.onboarded'
@@ -114,7 +116,14 @@ function toneDot(tone: Badge['tone']): string {
 function readTab(): ModuleId {
   try {
     const saved = localStorage.getItem('luma.tab')
-    if (saved === 'wizard' || saved === 'connect' || saved === 'chat' || saved === 'access' || saved === 'messages') {
+    if (
+      saved === 'wizard' ||
+      saved === 'connect' ||
+      saved === 'chat' ||
+      saved === 'access' ||
+      saved === 'messages' ||
+      saved === 'agent-debug'
+    ) {
       return saved
     }
   } catch {
@@ -528,7 +537,8 @@ export function LumaPage(): React.ReactElement {
    * @returns 无。
    */
   const selectTab = (id: string): void => {
-    const next: ModuleId = id === 'wizard' || id === 'chat' || id === 'access' || id === 'messages' ? id : 'connect'
+    const next: ModuleId =
+      id === 'wizard' || id === 'chat' || id === 'access' || id === 'messages' || id === 'agent-debug' ? id : 'connect'
     setTab(next)
     try {
       localStorage.setItem('luma.tab', next)
@@ -626,6 +636,8 @@ export function LumaPage(): React.ReactElement {
               <AccessPanel />
             ) : effectiveTab === 'messages' ? (
               <MessagesPanel />
+            ) : effectiveTab === 'agent-debug' ? (
+              <AgentDebugPanel />
             ) : effectiveTab === 'chat' ? (
               <ChatPanel snowlumaRunning={snowlumaRunning} />
             ) : effectiveTab === 'wizard' ? (

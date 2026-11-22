@@ -1,0 +1,51 @@
+// Luma · agent-loop 对「聊天世界」的全部依赖抽象（纯类型 + 接口，无实现）。
+//
+// agent-loop（router / loop / tools）只面向这里的 ChatProvider 编程，不认识
+// OneBot、SnowLuma 或 qq-msg-store：
+//   - 调试模式：注入 src/mock-qq/ 的内存实现（createMockQQ 返回值即实现本接口）；
+//   - 真实模式：将来由 onebot action + feed dispatch 组一个实现注入，agent-loop 零改动。
+//
+// 消息形状复用 qq-msg-store 的 FeedRecord（只 import type，编译后无运行时代码），
+// 这样 mock 世界产出的消息和真实网关落盘的消息结构完全一致，agent 消费端不用适配。
+
+import type { FeedRecord } from '../qq-msg-store/index.js'
+
+/** 投递目标：发到某个群，或私聊某人。 */
+export interface SendTarget {
+  kind: 'group' | 'private'
+  chatId: string
+}
+
+/** 一个会话（群或私聊）的归一化描述，queryContacts 工具的返回单元。 */
+export interface Contact {
+  /** 会话类型。 */
+  kind: 'group' | 'private'
+  /** 会话 id：'group:123' | 'private:789'。 */
+  chatId: string
+  /** 显示名：群名 / 好友昵称。 */
+  name: string
+  /** 对方 QQ 号；群聊为 null。 */
+  uin: string | null
+  /** 群成员数；私聊为 null。 */
+  memberCount: number | null
+  /** master 是否在这个会话里（主人私聊恒为 true）。 */
+  ownerIn: boolean
+}
+
+/** ChatProvider：agent-loop 眼里的 QQ。实现方负责保证各方法的返回形状一致。 */
+export interface ChatProvider {
+  /** 机器人自己的 QQ 号。 */
+  readonly selfUin: string
+  /** master 的 QQ 号（路由「master 私聊必唤醒」用）。 */
+  readonly ownerUin: string
+  /** 发一条文字消息；返回投递结果与消息 id。 */
+  sendMessage(target: SendTarget, text: string): Promise<{ ok: boolean; mid: string | null }>
+  /** 订阅新消息事件；返回退订函数。每条消息回调一次，形状与 feed 落盘记录一致。 */
+  onMessage(handler: (rec: FeedRecord) => void): () => void
+  /** 列出机器人所在且可读的会话（群 + 私聊）。 */
+  listContacts(): Contact[]
+  /** 展开某个群的成员；会话不存在或不是群时返回 null。 */
+  listMembers(chatId: string): Contact[] | null
+  /** 读某个会话最近的消息（按时间升序返回最后 limit 条）。 */
+  readMessages(chatId: string, limit?: number): FeedRecord[]
+}
