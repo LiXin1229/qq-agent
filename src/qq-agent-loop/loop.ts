@@ -1,0 +1,168 @@
+// Luma · agent-loop 的执行循环。
+//
+// 一次唤醒 = 一段多轮对话：模型可以连续调用工具，每轮都把工具结果回灌给模型，
+// 直到模型不再调用工具（或达到最大轮数）。
+// 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
+
+import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
+import type { ChatProvider } from './ports.js'
+import type { EntityStore } from './store.js'
+import { TOOL_SCHEMAS, runTool } from './tools.js'
+import type { AgentEventKind, WakeCause } from './types.js'
+import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
+
+/** 执行循环依赖。 */
+export interface LoopOptions {
+  /** QQ 抽象（发消息 / 读历史）。 */
+  provider: ChatProvider
+  /** 实体仓库（任务 / 订阅 / 账本）。 */
+  store: EntityStore
+  /** 取模型客户端（每次现取，宿主服务可能后注册）。 */
+  llm: () => LlmClient
+  /** 时钟。 */
+  now: () => number
+  /** 这次唤醒是否还有效（面板重置后旧任务会作废）。 */
+  alive: () => boolean
+  /** 记录活动日志。 */
+  log(kind: AgentEventKind, text: string): void
+  /** 单次唤醒最多跑几轮，默认 6。 */
+  maxRounds?: number
+}
+
+/** 默认最大轮数。 */
+const DEFAULT_MAX_ROUNDS = 6
+
+/**
+ * 跑一次唤醒：多轮模型 + 工具，直到模型不再调用工具。
+ * @param options 见 LoopOptions。
+ * @param wake 唤醒来源。
+ * @returns 循环结束时 resolve；模型或工具异常只记录日志，不抛出。
+ */
+export async function runWake(options: LoopOptions, wake: WakeCause): Promise<void> {
+  const { provider, store, now, log } = options
+  const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
+  const system = buildSystemPrompt()
+  /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
+  const messages: AgentMessage[] = [
+    { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now() }) }] },
+  ]
+  /** 当前归属任务：工具没指定 jobId 时用它记账。 */
+  let jobId = initialJobId(store, wake)
+
+  for (let round = 1; round <= maxRounds; round += 1) {
+    if (!options.alive()) return
+    log('round', `第 ${round} 轮`)
+
+    /** 本轮模型回复。 */
+    let reply
+    try {
+      reply = await options.llm().chat({ system, messages, tools: TOOL_SCHEMAS })
+    } catch (error) {
+      log('error', `模型请求失败：${messageOf(error)}`)
+      return
+    }
+    if (!options.alive()) return
+
+    // 没有工具调用：本轮结束
+    if (reply.toolCalls.length === 0) {
+      const text = reply.text.trim()
+      if (text !== '') await handleFinalText(text, wake, provider)
+      log('stop', '没有更多工具调用，本轮结束')
+      return
+    }
+
+    // 把 assistant 的文本 + 工具调用原样记进历史，保证 tool 结果有对应调用
+    /** assistant 内容块。 */
+    const blocks: AgentContentBlock[] = []
+    if (reply.text !== '') blocks.push({ type: 'text', text: reply.text })
+    for (const call of reply.toolCalls) {
+      blocks.push({ type: 'tool-call', id: call.id, name: call.name, arguments: JSON.stringify(call.args) })
+    }
+    messages.push({ role: 'assistant', content: blocks })
+
+    // 逐个执行工具
+    for (const call of reply.toolCalls) {
+      if (!options.alive()) return
+      /** 工具返回。 */
+      let returns: Record<string, unknown>
+      /** 工具归属的任务。 */
+      let owner: string | null = null
+      try {
+        const outcome = await runTool(call.name, call.args, {
+          provider,
+          store,
+          now,
+          jobId,
+          chatId: wake.rec.chatId,
+        })
+        returns = outcome.returns
+        owner = outcome.jobId
+      } catch (error) {
+        returns = { ok: false, error: messageOf(error) }
+      }
+
+      if (owner) {
+        jobId = owner
+        store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
+      }
+      log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${summarize(call.args, returns)}`)
+      messages.push({
+        role: 'tool',
+        toolCallId: call.id,
+        content: [{ type: 'text', text: JSON.stringify(returns) }],
+      })
+    }
+  }
+
+  log('stop', `达到最大轮数 ${maxRounds}，停止`)
+}
+
+/**
+ * 处理模型最后一轮的文字：主人私聊里直接回给主人，其他场景不擅自发言。
+ * @param text 模型输出的文字。
+ * @param wake 唤醒来源。
+ * @param provider QQ 抽象（发消息用）。
+ * @returns 无。
+ */
+async function handleFinalText(text: string, wake: WakeCause, provider: ChatProvider): Promise<void> {
+  // 本轮没有后续工具时，只有主人私聊的纯文字才当作回复发出去
+  if (wake.kind !== 'master') return
+  await provider.sendMessage({ kind: 'private', chatId: `private:${provider.ownerUin}` }, text)
+}
+
+/**
+ * 取这次唤醒的初始归属任务。
+ * @param store 实体仓库。
+ * @param wake 唤醒来源。
+ * @returns 任务 id；没有返回 null。
+ */
+function initialJobId(store: EntityStore, wake: WakeCause): string | null {
+  if (wake.kind === 'subscription') return wake.jobId
+  if (wake.kind === 'judge') {
+    for (const id of wake.subscriptionIds) {
+      const job = store.subscription(id)?.jobId ?? null
+      if (job) return job
+    }
+  }
+  return null
+}
+
+/**
+ * 把错误压成一句话。
+ * @param error 捕获到的异常。
+ * @returns 错误描述。
+ */
+function messageOf(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}
+
+/**
+ * 把一次工具调用压成一行日志。
+ * @param args 调用参数。
+ * @param returns 返回结果。
+ * @returns 一行说明（截断到 200 字）。
+ */
+function summarize(args: Record<string, unknown>, returns: Record<string, unknown>): string {
+  const text = `${JSON.stringify(args)} → ${JSON.stringify(returns)}`
+  return text.length > 200 ? `${text.slice(0, 200)}…` : text
+}

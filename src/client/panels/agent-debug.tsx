@@ -7,8 +7,8 @@
 
 import * as React from 'react'
 
-import { fetchMockChats, fetchMockFeed, resetMockWorld, sendMockMessage } from '../api'
-import type { FeedMessage, MockChat } from '../api'
+import { fetchAgentState, fetchMockChats, fetchMockFeed, resetAgentState, resetMockWorld, sendMockMessage } from '../api'
+import type { AgentEvent, AgentStatePayload, AgentSubscription, FeedMessage, MockChat } from '../api'
 import { Alert } from '../ui'
 
 /** 每次读取的消息条数（与后端默认值一致）。 */
@@ -39,6 +39,44 @@ function kindLabel(chat: MockChat): string {
 }
 
 /**
+ * 把订阅的触发条件压成一行（面板空间有限）。
+ * @param subscription agent 订阅。
+ * @returns 一行说明。
+ */
+function triggerLabel(subscription: AgentSubscription): string {
+  const trigger = subscription.trigger
+  if (trigger.type === 'keyword') {
+    return trigger.keywords.length === 0 ? 'keyword · 任意消息' : `keyword · ${trigger.keywords.join(' / ')}`
+  }
+  if (trigger.type === 'semantic') return `semantic · ${trigger.instruction}`
+  return `reply(mid=${trigger.mid}) · ${trigger.instruction}`
+}
+
+/**
+ * 活动日志类型的中文短标签。
+ * @param kind 事件类型。
+ * @returns 标签文字。
+ */
+function eventLabel(kind: AgentEvent['kind']): string {
+  switch (kind) {
+    case 'message':
+      return '消息'
+    case 'skip':
+      return '跳过'
+    case 'wake':
+      return '唤醒'
+    case 'round':
+      return '轮次'
+    case 'tool':
+      return '工具'
+    case 'error':
+      return '错误'
+    default:
+      return '停止'
+  }
+}
+
+/**
  * 「agent 调试」模块页。
  * @returns 会话列表 + 当前会话的聊天窗 + 发送框。
  */
@@ -63,6 +101,10 @@ export function AgentDebugPanel(): React.ReactElement {
   const [sendError, setSendError] = React.useState('')
   /** 刚点了「重置模拟」，还没等到宿主返回。 */
   const [resetting, setResetting] = React.useState(false)
+  /** agent 现场快照（任务 / 订阅 / 活动日志）；还没回来时是 null。 */
+  const [agent, setAgent] = React.useState<AgentStatePayload | null>(null)
+  /** 读 agent 现场失败的原因。 */
+  const [agentError, setAgentError] = React.useState('')
   /** 消息列表容器，用来跟随滚动到底部。 */
   const listRef = React.useRef<HTMLDivElement | null>(null)
   /** 当前选中的会话：异步结果回来时用来丢弃过期请求。 */
@@ -91,6 +133,28 @@ export function AgentDebugPanel(): React.ReactElement {
     }, 2000)
     return () => window.clearInterval(timer)
   }, [loadChats])
+
+  /**
+   * 拉一次 agent 现场快照（轮询用）。
+   * @returns 无。
+   */
+  const loadAgent = React.useCallback(async (): Promise<void> => {
+    const result = await fetchAgentState()
+    if (!result.ok) {
+      setAgentError(result.message || '读取 agent 状态失败')
+      return
+    }
+    setAgentError('')
+    setAgent(result)
+  }, [])
+
+  React.useEffect(() => {
+    void loadAgent()
+    const timer = window.setInterval(() => {
+      void loadAgent()
+    }, 2000)
+    return () => window.clearInterval(timer)
+  }, [loadAgent])
 
   // 列表回来后保证选中项存在，并同步默认发送身份
   React.useEffect(() => {
@@ -179,19 +243,23 @@ export function AgentDebugPanel(): React.ReactElement {
   }
 
   /**
-   * 点「重置模拟」：确认后清空 mock 世界的全部消息。
+   * 点「重置模拟」：确认后清空 mock 世界的全部消息和 agent 的任务 / 订阅 / 日志。
    * @returns 无。
    */
   const doReset = async (): Promise<void> => {
-    if (!window.confirm('清空模拟世界里的全部消息？不影响的配置和真实消息数据。')) return
+    if (!window.confirm('清空模拟世界里的全部消息和 agent 状态？不影响配置和真实消息数据。')) return
     setResetting(true)
-    const result = await resetMockWorld()
+    const [mockResult, agentResult] = await Promise.all([resetMockWorld(), resetAgentState()])
     setResetting(false)
-    if (!result.ok) {
-      setChatsError(result.message || '重置失败')
+    if (!mockResult.ok) {
+      setChatsError(mockResult.message || '重置模拟失败')
       return
     }
+    if (!agentResult.ok) {
+      setAgentError(agentResult.message || '重置 agent 状态失败')
+    }
     if (selected !== '') await loadMessages(selected)
+    await loadAgent()
   }
 
   return (
@@ -312,6 +380,92 @@ export function AgentDebugPanel(): React.ReactElement {
           </div>
         </div>
       ) : null}
+
+      <div className="luma-card">
+        <div className="luma-card-head">
+          <h2>agent 现场</h2>
+          <span className="luma-inline">
+            <span className="luma-log-count">
+              {agent === null
+                ? '读取中…'
+                : `${agent.busy ? '运行中' : '空闲'} · 队列 ${agent.queue} · 任务 ${agent.jobs.length} · 订阅 ${agent.subscriptions.length}`}
+            </span>
+            <button className="luma-btn" disabled={agent === null} onClick={() => void loadAgent()}>
+              刷新
+            </button>
+          </span>
+        </div>
+        <p className="luma-sub">
+          任务与订阅由 agent 自己维护；活动日志按时间升序，最多保留最近 200 条。
+        </p>
+        {agentError ? <Alert tone="warn">{agentError}</Alert> : null}
+
+        <div className="luma-agent-board">
+          <section className="luma-agent-col">
+            <h3 className="luma-agent-col-title">任务</h3>
+            {agent === null || agent.jobs.length === 0 ? (
+              <p className="luma-hint">（暂无任务）</p>
+            ) : (
+              <ul className="luma-agent-list">
+                {agent.jobs.map((job) => (
+                  <li key={job.id} className="luma-agent-item">
+                    <div className="luma-agent-item-head">
+                      <span className="luma-mono">{job.id}</span>
+                      <span className="luma-msg-tag">{job.state}</span>
+                    </div>
+                    <div className="luma-agent-item-title">{job.name}</div>
+                    {job.abstract ? <div className="luma-agent-item-text">{job.abstract}</div> : null}
+                    <div className="luma-agent-item-meta">工具 {job.toolExecutionResults.length} 次</div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="luma-agent-col">
+            <h3 className="luma-agent-col-title">订阅</h3>
+            {agent === null || agent.subscriptions.length === 0 ? (
+              <p className="luma-hint">（暂无订阅）</p>
+            ) : (
+              <ul className="luma-agent-list">
+                {agent.subscriptions.map((subscription) => (
+                  <li key={subscription.id} className="luma-agent-item">
+                    <div className="luma-agent-item-head">
+                      <span className="luma-mono">{subscription.id}</span>
+                      <span className="luma-msg-tag">{subscription.status}</span>
+                      {subscription.once ? <span className="luma-msg-tag">一次</span> : null}
+                    </div>
+                    <div className="luma-agent-item-title">{subscription.title}</div>
+                    <div className="luma-agent-item-text">{triggerLabel(subscription)}</div>
+                    <div className="luma-agent-item-text">动作：{subscription.triggerAction}</div>
+                    <div className="luma-agent-item-meta">
+                      监听 {subscription.scope.map((scope) => scope.chatId).join('、')} · 已触发{' '}
+                      {subscription.triggeredCount} 次
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+        </div>
+
+        <div className="luma-agent-log">
+          <h3 className="luma-agent-col-title">活动日志</h3>
+          {agent === null || agent.events.length === 0 ? (
+            <p className="luma-hint">（暂无活动）</p>
+          ) : (
+            <ol className="luma-agent-log-list">
+              {agent.events.slice(-80).map((event) => (
+                <li key={event.seq} className="luma-agent-log-line">
+                  <span className="luma-mono luma-agent-log-time">{formatAt(event.at)}</span>
+                  <span className="luma-msg-tag">{eventLabel(event.kind)}</span>
+                  <span className="luma-agent-log-text">{event.text}</span>
+                </li>
+              ))}
+            </ol>
+          )}
+        </div>
+      </div>
     </>
   )
 }

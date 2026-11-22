@@ -452,6 +452,75 @@ export function resetMockWorld(): Promise<{ ok: boolean; message?: string }> {
   return callApi<{ ok: boolean; message?: string }>('/mock/reset', { method: 'POST' })
 }
 
+/** agent 任务状态（与宿主 JobState 对应）。 */
+export type AgentJobState = 'needs_info' | 'running' | 'done' | 'stopped'
+
+/** agent 的任务（与宿主 Job 对应）。 */
+export interface AgentJob {
+  id: string
+  name: string
+  description: string
+  abstract: string
+  state: AgentJobState
+  /** 已执行工具次数（面板只展示条数）。 */
+  toolExecutionResults: { name: string; at: number }[]
+  createdAt: number
+  updatedAt: number
+}
+
+/** agent 的订阅（与宿主 Subscription 对应）。 */
+export interface AgentSubscription {
+  id: string
+  title: string
+  jobId: string | null
+  scope: { kind: 'group' | 'private'; chatId: string; senders: string[] | null }[]
+  trigger:
+    | { type: 'keyword'; keywords: string[] }
+    | { type: 'semantic'; instruction: string }
+    | { type: 'reply'; mid: string; instruction: string }
+  once: boolean
+  triggerAction: string
+  status: 'active' | 'ended'
+  triggeredCount: number
+  lastTriggeredAt: number | null
+  createdAt: number
+}
+
+/** agent 的一条活动日志。 */
+export interface AgentEvent {
+  seq: number
+  at: number
+  kind: 'message' | 'skip' | 'wake' | 'round' | 'tool' | 'error' | 'stop'
+  text: string
+}
+
+/** GET /luma/api/agent/state 的响应。 */
+export interface AgentStatePayload {
+  ok: boolean
+  busy: boolean
+  queue: number
+  jobs: AgentJob[]
+  subscriptions: AgentSubscription[]
+  events: AgentEvent[]
+  message?: string
+}
+
+/**
+ * 读 agent 现场快照（任务 / 订阅 / 活动日志），agent 调试页每 2 秒轮询。
+ * @returns 快照与失败原因。
+ */
+export function fetchAgentState(): Promise<AgentStatePayload> {
+  return callApi<AgentStatePayload>('/agent/state')
+}
+
+/**
+ * 清空 agent 的任务 / 订阅 / 日志（与「重置模拟」一起用）。
+ * @returns 是否成功与失败原因。
+ */
+export function resetAgentState(): Promise<{ ok: boolean; message?: string }> {
+  return callApi<{ ok: boolean; message?: string }>('/agent/reset', { method: 'POST' })
+}
+
 /**
  * 调一次宿主接口；网络或 JSON 出错都包成同一形状，面板只判断 ok。
  * @param path 相对 /luma/api 的路径。

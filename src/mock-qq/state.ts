@@ -7,7 +7,7 @@
 //   1. private:10000 主人私聊            —— master 必定唤醒路径
 //   2. private:20001 同学A 私聊          —— 他人私聊
 //   3. private:20002 同事B 私聊          —— 他人私聊
-//   4. group:30001 测试群（主人在）      —— 群聊 + master 在场
+//   4. group:30001 大肥鱼测试群（主人在） —— 群聊 + master 在场（名字与 S1 例子一致，不含「测试群」全名）
 //   5. group:30002 摸鱼群（主人不在）    —— 群聊 + master 不在场
 
 import type { FeedRecord } from '../qq-msg-store/index.js'
@@ -50,7 +50,7 @@ export const CHATS: ChatDef[] = [
   { chatId: 'private:10000', kind: 'private', name: '主人私聊', actors: ['10000'] },
   { chatId: 'private:20001', kind: 'private', name: '同学A私聊', actors: ['20001'] },
   { chatId: 'private:20002', kind: 'private', name: '同事B私聊', actors: ['20002'] },
-  { chatId: 'group:30001', kind: 'group', name: '测试群（主人在）', actors: ['10000', '20001', '20002'] },
+  { chatId: 'group:30001', kind: 'group', name: '大肥鱼测试群', actors: ['10000', '20001', '20002'] },
   { chatId: 'group:30002', kind: 'group', name: '摸鱼群（主人不在）', actors: ['20001', '30003'] },
 ]
 

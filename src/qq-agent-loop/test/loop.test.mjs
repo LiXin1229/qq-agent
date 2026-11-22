@@ -1,0 +1,340 @@
+// qq-agent-loop 的 S1 回放测试。
+//
+// 用 mock-qq 当 QQ 世界、用脚本化假 LlmClient 当模型，逐条回放 S1.md 的三段：
+//   1. 主人说「测试群里有新消息就告诉我」→ 建 job(needs_info) + ask 提问 + 更新摘要
+//   2. 主人回「是」→ AI 判定 reply 订阅命中 → triggerSubscription → 建 keyword 订阅 → job 转 running
+//   3. 群成员说「明天下午不上课」→ 程序机械命中 keyword 订阅 → 发消息通知主人 → 更新摘要
+//
+// 跑法：node --test src/qq-agent-loop/test/*.test.mjs（源码用 esbuild 打成临时 ESM 后 import）
+
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { test } from 'node:test'
+import { fileURLToPath, pathToFileURL } from 'node:url'
+
+import { buildSync } from 'esbuild'
+
+/**
+ * 把指定的 TS 模块打包成临时 ESM 文件并 import（bundle 后无相对依赖）。
+ * @param {string} relativePath 相对 src/ 的路径（不含扩展名）。
+ * @returns {Promise<Record<string, any>>} 模块导出。
+ */
+async function loadModule(relativePath) {
+  const source = fileURLToPath(new URL(`../../../src/${relativePath}.ts`, import.meta.url))
+  const result = buildSync({
+    entryPoints: [source],
+    bundle: true,
+    format: 'esm',
+    write: false,
+    platform: 'node',
+  })
+  const dir = mkdtempSync(join(tmpdir(), 'qq-agent-loop-test-'))
+  const file = join(dir, 'bundle.mjs')
+  writeFileSync(file, result.outputFiles[0].text, 'utf8')
+  try {
+    return await import(pathToFileURL(file).href)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+}
+
+/** 一次工具调用的捷径。 */
+function call(name, args, id) {
+  return { id: id ?? `call-${name}`, name, args }
+}
+
+/** 一次纯文字回复的捷径。 */
+function say(text) {
+  return { text, toolCalls: [] }
+}
+
+/**
+ * 建一个按脚本回放的假模型；脚本用完还继续调用就抛错。
+ * @param {Array<{text: string, toolCalls: any[]}>} script 回复脚本。
+ * @returns {{ client: any, remaining: () => number }} 客户端与剩余条数。
+ */
+function scriptedLlm(script) {
+  let index = 0
+  return {
+    client: {
+      async chat() {
+        if (index >= script.length) throw new Error(`脚本已用完，第 ${index + 1} 次调用没有回复`)
+        return script[index++]
+      },
+    },
+    remaining: () => script.length - index,
+  }
+}
+
+test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里新消息通知主人', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+
+  let clock = 1_700_000_000_000
+  const mock = createMockQQ(() => clock)
+
+  // 脚本按 S1 的三个唤醒顺序排好：每个唤醒以「没有工具调用」的那一轮收尾。
+  const llm = scriptedLlm([
+    // ── 唤醒 1：主人私聊 ──
+    {
+      text: '',
+      toolCalls: [
+        call(
+          'job',
+          {
+            name: '盯测试群新消息',
+            description: '主人要求：测试群里有新消息就告诉我',
+            state: 'needs_info',
+          },
+          'call-job-1',
+        ),
+      ],
+    },
+    {
+      text: '',
+      toolCalls: [
+        call(
+          'ask',
+          {
+            jobId: 'job-1',
+            target: { kind: 'private', chatId: 'private:10000' },
+            text: '要通知您测试群的所有新消息吗？',
+          },
+          'call-ask-1',
+        ),
+      ],
+    },
+    {
+      text: '',
+      toolCalls: [
+        call('job', { id: 'job-1', abstract: '已向主人确认是否通知全部新消息', state: 'needs_info' }, 'call-job-2'),
+      ],
+    },
+    say('好的，等您确认。'),
+
+    // ── 唤醒 2：主人回「是」（reply 订阅命中） ──
+    { text: '', toolCalls: [call('triggerSubscription', { id: 'sub-1' }, 'call-trigger-1')] },
+    {
+      text: '',
+      toolCalls: [
+        call(
+          'subscription',
+          {
+            title: '测试群任意新消息',
+            jobId: 'job-1',
+            scope: [{ kind: 'group', chatId: 'group:30001', senders: [] }],
+            trigger: { type: 'keyword', keywords: [] },
+            once: false,
+            triggerAction: '把测试群的新消息通知主人',
+          },
+          'call-sub-2',
+        ),
+      ],
+    },
+    {
+      text: '',
+      toolCalls: [call('job', { id: 'job-1', abstract: '已订阅测试群任意消息', state: 'running' }, 'call-job-3')],
+    },
+    say('已经盯上了。'),
+
+    // ── 唤醒 3：群成员发消息（keyword 机械命中） ──
+    {
+      text: '',
+      toolCalls: [
+        call(
+          'sendMessage',
+          { target: { kind: 'private', chatId: 'private:10000' }, text: '测试群有新消息：明天下午不上课' },
+          'call-send-1',
+        ),
+      ],
+    },
+    {
+      text: '',
+      toolCalls: [call('job', { id: 'job-1', abstract: '已通知主人：明天下午不上课' }, 'call-job-4')],
+    },
+    say(''),
+  ])
+
+  const agent = createAgentLoop({
+    provider: mock.provider,
+    llm: () => llm.client,
+    now: () => clock,
+    log: () => {},
+  })
+  mock.setAgent((rec) => agent.handle(rec))
+
+  // ── 第一步：主人说需求 ──
+  clock += 1_000
+  assert.ok(mock.send('private:10000', '10000', '测试群里有新消息就告诉我'))
+  await agent.idle()
+
+  let snapshot = agent.snapshot()
+  assert.equal(snapshot.jobs.length, 1)
+  const job = snapshot.jobs[0]
+  assert.equal(job.id, 'job-1')
+  assert.equal(job.state, 'needs_info')
+  assert.equal(snapshot.subscriptions.length, 1)
+  const replySub = snapshot.subscriptions[0]
+  assert.equal(replySub.id, 'sub-1')
+  assert.equal(replySub.trigger.type, 'reply')
+  assert.equal(replySub.status, 'active')
+  assert.equal(replySub.once, true)
+  // 提问落到了主人私聊（主人原话 + 机器人问题 + 最后一轮兜底回复）
+  let ownerFeed = mock.provider.readMessages('private:10000')
+  assert.equal(ownerFeed.length, 3)
+  assert.equal(ownerFeed[1].uid, '88888')
+  assert.match(ownerFeed[1].text, /要通知您测试群的所有新消息吗/)
+
+  // ── 第二步：主人回「是」 ──
+  clock += 1_000
+  assert.ok(mock.send('private:10000', '10000', '是'))
+  await agent.idle()
+
+  snapshot = agent.snapshot()
+  assert.equal(snapshot.jobs[0].state, 'running')
+  assert.equal(snapshot.subscriptions.length, 2)
+  const ended = snapshot.subscriptions.find((item) => item.id === 'sub-1')
+  assert.equal(ended.status, 'ended')
+  assert.equal(ended.triggeredCount, 1)
+  const keywordSub = snapshot.subscriptions.find((item) => item.id === 'sub-2')
+  assert.equal(keywordSub.status, 'active')
+  assert.equal(keywordSub.trigger.type, 'keyword')
+  assert.deepEqual(keywordSub.trigger.keywords, [])
+  assert.equal(keywordSub.scope[0].chatId, 'group:30001')
+  assert.equal(keywordSub.once, false)
+
+  // ── 第三步：群成员发消息 ──
+  clock += 1_000
+  assert.ok(mock.send('group:30001', '20001', '明天下午不上课'))
+  await agent.idle()
+
+  snapshot = agent.snapshot()
+  const firedSub = snapshot.subscriptions.find((item) => item.id === 'sub-2')
+  assert.equal(firedSub.triggeredCount, 1)
+  assert.equal(firedSub.status, 'active') // 长期订阅，触发后仍保留
+  assert.match(snapshot.jobs[0].abstract, /明天下午不上课/)
+  ownerFeed = mock.provider.readMessages('private:10000')
+  const notice = ownerFeed[ownerFeed.length - 1]
+  assert.equal(notice.uid, '88888')
+  assert.match(notice.text, /明天下午不上课/)
+
+  // 三个唤醒都跑完，脚本刚好用完
+  assert.equal(llm.remaining(), 0)
+  // 活动日志覆盖了三条主线的关键节点
+  const kinds = snapshot.events.map((event) => event.kind)
+  assert.ok(kinds.includes('wake'))
+  assert.ok(kinds.includes('tool'))
+  assert.ok(kinds.includes('stop'))
+})
+
+test('路由：机器人自己发的消息不唤醒；非主人私聊的无关消息也不唤醒', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+
+  const mock = createMockQQ(() => 1_000)
+  const llm = scriptedLlm([])
+  const agent = createAgentLoop({ provider: mock.provider, llm: () => llm.client, now: () => 1_000, log: () => {} })
+  mock.setAgent((rec) => agent.handle(rec))
+
+  // 机器人自己发消息：mock 不回调 agent（与真实网关同口径）
+  await mock.provider.sendMessage({ kind: 'private', chatId: 'private:10000' }, '我是机器人')
+  await agent.idle()
+  assert.equal(agent.snapshot().events.length, 0)
+
+  // 没有订阅时，同学私聊不唤醒
+  mock.send('private:20001', '20001', '在吗')
+  await agent.idle()
+  assert.equal(agent.snapshot().events.length, 1)
+  assert.equal(agent.snapshot().events[0].kind, 'message')
+  assert.equal(agent.snapshot().busy, false)
+})
+
+test('reset：清空任务 / 订阅 / 日志，旧唤醒不影响新状态', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+
+  const mock = createMockQQ(() => 1_000)
+  const llm = scriptedLlm([
+    { text: '', toolCalls: [call('job', { name: '临时任务' }, 'call-job-1')] },
+    say(''),
+  ])
+  const agent = createAgentLoop({ provider: mock.provider, llm: () => llm.client, now: () => 1_000, log: () => {} })
+  mock.setAgent((rec) => agent.handle(rec))
+
+  mock.send('private:10000', '10000', '建个任务')
+  await agent.idle()
+  assert.equal(agent.snapshot().jobs.length, 1)
+
+  agent.reset()
+  const snapshot = agent.snapshot()
+  assert.equal(snapshot.jobs.length, 0)
+  assert.equal(snapshot.subscriptions.length, 0)
+  assert.equal(snapshot.busy, false)
+})
+
+test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错', async () => {
+  const { createHostLlm } = await loadModule('qq-agent-loop/index')
+
+  /** 造一个按脚本吐 chunk 的宿主 llm 服务。 */
+  function hostService(chunks) {
+    return {
+      async *stream() {
+        for (const chunk of chunks) yield chunk
+      },
+    }
+  }
+
+  /** 固定的默认模型选择。 */
+  const model = { currentSelection: () => ({ provider: 'deepseek', model: 'deepseek-chat' }) }
+
+  // 正常：文字增量 + 两段工具调用增量（第二段缺 name 前的 id 由首段给出）
+  let sent
+  const client = createHostLlm({
+    getLlm: () => ({
+      async *stream(options) {
+        sent = options
+        const chunks = [
+          { type: 'block-start' },
+          { type: 'text-delta', index: 0, text: '我先' },
+          { type: 'text-delta', index: 0, text: '看看。' },
+          { type: 'tool-call-delta', index: 0, id: 'call-a', name: 'queryMessages', argumentsDelta: '{"chatId"' },
+          { type: 'tool-call-delta', index: 0, argumentsDelta: ':"group:30001"}' },
+          { type: 'finish', reason: { kind: 'tool-calls' } },
+        ]
+        for (const chunk of chunks) yield chunk
+      },
+    }),
+    getModel: () => model,
+  })
+  const reply = await client.chat({
+    system: 'sys',
+    messages: [
+      { role: 'user', content: [{ type: 'text', text: '看看测试群' }] },
+      { role: 'assistant', content: [{ type: 'tool-call', id: 'call-a', name: 'queryMessages', arguments: '{}' }] },
+      { role: 'tool', toolCallId: 'call-a', content: [{ type: 'text', text: '{"ok":true}' }] },
+    ],
+    tools: [],
+  })
+  assert.equal(reply.text, '我先看看。')
+  assert.equal(reply.toolCalls.length, 1)
+  assert.equal(reply.toolCalls[0].id, 'call-a')
+  assert.equal(reply.toolCalls[0].name, 'queryMessages')
+  assert.deepEqual(reply.toolCalls[0].args, { chatId: 'group:30001' })
+  // 每条消息都必须带 id 与 source（宿主会读 assistant 的 source.replayState）
+  for (const message of sent.messages) {
+    assert.equal(typeof message.id, 'string')
+    assert.ok(message.source)
+  }
+  assert.deepEqual(sent.messages[1].source, { kind: 'model', provider: 'deepseek', model: 'deepseek-chat' })
+  assert.deepEqual(sent.messages[2].source, { kind: 'tool', callId: 'call-a' })
+
+  // 失败：宿主把 finish.reason 给成 { kind, failure }
+  const failing = createHostLlm({
+    getLlm: () =>
+      hostService([{ type: 'finish', reason: { kind: 'error', failure: { code: 'HTTP', message: '网关 502' } } }]),
+    getModel: () => model,
+  })
+  await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
+})

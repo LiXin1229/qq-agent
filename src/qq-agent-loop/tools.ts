@@ -1,0 +1,595 @@
+// Luma · agent-loop 的工具集。
+//
+// 模型只能通过这里的工具改变世界：查会话 / 查消息 / 建任务 / 发消息 / 问主人 /
+// 建订阅 / 触发订阅。每个工具都返回纯 JSON，loop 会把它记进当前 Job 的账本。
+// 参数校验失败不抛异常，统一返回 { ok:false, error }，让模型自己改正。
+
+import type { ChatProvider, Contact, SendTarget } from './ports.js'
+import type { EntityStore } from './store.js'
+import type { ToolSchema } from './llm.js'
+import type { JobState, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
+
+/** 一次工具执行的环境。 */
+export interface ToolRuntime {
+  /** QQ 抽象（发消息 / 查会话 / 读历史）。 */
+  provider: ChatProvider
+  /** 实体仓库（任务 / 订阅）。 */
+  store: EntityStore
+  /** 时钟。 */
+  now: () => number
+  /** 当前唤醒关联的任务；工具没指定 jobId 时用它归账。 */
+  jobId: string | null
+  /** 当前唤醒所在会话；工具参数缺省时兜底。 */
+  chatId: string
+}
+
+/** 一次工具执行的结果。 */
+export interface ToolOutcome {
+  /** 返回给模型的 JSON。 */
+  returns: Record<string, unknown>
+  /** 这次调用归属的 job（null 表示不入账）。 */
+  jobId: string | null
+}
+
+/** 给模型看的工具声明列表。 */
+export const TOOL_SCHEMAS: ToolSchema[] = [
+  {
+    name: 'queryContacts',
+    description:
+      '查询机器人所在的会话（群聊 / 私聊）。传 chatId 时展开该群成员；传 keyword 时按名字或 chatId 过滤。不知道 chatId 时先用它。',
+    parameters: {
+      type: 'object',
+      properties: {
+        chatId: { type: 'string', description: '要展开成员的群会话 id，例如 group:30001' },
+        keyword: { type: 'string', description: '按群名 / 昵称 / chatId 过滤' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'queryMessages',
+    description: '读取某个会话最近的消息。可用于确认上下文或核对订阅条件。',
+    parameters: {
+      type: 'object',
+      properties: {
+        chatId: { type: 'string', description: '会话 id，例如 group:30001 或 private:10000' },
+        limit: { type: 'number', description: '取最近多少条，默认 20，最多 50' },
+        keyword: { type: 'string', description: '只保留包含该关键词的消息' },
+      },
+      required: ['chatId'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'queryJobs',
+    description: '查询任务列表；传 id 时查单个任务（含完整工具执行账本）。',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: '任务 id，例如 job-1' } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'querySubscriptions',
+    description: '查询订阅列表；传 id 时查单个订阅。',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: '订阅 id，例如 sub-1' } },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'job',
+    description:
+      '创建或更新一个长期任务。不传 id 表示新建（返回新 id）；传 id 表示更新摘要 / 状态等字段。凡是需要跨多轮推进的事，都应该建任务。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '要更新的任务 id；新建时不要传' },
+        name: { type: 'string', description: '任务名' },
+        description: { type: 'string', description: '完整需求描述' },
+        abstract: { type: 'string', description: '当前进展摘要，供下一轮快速接上' },
+        state: { type: 'string', enum: ['needs_info', 'running', 'done', 'stopped'], description: '任务状态' },
+      },
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'sendMessage',
+    description: '往指定会话发一条文字消息。不需要回复时不要调用。',
+    parameters: {
+      type: 'object',
+      properties: {
+        target: {
+          type: 'object',
+          description: '发到哪',
+          properties: {
+            kind: { type: 'string', enum: ['group', 'private'] },
+            chatId: { type: 'string', description: '会话 id，例如 private:10000' },
+          },
+          required: ['kind', 'chatId'],
+          additionalProperties: false,
+        },
+        text: { type: 'string', description: '消息内容' },
+      },
+      required: ['target', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'ask',
+    description:
+      '向某人提问并等待回复：发出问题，同时创建一个 reply 订阅，对方回复后自动唤醒并继续推进 job。需要主人确认信息时优先用它。',
+    parameters: {
+      type: 'object',
+      properties: {
+        jobId: { type: 'string', description: '关联任务 id' },
+        target: {
+          type: 'object',
+          description: '问谁',
+          properties: {
+            kind: { type: 'string', enum: ['group', 'private'] },
+            chatId: { type: 'string' },
+          },
+          required: ['kind', 'chatId'],
+          additionalProperties: false,
+        },
+        text: { type: 'string', description: '问题内容' },
+        replyScope: {
+          type: 'object',
+          description: '监听哪里的回复；缺省等于 target',
+          properties: {
+            kind: { type: 'string', enum: ['group', 'private'] },
+            chatId: { type: 'string' },
+            senders: {
+              type: 'array',
+              items: { type: 'string' },
+              description: '只监听这些 QQ 号；不传表示不限制，空数组表示任意人',
+            },
+          },
+          required: ['kind', 'chatId'],
+          additionalProperties: false,
+        },
+      },
+      required: ['jobId', 'target', 'text'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'subscription',
+    description:
+      '创建一个订阅，用于盯住某个会话的后续消息。keyword 由程序机械匹配（keywords 为空表示任意消息）；semantic / reply 由你在收到消息时判断是否命中。',
+    parameters: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: '一句话标题，说明在等什么' },
+        jobId: { type: 'string', description: '关联任务 id；缺省用当前任务' },
+        scope: {
+          type: 'array',
+          description: '监听范围（多个会话取并集）',
+          items: {
+            type: 'object',
+            properties: {
+              kind: { type: 'string', enum: ['group', 'private'] },
+              chatId: { type: 'string' },
+              senders: {
+                type: 'array',
+                items: { type: 'string' },
+                description: '只监听这些 QQ 号；不传表示不限制，空数组表示任意人',
+              },
+            },
+            required: ['kind', 'chatId'],
+            additionalProperties: false,
+          },
+        },
+        trigger: {
+          type: 'object',
+          description: '触发条件',
+          properties: {
+            type: { type: 'string', enum: ['keyword', 'semantic', 'reply'] },
+            keywords: { type: 'array', items: { type: 'string' }, description: 'type=keyword 时使用' },
+            instruction: { type: 'string', description: 'type=semantic/reply 时使用：这条消息是否满足该条件' },
+            mid: { type: 'string', description: 'type=reply 时使用：回复哪条消息' },
+          },
+          required: ['type'],
+          additionalProperties: false,
+        },
+        once: { type: 'boolean', description: '只触发一次？默认 false' },
+        triggerAction: { type: 'string', description: '命中后交给 agent 的下一步指令，例如「通知 master」' },
+      },
+      required: ['title', 'scope', 'trigger', 'triggerAction'],
+      additionalProperties: false,
+    },
+  },
+  {
+    name: 'triggerSubscription',
+    description: '把一个订阅标记为已触发，并取回它的 triggerAction。仅当当前消息确实满足订阅条件时调用。',
+    parameters: {
+      type: 'object',
+      properties: { id: { type: 'string', description: '订阅 id' } },
+      required: ['id'],
+      additionalProperties: false,
+    },
+  },
+]
+
+/**
+ * 执行一个工具。
+ * @param name 工具名（与 TOOL_SCHEMAS 对应）。
+ * @param args 模型给的参数。
+ * @param runtime 执行环境。
+ * @returns 返回给模型的 JSON + 归属任务。
+ */
+export async function runTool(name: string, args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
+  switch (name) {
+    case 'queryContacts':
+      return queryContacts(args, runtime)
+    case 'queryMessages':
+      return queryMessages(args, runtime)
+    case 'queryJobs':
+      return queryJobs(args, runtime)
+    case 'querySubscriptions':
+      return querySubscriptions(args, runtime)
+    case 'job':
+      return upsertJob(args, runtime)
+    case 'sendMessage':
+      return sendMessage(args, runtime)
+    case 'ask':
+      return ask(args, runtime)
+    case 'subscription':
+      return createSubscription(args, runtime)
+    case 'triggerSubscription':
+      return triggerSubscription(args, runtime)
+    default:
+      return fail(`未知工具：${name}`)
+  }
+}
+
+/**
+ * 查会话 / 群成员。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 会话或成员列表。
+ */
+function queryContacts(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const chatId = asText(args.chatId)
+  if (chatId) {
+    const members = runtime.provider.listMembers(chatId)
+    if (!members) return fail(`不是群会话或不存在：${chatId}`)
+    return ok({ chatId, members: members.map(contactView) })
+  }
+  const keyword = asText(args.keyword).toLowerCase()
+  const chats = runtime.provider
+    .listContacts()
+    .filter((contact) => !keyword || contact.name.toLowerCase().includes(keyword) || contact.chatId.toLowerCase().includes(keyword))
+  return ok({ chats: chats.map(contactView) })
+}
+
+/**
+ * 读会话历史。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 消息列表（已脱去内部字段）。
+ */
+function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const chatId = asText(args.chatId)
+  if (!chatId) return fail('chatId 不能为空')
+  const limit = clampNumber(args.limit, 20, 1, 50)
+  const keyword = asText(args.keyword)
+  const records = runtime.provider
+    .readMessages(chatId, limit)
+    .filter((record) => !keyword || record.text.includes(keyword))
+  return ok({
+    chatId,
+    messages: records.map((record) => ({
+      at: record.at,
+      uid: record.uid,
+      nick: record.nick,
+      role: record.role,
+      text: record.recalled ? '（已撤回）' : record.text,
+      atBot: record.atBot,
+    })),
+  })
+}
+
+/**
+ * 查任务。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 任务列表或单个任务。
+ */
+function queryJobs(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const id = asText(args.id)
+  if (id) {
+    const job = runtime.store.job(id)
+    return job ? ok({ job }) : fail(`任务不存在：${id}`)
+  }
+  return ok({ jobs: runtime.store.jobs() })
+}
+
+/**
+ * 查订阅。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 订阅列表或单个订阅。
+ */
+function querySubscriptions(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const id = asText(args.id)
+  if (id) {
+    const subscription = runtime.store.subscription(id)
+    return subscription ? ok({ subscription }) : fail(`订阅不存在：${id}`)
+  }
+  return ok({ subscriptions: runtime.store.subscriptions() })
+}
+
+/**
+ * 新建或更新任务。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 任务 id。
+ */
+function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const id = asText(args.id)
+  const state = asJobState(args.state)
+  if (args.state !== undefined && !state) return fail(`state 只能是 needs_info / running / done / stopped`)
+
+  if (id) {
+    const updated = runtime.store.updateJob(id, {
+      name: asText(args.name) || undefined,
+      description: args.description === undefined ? undefined : asText(args.description),
+      abstract: args.abstract === undefined ? undefined : asText(args.abstract),
+      state: state ?? undefined,
+    })
+    if (!updated) return fail(`任务不存在：${id}`)
+    return { returns: { ok: true, id }, jobId: id }
+  }
+
+  const job = runtime.store.createJob({
+    name: asText(args.name) || undefined,
+    description: args.description === undefined ? undefined : asText(args.description),
+    abstract: args.abstract === undefined ? undefined : asText(args.abstract),
+    state: state ?? undefined,
+  })
+  return { returns: { ok: true, id: job.id }, jobId: job.id }
+}
+
+/**
+ * 发一条消息。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns ok + mid。
+ */
+async function sendMessage(args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
+  const target = asTarget(args.target) ?? { kind: 'private' as const, chatId: runtime.chatId }
+  const text = asText(args.text)
+  if (!text) return fail('text 不能为空')
+  const sent = await runtime.provider.sendMessage(target, text)
+  if (!sent.ok) return fail(`发送失败：${target.chatId} 不存在或不可发`)
+  return { returns: { ok: true, mid: sent.mid }, jobId: runtime.jobId }
+}
+
+/**
+ * 提问 + 建 reply 订阅（一步完成「问 master 并等回复」）。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 订阅 id 与 mid。
+ */
+async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
+  const jobId = asText(args.jobId) || runtime.jobId
+  const target = asTarget(args.target)
+  const question = asText(args.text)
+  if (!jobId) return fail('ask 需要 jobId（先建任务再提问）')
+  if (!target) return fail('target 需要 kind + chatId')
+  if (!question) return fail('text 不能为空')
+
+  const sent = await runtime.provider.sendMessage(target, question)
+  if (!sent.ok || !sent.mid) return fail(`提问发送失败：${target.chatId}`)
+
+  const replyScope = asScope(args.replyScope) ?? { kind: target.kind, chatId: target.chatId, senders: null }
+  const subscription = runtime.store.createSubscription({
+    title: `等待 ${replyScope.chatId} 回复：${question}`,
+    jobId,
+    scope: [replyScope],
+    trigger: {
+      type: 'reply',
+      mid: sent.mid,
+      instruction: `本消息能否回答 “${question}” 这个问题`,
+    },
+    once: true,
+    triggerAction: `继续推进 job:${jobId}`,
+  })
+  return {
+    returns: { ok: true, jobId, subscriptionId: subscription.id, mid: sent.mid },
+    jobId,
+  }
+}
+
+/**
+ * 新建订阅。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 订阅 id。
+ */
+function createSubscription(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const title = asText(args.title)
+  const scope = asScopes(args.scope)
+  const trigger = asTrigger(args.trigger)
+  const triggerAction = asText(args.triggerAction)
+  if (!title) return fail('title 不能为空')
+  if (!scope.length) return fail('scope 至少需要一个会话')
+  if (!trigger) return fail('trigger.type 只能是 keyword / semantic / reply，且参数完整')
+  if (!triggerAction) return fail('triggerAction 不能为空')
+
+  const jobId = asText(args.jobId) || runtime.jobId
+  const subscription = runtime.store.createSubscription({
+    title,
+    jobId,
+    scope,
+    trigger,
+    once: args.once === true,
+    triggerAction,
+  })
+  return { returns: { ok: true, id: subscription.id }, jobId }
+}
+
+/**
+ * 标记订阅已触发。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns triggerAction 与关联任务。
+ */
+function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const id = asText(args.id)
+  if (!id) return fail('id 不能为空')
+  const subscription = runtime.store.subscription(id)
+  if (!subscription) return fail(`订阅不存在：${id}`)
+  if (subscription.status !== 'active') return fail(`订阅已结束：${id}`)
+
+  runtime.store.updateSubscription(id, {
+    triggeredCount: subscription.triggeredCount + 1,
+    lastTriggeredAt: runtime.now(),
+    ...(subscription.once ? { status: 'ended' as const } : {}),
+  })
+  return {
+    returns: { ok: true, triggerAction: subscription.triggerAction, jobId: subscription.jobId },
+    jobId: subscription.jobId ?? runtime.jobId,
+  }
+}
+
+/**
+ * 把会话描述压成给模型看的纯 JSON。
+ * @param contact 会话描述。
+ * @returns 只保留决策需要的字段。
+ */
+function contactView(contact: Contact): Record<string, unknown> {
+  return {
+    kind: contact.kind,
+    chatId: contact.chatId,
+    name: contact.name,
+    uin: contact.uin,
+    memberCount: contact.memberCount,
+    ownerIn: contact.ownerIn,
+  }
+}
+
+/**
+ * 失败结果。
+ * @param error 一句话原因。
+ * @returns { ok:false, error }。
+ */
+function fail(error: string): ToolOutcome {
+  return { returns: { ok: false, error }, jobId: null }
+}
+
+/**
+ * 成功结果。
+ * @param returns 返回字段。
+ * @returns { ok:true, ...returns }。
+ */
+function ok(returns: Record<string, unknown>): ToolOutcome {
+  return { returns: { ok: true, ...returns }, jobId: null }
+}
+
+/**
+ * 读字符串参数。
+ * @param value 原始值。
+ * @returns 去空白后的字符串；非字符串给空串。
+ */
+function asText(value: unknown): string {
+  return typeof value === 'string' ? value.trim() : ''
+}
+
+/**
+ * 读数字参数并夹到区间里。
+ * @param value 原始值。
+ * @param fallback 缺省值。
+ * @param min 下限。
+ * @param max 上限。
+ * @returns 夹好的整数。
+ */
+function clampNumber(value: unknown, fallback: number, min: number, max: number): number {
+  const number = typeof value === 'number' && Number.isFinite(value) ? Math.floor(value) : fallback
+  return Math.min(max, Math.max(min, number))
+}
+
+/**
+ * 读任务状态。
+ * @param value 原始值。
+ * @returns 合法状态；不合法给 null。
+ */
+function asJobState(value: unknown): JobState | null {
+  return value === 'needs_info' || value === 'running' || value === 'done' || value === 'stopped' ? value : null
+}
+
+/**
+ * 读发送目标。
+ * @param value 原始值。
+ * @returns 合法目标；不合法给 null。
+ */
+function asTarget(value: unknown): SendTarget | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  const kind = record.kind
+  const chatId = asText(record.chatId)
+  if ((kind !== 'group' && kind !== 'private') || !chatId) return null
+  return { kind, chatId }
+}
+
+/**
+ * 读监听范围。
+ * @param value 原始值。
+ * @returns 合法范围；不合法给 null。
+ */
+function asScope(value: unknown): WatchScope | null {
+  const target = asTarget(value)
+  if (!target) return null
+  const record = value as Record<string, unknown>
+  const senders = record.senders
+  return {
+    kind: target.kind,
+    chatId: target.chatId,
+    senders: Array.isArray(senders) ? senders.filter((item): item is string => typeof item === 'string') : null,
+  }
+}
+
+/**
+ * 读监听范围数组。
+ * @param value 原始值。
+ * @returns 合法范围列表（跳过不合法项）。
+ */
+function asScopes(value: unknown): WatchScope[] {
+  if (!Array.isArray(value)) return []
+  return value.map(asScope).filter((scope): scope is WatchScope => scope !== null)
+}
+
+/**
+ * 读订阅触发条件。
+ * @param value 原始值。
+ * @returns 合法条件；不合法给 null。
+ */
+function asTrigger(value: unknown): SubscriptionTrigger | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  const type = record.type
+  if (type === 'keyword') {
+    const keywords = Array.isArray(record.keywords)
+      ? record.keywords.filter((item): item is string => typeof item === 'string' && item.trim().length > 0)
+      : []
+    return { type: 'keyword', keywords }
+  }
+  if (type === 'semantic') {
+    const instruction = asText(record.instruction)
+    return instruction ? { type: 'semantic', instruction } : null
+  }
+  if (type === 'reply') {
+    const mid = asText(record.mid)
+    const instruction = asText(record.instruction)
+    return mid && instruction ? { type: 'reply', mid, instruction } : null
+  }
+  return null
+}
+
+/** 订阅触发条件是否需要 AI 判定（reply / semantic）。 */
+export function needsJudgement(subscription: Subscription): boolean {
+  return subscription.trigger.type !== 'keyword'
+}

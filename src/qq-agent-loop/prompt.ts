@@ -1,0 +1,184 @@
+// Luma · agent-loop 的提示词。
+//
+// 每次唤醒都重新拼一份「现场」：会话列表、最近消息、任务、订阅、本条消息、触发来源。
+// 不做跨轮缓存，保证模型看到的状态和仓库里的实体一致（调试时也更容易复现）。
+
+import type { ChatProvider } from './ports.js'
+import type { EntityStore } from './store.js'
+import type { Subscription, WakeCause } from './types.js'
+
+/** 每个会话在提示词里带多少条最近消息。 */
+const MESSAGES_PER_CHAT = 8
+
+/**
+ * 系统提示词：角色 + 工具使用规则。
+ * @returns 固定文案。
+ */
+export function buildSystemPrompt(): string {
+  return [
+    '你是一个 QQ 助手，名字叫 Luma。你替主人处理 QQ 上的消息，既能直接聊天，也能长期跟踪事情。',
+    '',
+    '工作方式：',
+    '- 每一轮都会拿到完整现场（会话列表、最近消息、任务、订阅、本条消息、触发来源），已知信息不用重复查询。',
+    '- 所有动作都通过工具完成；不要编造 chatId，一律使用现场列出的会话 id。',
+    '- 需要跨多轮推进的事情，先用 job 工具建任务；之后用同一个 jobId 更新摘要和状态。',
+    '- 需要某人确认信息时，用 ask 工具（发问题 + 自动建 reply 订阅），不要只发消息傻等。',
+    '- 用户提到的群名/人名，如果会话列表里没有完全同名的会话，先用 ask 向主人确认指的是哪一个，不要靠名字包含关系自行猜测。',
+    '- 关键信息尚未确认的任务，state 用 needs_info；确认清楚并开始推进后再改成 running。',
+    '- 需要盯住后续消息时，用 subscription 工具：关键词条件用 keyword，语义条件用 semantic，等待某条消息的回复用 reply。',
+    '- 当「触发来源」显示某个订阅被命中时，必须执行它的触发动作。',
+    '- 工具返回 triggerAction 时，按它继续推进，直到确实不需要再调用工具。',
+    '- 任务状态含义：needs_info 缺信息、running 推进中、done 完成、stopped 停止。任务有新进展就及时更新 abstract。',
+    '- 普通消息需要回应时才调用 sendMessage；群里没 @ 你的闲聊不要插话。',
+    '- 最后一轮如果你有话要说，且当前是主人私聊，可以直接输出文字（会发给主人）；其他场景请用 sendMessage。',
+    '- 不要输出与工具无关的解释性长文。',
+  ].join('\n')
+}
+
+/**
+ * 拼出本轮的用户消息（现场快照）。
+ * @param input provider / store / 唤醒来源 / 当前时间。
+ * @returns 一段可读的现场描述。
+ */
+export function buildUserPrompt(input: {
+  provider: ChatProvider
+  store: EntityStore
+  wake: WakeCause
+  now: number
+}): string {
+  const { provider, store, wake, now } = input
+  const rec = wake.rec
+  const contacts = provider.listContacts()
+  const lines: string[] = []
+
+  lines.push('# 现在', fmtTime(now), '')
+  lines.push('# 身份', `你是 QQ 助手 Luma（QQ ${provider.selfUin}）。主人 QQ ${provider.ownerUin}。`, '')
+
+  lines.push('# 会话列表')
+  for (const contact of contacts) {
+    const parts = [contact.chatId, contact.kind === 'group' ? '群聊' : '私聊']
+    if (contact.memberCount !== null) parts.push(`${contact.memberCount} 人`)
+    if (contact.ownerIn) parts.push(contact.kind === 'group' ? '主人在群' : '主人')
+    lines.push(`- ${parts.join(' · ')}：${contact.name}`)
+  }
+  lines.push('')
+
+  lines.push('# 最近消息')
+  let renderedChats = 0
+  for (const contact of contacts) {
+    const records = provider.readMessages(contact.chatId, MESSAGES_PER_CHAT)
+    if (records.length === 0) continue
+    renderedChats++
+    lines.push(`## ${contact.chatId} ${contact.name}`)
+    for (const record of records) {
+      const flags = [record.atBot ? '@我' : '', record.recalled ? '已撤回' : ''].filter(Boolean)
+      const suffix = flags.length > 0 ? `（${flags.join('，')}）` : ''
+      lines.push(`[${fmtTime(record.at)}] ${record.nick}(${record.uid}): ${record.text}${suffix}`)
+    }
+  }
+  if (renderedChats === 0) lines.push('（暂无消息）')
+  lines.push('')
+
+  lines.push('# 任务')
+  const jobs = store.jobs()
+  if (jobs.length === 0) lines.push('（暂无任务）')
+  for (const job of jobs) {
+    lines.push(`- ${job.id} [${job.state}] ${job.name}`)
+    if (job.description) lines.push(`  描述：${oneLine(job.description)}`)
+    if (job.abstract) lines.push(`  进展：${oneLine(job.abstract)}`)
+    lines.push(`  已执行工具：${job.toolExecutionResults.length} 次`)
+  }
+  lines.push('')
+
+  lines.push('# 订阅')
+  const subscriptions = store.subscriptions()
+  if (subscriptions.length === 0) lines.push('（暂无订阅）')
+  for (const subscription of subscriptions) {
+    lines.push(`- ${subscription.id} [${subscription.status}] ${subscription.title}`)
+    lines.push(`  监听：${subscription.scope.map(scopeText).join('、')}`)
+    lines.push(`  触发：${triggerText(subscription)}`)
+    lines.push(`  动作：${subscription.triggerAction}（已触发 ${subscription.triggeredCount} 次，${subscription.once ? '一次性' : '长期'}）`)
+  }
+  lines.push('')
+
+  lines.push('# 本条消息')
+  const senderName = rec.uid === provider.ownerUin ? '主人' : rec.nick
+  lines.push(`会话：${rec.chatId}（${rec.kind === 'group' ? '群聊' : '私聊'}）`)
+  lines.push(`发送者：${senderName}（${rec.uid}）`)
+  lines.push(`内容：${rec.text}`)
+  lines.push(`消息 id：${rec.mid}`)
+  if (rec.replyTo) lines.push(`回复的消息 id：${rec.replyTo}`)
+  lines.push(`@我：${rec.atBot ? '是' : '否'}`)
+  lines.push('')
+
+  lines.push('# 触发来源')
+  if (wake.kind === 'master') {
+    lines.push('主人私聊消息（必定唤醒）。')
+    if (wake.subscriptionIds.length > 0) {
+      lines.push(`另外，订阅 ${wake.subscriptionIds.join('、')} 落在这条消息上：如果它满足条件，调用 triggerSubscription 并按其 triggerAction 继续。`)
+    }
+  } else if (wake.kind === 'judge') {
+    lines.push(`存在待判定的订阅：${wake.subscriptionIds.join('、')}。`)
+    lines.push('如果本条消息满足其中某个订阅的条件，调用 triggerSubscription 并按其 triggerAction 继续；否则不要调用任何工具。')
+  } else {
+    lines.push(`订阅 ${wake.subscriptionId} 被命中。`)
+    lines.push(`触发动作：${wake.triggerAction}`)
+    if (wake.jobId) lines.push(`关联任务：${wake.jobId}`)
+    lines.push('请执行触发动作。')
+  }
+
+  return lines.join('\n')
+}
+
+/**
+ * 格式化本地时间：短格式用于消息行，长格式用于「现在」。
+ * @param ts 毫秒时间戳。
+ * @returns yyyy-MM-dd HH:mm。
+ */
+function fmtTime(ts: number): string {
+  const date = new Date(ts)
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/**
+ * 补两位。
+ * @param value 数字。
+ * @returns 两位字符串。
+ */
+function pad(value: number): string {
+  return String(value).padStart(2, '0')
+}
+
+/**
+ * 把多行文本压成一行（任务描述 / 摘要可能带换行）。
+ * @param text 原始文本。
+ * @returns 单行文本。
+ */
+function oneLine(text: string): string {
+  return text.replace(/\s+/g, ' ').trim()
+}
+
+/**
+ * 渲染监听范围。
+ * @param scope 监听范围。
+ * @returns 一行说明。
+ */
+function scopeText(scope: Subscription['scope'][number]): string {
+  if (scope.senders === null) return scope.chatId
+  if (scope.senders.length === 0) return `${scope.chatId}（任意人）`
+  return `${scope.chatId}（仅 ${scope.senders.join('、')}）`
+}
+
+/**
+ * 渲染订阅触发条件。
+ * @param subscription 订阅。
+ * @returns 一行说明。
+ */
+function triggerText(subscription: Subscription): string {
+  const trigger = subscription.trigger
+  if (trigger.type === 'keyword') {
+    return trigger.keywords.length === 0 ? 'keyword：任意消息' : `keyword：${trigger.keywords.join('、')}`
+  }
+  if (trigger.type === 'semantic') return `semantic：${trigger.instruction}`
+  return `reply(mid=${trigger.mid})：${trigger.instruction}`
+}

@@ -1,0 +1,150 @@
+// Luma · qq-agent-loop 唯一对外入口。
+//
+// 把「消息路由 → 串行队列 → 多轮模型 + 工具」装成一个运行时：
+//   const agent = createAgentLoop({ provider, llm: () => createHostLlm(...) })
+//   mock.setAgent((rec) => agent.handle(rec))
+// 面板通过 registerAgentRoutes 读取 snapshot() 观察现场。
+// 目录外部（host.ts / 面板）只允许从本文件导入。
+
+import type { FeedRecord } from '../qq-msg-store/index.js'
+import type { LlmClient } from './llm.js'
+import type { ChatProvider } from './ports.js'
+import { createSerialQueue } from './queue.js'
+import { createRouter } from './router.js'
+import { runWake } from './loop.js'
+import { createStore } from './store.js'
+import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
+
+// 目录外部只从这里导入：运行时工厂 + HTTP 路由 + 关键类型。
+export { registerAgentRoutes } from './routes.js'
+export type { RegisterAgentRoutesOptions } from './routes.js'
+export { createHostLlm } from './llm.js'
+export type { HostLlmService, HostDefaultModel, LlmClient } from './llm.js'
+export type { ChatProvider } from './ports.js'
+export type {
+  AgentEvent,
+  AgentEventKind,
+  AgentSnapshot,
+  Job,
+  JobState,
+  Subscription,
+  SubscriptionTrigger,
+  ToolExecutionResult,
+  WatchScope,
+} from './types.js'
+
+/** 事件日志最多保留多少条（面板只展示最近一段）。 */
+const MAX_EVENTS = 200
+
+/** agent 运行时创建参数。 */
+export interface AgentLoopOptions {
+  /** QQ 抽象（mock 或真实网关）。 */
+  provider: ChatProvider
+  /** 取模型客户端；每次唤醒现取，宿主服务可能后注册。 */
+  llm: () => LlmClient
+  /** 时钟，默认 Date.now。 */
+  now?: () => number
+  /** 额外日志出口（宿主 logger）。 */
+  log?: (line: string) => void
+  /** 单次唤醒最多跑几轮，默认 6。 */
+  maxRounds?: number
+}
+
+/** agent 运行时。 */
+export interface AgentLoop {
+  /** 处理一条刚落库的消息（由 mock / 网关回调）。 */
+  handle(rec: FeedRecord): void
+  /** 当前现场快照（面板轮询用）。 */
+  snapshot(): AgentSnapshot
+  /** 清空任务、订阅与事件（旧唤醒自动作废）。 */
+  reset(): void
+  /** 等当前队列跑空（测试用）。 */
+  idle(): Promise<void>
+}
+
+/**
+ * 建一个 agent 运行时。
+ * @param options 见 AgentLoopOptions。
+ * @returns 运行时实例。
+ */
+export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
+  const now = options.now ?? Date.now
+  const store = createStore(now)
+  const queue = createSerialQueue()
+  /** 最近活动日志。 */
+  let events: AgentEvent[] = []
+  /** 日志序号。 */
+  let seq = 0
+  /** 代次：reset 时 +1，旧唤醒据此自动作废。 */
+  let generation = 0
+
+  /**
+   * 记一条活动日志（同时转给宿主 logger）。
+   * @param kind 事件类型。
+   * @param text 描述。
+   * @returns 无。
+   */
+  function log(kind: AgentEventKind, text: string): void {
+    seq += 1
+    events.push({ seq, at: now(), kind, text })
+    if (events.length > MAX_EVENTS) events = events.slice(events.length - MAX_EVENTS)
+    options.log?.(`[${kind}] ${text}`)
+  }
+
+  /**
+   * 把一次唤醒排进串行队列；reset 之后排队的旧唤醒直接丢弃。
+   * @param wake 唤醒来源。
+   * @returns 无。
+   */
+  function dispatch(wake: WakeCause): void {
+    const gen = generation
+    queue.push(async () => {
+      if (gen !== generation) return
+      try {
+        await runWake(
+          {
+            provider: options.provider,
+            store,
+            llm: options.llm,
+            now,
+            maxRounds: options.maxRounds,
+            alive: () => gen === generation,
+            log,
+          },
+          wake,
+        )
+      } catch (error) {
+        log('error', `agent 运行失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    })
+  }
+
+  const router = createRouter({ provider: options.provider, store, now, dispatch, log })
+
+  return {
+    handle(rec) {
+      router.handle(rec)
+    },
+
+    snapshot() {
+      return {
+        busy: queue.size() > 0,
+        queue: queue.size(),
+        jobs: store.jobs(),
+        subscriptions: store.subscriptions(),
+        events: events.slice(),
+      }
+    },
+
+    reset() {
+      generation += 1
+      store.reset()
+      events = []
+      log('stop', '已重置 agent 状态（任务 / 订阅 / 日志）')
+    },
+
+    idle() {
+      return queue.idle()
+    },
+  }
+}

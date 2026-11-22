@@ -1,0 +1,162 @@
+// Luma · agent-loop 的实体仓库：Job / Subscription 的增删改查。
+//
+// 只做内存态。mock-qq 世界里的一切（含消息）都是内存态，重启即清空，
+// 这样调试面板的行为可预测；接真实网关时再按同一接口换持久化实现。
+
+import type { Job, JobState, Subscription, ToolExecutionResult } from './types.js'
+
+/** 新建 Job 的入参。 */
+export interface CreateJobInput {
+  /** 名字；不传时用「未命名任务」。 */
+  name?: string
+  /** 完整需求描述。 */
+  description?: string
+  /** 当前进展摘要。 */
+  abstract?: string
+  /** 初始状态；默认 needs_info。 */
+  state?: JobState
+}
+
+/** 更新 Job 的入参：只改传进来的字段。 */
+export interface UpdateJobInput {
+  name?: string
+  description?: string
+  abstract?: string
+  state?: JobState
+}
+
+/** 新建 Subscription 的入参。 */
+export interface CreateSubscriptionInput {
+  title: string
+  jobId: string | null
+  scope: Subscription['scope']
+  trigger: Subscription['trigger']
+  once: boolean
+  triggerAction: string
+}
+
+/** 实体仓库：agent-loop 内唯一能改 Job / Subscription 的地方。 */
+export interface EntityStore {
+  /** 全部任务（按创建顺序）。 */
+  jobs(): Job[]
+  /** 按 id 取任务；不存在返回 null。 */
+  job(id: string): Job | null
+  /** 新建任务。 */
+  createJob(input: CreateJobInput): Job
+  /** 更新任务；不存在返回 null。 */
+  updateJob(id: string, patch: UpdateJobInput): Job | null
+  /** 往任务的账本里追加一条工具执行记录；任务不存在时静默忽略。 */
+  addToolResult(jobId: string, result: ToolExecutionResult): void
+  /** 全部订阅（按创建顺序）。 */
+  subscriptions(): Subscription[]
+  /** 按 id 取订阅；不存在返回 null。 */
+  subscription(id: string): Subscription | null
+  /** 新建订阅。 */
+  createSubscription(input: CreateSubscriptionInput): Subscription
+  /** 更新订阅；不存在返回 null。 */
+  updateSubscription(id: string, patch: Partial<Pick<Subscription, 'status' | 'triggeredCount' | 'lastTriggeredAt'>>): Subscription | null
+  /** 清空全部实体（面板「重置模拟」用）。 */
+  reset(): void
+}
+
+/**
+ * 建一个内存态实体仓库。
+ * @param now 时钟（测试可注入假时钟）。
+ * @returns 仓库实例。
+ */
+export function createStore(now: () => number): EntityStore {
+  /** 全部任务，保持创建顺序。 */
+  let jobList: Job[] = []
+  /** 全部订阅，保持创建顺序。 */
+  let subscriptionList: Subscription[] = []
+  /** job 的自增序号。 */
+  let jobSeq = 0
+  /** subscription 的自增序号。 */
+  let subscriptionSeq = 0
+
+  return {
+    jobs() {
+      return jobList
+    },
+
+    job(id) {
+      return jobList.find((job) => job.id === id) ?? null
+    },
+
+    createJob(input) {
+      const at = now()
+      const job: Job = {
+        id: `job-${++jobSeq}`,
+        name: input.name?.trim() || '未命名任务',
+        description: input.description ?? '',
+        abstract: input.abstract ?? '',
+        state: input.state ?? 'needs_info',
+        toolExecutionResults: [],
+        createdAt: at,
+        updatedAt: at,
+      }
+      jobList.push(job)
+      return job
+    },
+
+    updateJob(id, patch) {
+      const job = jobList.find((item) => item.id === id)
+      if (!job) return null
+      if (patch.name !== undefined) job.name = patch.name.trim() || job.name
+      if (patch.description !== undefined) job.description = patch.description
+      if (patch.abstract !== undefined) job.abstract = patch.abstract
+      if (patch.state !== undefined) job.state = patch.state
+      job.updatedAt = now()
+      return job
+    },
+
+    addToolResult(jobId, result) {
+      const job = jobList.find((item) => item.id === jobId)
+      if (!job) return
+      job.toolExecutionResults.push(result)
+      job.updatedAt = now()
+    },
+
+    subscriptions() {
+      return subscriptionList
+    },
+
+    subscription(id) {
+      return subscriptionList.find((item) => item.id === id) ?? null
+    },
+
+    createSubscription(input) {
+      const subscription: Subscription = {
+        id: `sub-${++subscriptionSeq}`,
+        title: input.title,
+        jobId: input.jobId,
+        scope: input.scope,
+        trigger: input.trigger,
+        once: input.once,
+        triggerAction: input.triggerAction,
+        status: 'active',
+        triggeredCount: 0,
+        lastTriggeredAt: null,
+        createdAt: now(),
+      }
+      subscriptionList.push(subscription)
+      return subscription
+    },
+
+    updateSubscription(id, patch) {
+      const subscription = subscriptionList.find((item) => item.id === id)
+      if (!subscription) return null
+      if (patch.status !== undefined) subscription.status = patch.status
+      if (patch.triggeredCount !== undefined) subscription.triggeredCount = patch.triggeredCount
+      if (patch.lastTriggeredAt !== undefined) subscription.lastTriggeredAt = patch.lastTriggeredAt
+      return subscription
+    },
+
+    reset() {
+      jobList = []
+      subscriptionList = []
+      jobSeq = 0
+      subscriptionSeq = 0
+    },
+  }
+}

@@ -1350,3 +1350,97 @@
     grid-column: 1 / -1;
   }
 }
+
+/* agent 现场：任务 / 订阅两栏 + 下方活动日志 */
+.luma-agent-board {
+  display: grid;
+  grid-template-columns: repeat(2, minmax(0, 1fr));
+  gap: 16px;
+  margin-top: 12px;
+}
+
+.luma-agent-col-title {
+  margin: 0 0 8px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xs-13);
+}
+
+.luma-agent-list {
+  display: grid;
+  gap: 8px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+.luma-agent-item {
+  padding: 8px 10px;
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-agent-item-head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+.luma-agent-item-title {
+  margin-top: 4px;
+  font: var(--dsw-font-xxs-strong-12);
+}
+
+.luma-agent-item-text {
+  margin-top: 2px;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-xxs-12);
+  overflow-wrap: anywhere;
+}
+
+.luma-agent-item-meta {
+  margin-top: 4px;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-agent-log {
+  margin-top: 16px;
+}
+
+.luma-agent-log-list {
+  display: grid;
+  gap: 4px;
+  margin: 0;
+  padding: 10px;
+  list-style: none;
+  max-height: 320px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-agent-log-line {
+  display: flex;
+  align-items: baseline;
+  gap: 8px;
+}
+
+.luma-agent-log-time {
+  flex: none;
+  color: var(--dsw-alias-label-tertiary);
+  font: var(--dsw-font-xxs-12);
+}
+
+.luma-agent-log-text {
+  overflow-wrap: anywhere;
+  font: var(--dsw-font-xxs-12);
+}
+
+@media (max-width: 767px) {
+  .luma-agent-board {
+    grid-template-columns: minmax(0, 1fr);
+  }
+}

@@ -17,6 +17,12 @@ import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
 import { createMockQQ, registerMockRoutes } from './mock-qq/index.js'
 import { createEventClient } from './onebot/gateway.js'
+import {
+  createAgentLoop,
+  createHostLlm,
+  registerAgentRoutes,
+} from './qq-agent-loop/index.js'
+import type { HostDefaultModel, HostLlmService } from './qq-agent-loop/index.js'
 import { createFeedRuntime, fetchFriendHistory, fetchGroupHistory } from './qq-msg-store/index.js'
 import type { HostContext } from './types/host-context.js'
 
@@ -74,9 +80,6 @@ export function apply(ctx: HostContext): void {
     })
 
     // mock-qq：agent 调试面板用的模拟 QQ（内存态，不连 SnowLuma、不写 feed）。
-    // agent-loop 接入点：实现 router 后在这里挂
-    //   mock.setAgent((rec) => agentRouter.handle(rec))
-    // 面板上以人类身份发的每条消息都会回调到它。
     const mock = createMockQQ()
     registerMockRoutes({
       webServer,
@@ -84,6 +87,26 @@ export function apply(ctx: HostContext): void {
       prefix: PREFIX,
       mock,
     })
+
+    // agent-loop：面板上以人类身份发的每条消息都会回调到 handle；
+    // 模型走宿主 llm 服务（每次唤醒现取，服务后注册也能用上）。
+    const agent = createAgentLoop({
+      provider: mock.provider,
+      llm: () =>
+        createHostLlm({
+          getLlm: () => ctx.get('llm') as HostLlmService | undefined,
+          getModel: () => ctx.get('agentDefaultModel') as HostDefaultModel | undefined,
+        }),
+      now: () => Date.now(),
+      log: (line) => log.info(line),
+    })
+    registerAgentRoutes({
+      webServer,
+      effect: (install, label) => ctx.effect(install, label),
+      prefix: PREFIX,
+      agent,
+    })
+    mock.setAgent((rec) => agent.handle(rec))
   }
 
   // OneBot 事件接入（分步实现方案第 0 步）：连 SnowLuma 的正向 WS 收全量事件。
