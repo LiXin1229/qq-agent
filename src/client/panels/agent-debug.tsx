@@ -8,7 +8,7 @@
 import * as React from 'react'
 
 import { fetchAgentState, fetchMockChats, fetchMockFeed, resetAgentState, resetMockWorld, sendMockMessage } from '../api'
-import type { AgentEvent, AgentStatePayload, AgentSubscription, FeedMessage, MockChat } from '../api'
+import type { AgentEvent, AgentScheduler, AgentStatePayload, AgentSubscription, FeedMessage, MockChat } from '../api'
 import { Alert } from '../ui'
 
 /** 每次读取的消息条数（与后端默认值一致）。 */
@@ -26,6 +26,27 @@ function formatAt(t: number): string {
   const date = new Date(t)
   const pad = (n: number): string => String(n).padStart(2, '0')
   return `${pad(date.getHours())}:${pad(date.getMinutes())}:${pad(date.getSeconds())}`
+}
+
+/**
+ * 把毫秒时间戳格式化成 yyyy-MM-dd HH:mm（定时时间用）。
+ * @param t 毫秒时间戳。
+ * @returns 日期与时间。
+ */
+function formatDateTime(t: number): string {
+  const date = new Date(t)
+  const pad = (n: number): string => String(n).padStart(2, '0')
+  return `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())} ${pad(date.getHours())}:${pad(date.getMinutes())}`
+}
+
+/**
+ * 定时触发条件的一行描述。
+ * @param scheduler 定时。
+ * @returns 一次性时间点或 cron 表达式。
+ */
+function schedulerTriggerLabel(scheduler: AgentScheduler): string {
+  if (scheduler.trigger.type === 'once') return `一次性 ${formatDateTime(scheduler.trigger.at)}`
+  return `cron ${scheduler.trigger.expression}（${scheduler.trigger.timezone}）`
 }
 
 /**
@@ -388,7 +409,7 @@ export function AgentDebugPanel(): React.ReactElement {
             <span className="luma-log-count">
               {agent === null
                 ? '读取中…'
-                : `${agent.busy ? '运行中' : '空闲'} · 队列 ${agent.queue} · 任务 ${agent.jobs.length} · 订阅 ${agent.subscriptions.length}`}
+                : `${agent.busy ? '运行中' : '空闲'} · 队列 ${agent.queue} · 任务 ${agent.jobs.length} · 订阅 ${agent.subscriptions.length} · 定时 ${agent.schedulers.length}`}
             </span>
             <button className="luma-btn" disabled={agent === null} onClick={() => void loadAgent()}>
               刷新
@@ -396,7 +417,7 @@ export function AgentDebugPanel(): React.ReactElement {
           </span>
         </div>
         <p className="luma-sub">
-          任务与订阅由 agent 自己维护；活动日志按时间升序，最多保留最近 200 条。
+          任务、订阅与定时由 agent 自己维护；活动日志按时间升序，最多保留最近 200 条。
         </p>
         {agentError ? <Alert tone="warn">{agentError}</Alert> : null}
 
@@ -441,6 +462,31 @@ export function AgentDebugPanel(): React.ReactElement {
                     <div className="luma-agent-item-meta">
                       监听 {subscription.scope.map((scope) => scope.chatId).join('、')} · 已触发{' '}
                       {subscription.triggeredCount} 次
+                    </div>
+                  </li>
+                ))}
+              </ul>
+            )}
+          </section>
+
+          <section className="luma-agent-col">
+            <h3 className="luma-agent-col-title">定时</h3>
+            {agent === null || agent.schedulers.length === 0 ? (
+              <p className="luma-hint">（暂无定时）</p>
+            ) : (
+              <ul className="luma-agent-list">
+                {agent.schedulers.map((scheduler) => (
+                  <li key={scheduler.id} className="luma-agent-item">
+                    <div className="luma-agent-item-head">
+                      <span className="luma-mono">{scheduler.id}</span>
+                      <span className="luma-msg-tag">{scheduler.status}</span>
+                    </div>
+                    <div className="luma-agent-item-title">{scheduler.title}</div>
+                    <div className="luma-agent-item-text">{schedulerTriggerLabel(scheduler)}</div>
+                    <div className="luma-agent-item-text">动作：{scheduler.triggerAction}</div>
+                    <div className="luma-agent-item-meta">
+                      {scheduler.nextRunAt === null ? '无下次' : `下次 ${formatDateTime(scheduler.nextRunAt)}`} · 已触发{' '}
+                      {scheduler.runCount} 次
                     </div>
                   </li>
                 ))}

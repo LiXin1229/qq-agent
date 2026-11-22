@@ -1,9 +1,9 @@
-// Luma · agent-loop 的实体仓库：Job / Subscription 的增删改查。
+// Luma · agent-loop 的实体仓库：Job / Subscription / Scheduler 的增删改查。
 //
 // 只做内存态。mock-qq 世界里的一切（含消息）都是内存态，重启即清空，
 // 这样调试面板的行为可预测；接真实网关时再按同一接口换持久化实现。
 
-import type { Job, JobState, Subscription, ToolExecutionResult } from './types.js'
+import type { Job, JobState, Scheduler, Subscription, ToolExecutionResult } from './types.js'
 
 /** 新建 Job 的入参。 */
 export interface CreateJobInput {
@@ -35,7 +35,24 @@ export interface CreateSubscriptionInput {
   triggerAction: string
 }
 
-/** 实体仓库：agent-loop 内唯一能改 Job / Subscription 的地方。 */
+/** 新建 Scheduler 的入参（nextRunAt 由调用方算好）。 */
+export interface CreateSchedulerInput {
+  title: string
+  jobId: string | null
+  trigger: Scheduler['trigger']
+  triggerAction: string
+  nextRunAt: number | null
+}
+
+/** 更新 Scheduler 的入参：只改传进来的字段。 */
+export interface UpdateSchedulerInput {
+  status?: Scheduler['status']
+  nextRunAt?: number | null
+  lastRunAt?: number | null
+  runCount?: number
+}
+
+/** 实体仓库：agent-loop 内唯一能改 Job / Subscription / Scheduler 的地方。 */
 export interface EntityStore {
   /** 全部任务（按创建顺序）。 */
   jobs(): Job[]
@@ -55,6 +72,14 @@ export interface EntityStore {
   createSubscription(input: CreateSubscriptionInput): Subscription
   /** 更新订阅；不存在返回 null。 */
   updateSubscription(id: string, patch: Partial<Pick<Subscription, 'status' | 'triggeredCount' | 'lastTriggeredAt'>>): Subscription | null
+  /** 全部定时（按创建顺序）。 */
+  schedulers(): Scheduler[]
+  /** 按 id 取定时；不存在返回 null。 */
+  scheduler(id: string): Scheduler | null
+  /** 新建定时。 */
+  createScheduler(input: CreateSchedulerInput): Scheduler
+  /** 更新定时；不存在返回 null。 */
+  updateScheduler(id: string, patch: UpdateSchedulerInput): Scheduler | null
   /** 清空全部实体（面板「重置模拟」用）。 */
   reset(): void
 }
@@ -69,10 +94,14 @@ export function createStore(now: () => number): EntityStore {
   let jobList: Job[] = []
   /** 全部订阅，保持创建顺序。 */
   let subscriptionList: Subscription[] = []
+  /** 全部定时，保持创建顺序。 */
+  let schedulerList: Scheduler[] = []
   /** job 的自增序号。 */
   let jobSeq = 0
   /** subscription 的自增序号。 */
   let subscriptionSeq = 0
+  /** scheduler 的自增序号。 */
+  let schedulerSeq = 0
 
   return {
     jobs() {
@@ -152,11 +181,48 @@ export function createStore(now: () => number): EntityStore {
       return subscription
     },
 
+    schedulers() {
+      return schedulerList
+    },
+
+    scheduler(id) {
+      return schedulerList.find((item) => item.id === id) ?? null
+    },
+
+    createScheduler(input) {
+      const scheduler: Scheduler = {
+        id: `sch-${++schedulerSeq}`,
+        title: input.title,
+        jobId: input.jobId,
+        trigger: input.trigger,
+        triggerAction: input.triggerAction,
+        status: 'active',
+        nextRunAt: input.nextRunAt,
+        lastRunAt: null,
+        runCount: 0,
+        createdAt: now(),
+      }
+      schedulerList.push(scheduler)
+      return scheduler
+    },
+
+    updateScheduler(id, patch) {
+      const scheduler = schedulerList.find((item) => item.id === id)
+      if (!scheduler) return null
+      if (patch.status !== undefined) scheduler.status = patch.status
+      if (patch.nextRunAt !== undefined) scheduler.nextRunAt = patch.nextRunAt
+      if (patch.lastRunAt !== undefined) scheduler.lastRunAt = patch.lastRunAt
+      if (patch.runCount !== undefined) scheduler.runCount = patch.runCount
+      return scheduler
+    },
+
     reset() {
       jobList = []
       subscriptionList = []
+      schedulerList = []
       jobSeq = 0
       subscriptionSeq = 0
+      schedulerSeq = 0
     },
   }
 }

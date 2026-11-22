@@ -486,6 +486,21 @@ export interface AgentSubscription {
   createdAt: number
 }
 
+/** agent 的定时（与宿主 Scheduler 对应）。 */
+export interface AgentScheduler {
+  id: string
+  title: string
+  jobId: string | null
+  trigger: { type: 'once'; at: number } | { type: 'cron'; expression: string; timezone: string }
+  triggerAction: string
+  status: 'active' | 'ended'
+  /** 程序维护的下一次触发时间；已结束为 null。 */
+  nextRunAt: number | null
+  lastRunAt: number | null
+  runCount: number
+  createdAt: number
+}
+
 /** agent 的一条活动日志。 */
 export interface AgentEvent {
   seq: number
@@ -501,6 +516,7 @@ export interface AgentStatePayload {
   queue: number
   jobs: AgentJob[]
   subscriptions: AgentSubscription[]
+  schedulers: AgentScheduler[]
   events: AgentEvent[]
   message?: string
 }

@@ -3,8 +3,8 @@
 // 三层实体沿用 markdown/qq-agent-loop/方案.md：
 //   - Job：一件需要长期推进的事，带 toolExecutionResults 作为「做过什么」的账本；
 //   - Subscription：盯消息，命中后把 triggerAction 交给 agent 继续推进；
+//   - Scheduler：盯时钟，到点后把 triggerAction 交给 agent 继续推进；
 //   - 唤醒来源（WakeCause）：每次跑 loop 都能回答「为什么被叫醒」。
-// Scheduler 尚未实现（S1 场景用不到），有需要时再按同一模式补。
 
 import type { FeedRecord } from '../qq-msg-store/index.js'
 
@@ -85,6 +85,36 @@ export interface Subscription {
   createdAt: number
 }
 
+/** 定时触发条件：一次性时间点 / cron 周期。 */
+export type SchedulerTrigger =
+  /** 一次性：在 at 这个毫秒时间点唤醒（触发后自动 ended）。 */
+  | { type: 'once'; at: number }
+  /** 周期：按 5 段 cron 表达式唤醒（分 时 日 月 周，默认按 Asia/Shanghai）。 */
+  | { type: 'cron'; expression: string; timezone: string }
+
+/** 一条定时：盯时钟 → 到点后把 triggerAction 交给 agent。 */
+export interface Scheduler {
+  /** 定时 id，形如 sch-1。 */
+  id: string
+  /** 一句话标题，进入上下文让 AI 一眼看懂在等什么。 */
+  title: string
+  /** 关联任务；没有关联时为 null。 */
+  jobId: string | null
+  /** 触发条件。 */
+  trigger: SchedulerTrigger
+  /** 到点后交给 agent 的下一步指令。 */
+  triggerAction: string
+  /** 定时状态。 */
+  status: 'active' | 'ended'
+  /** 程序维护的下一次触发时间（ms）；已结束为 null。 */
+  nextRunAt: number | null
+  /** 最近一次触发时间（ms）；从未触发为 null。 */
+  lastRunAt: number | null
+  /** 已触发次数。 */
+  runCount: number
+  createdAt: number
+}
+
 /** 一次唤醒的来源。 */
 export type WakeCause =
   /** 主人私聊消息：必定唤醒；同一条消息若落在订阅的监听范围里，AI 还要顺手判定。 */
@@ -96,6 +126,13 @@ export type WakeCause =
       kind: 'subscription'
       rec: FeedRecord
       subscriptionId: string
+      jobId: string | null
+      triggerAction: string
+    }
+  /** Scheduler 到点：不带消息，只带 triggerAction 直接推进。 */
+  | {
+      kind: 'scheduler'
+      schedulerId: string
       jobId: string | null
       triggerAction: string
     }
@@ -125,6 +162,8 @@ export interface AgentSnapshot {
   jobs: Job[]
   /** 当前全部订阅。 */
   subscriptions: Subscription[]
+  /** 当前全部定时。 */
+  schedulers: Scheduler[]
   /** 最近的活动日志（最多 200 条，按时间升序）。 */
   events: AgentEvent[]
 }

@@ -6,6 +6,7 @@
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { Subscription, WakeCause } from './types.js'
+import { DEFAULT_TIMEZONE, formatZoned } from './cron.js'
 
 /** 每个会话在提示词里带多少条最近消息。 */
 const MESSAGES_PER_CHAT = 8
@@ -19,13 +20,15 @@ export function buildSystemPrompt(): string {
     '你是一个 QQ 助手，名字叫 Luma。你替主人处理 QQ 上的消息，既能直接聊天，也能长期跟踪事情。',
     '',
     '工作方式：',
-    '- 每一轮都会拿到完整现场（会话列表、最近消息、任务、订阅、本条消息、触发来源），已知信息不用重复查询。',
+    '- 每一轮都会拿到完整现场（会话列表、最近消息、任务、订阅、定时、本条消息、触发来源），已知信息不用重复查询。',
     '- 所有动作都通过工具完成；不要编造 chatId，一律使用现场列出的会话 id。',
     '- 需要跨多轮推进的事情，先用 job 工具建任务；之后用同一个 jobId 更新摘要和状态。',
     '- 需要某人确认信息时，用 ask 工具（发问题 + 自动建 reply 订阅），不要只发消息傻等。',
     '- 用户提到的群名/人名，如果会话列表里没有完全同名的会话，先用 ask 向主人确认指的是哪一个，不要靠名字包含关系自行猜测。',
     '- 关键信息尚未确认的任务，state 用 needs_info；确认清楚并开始推进后再改成 running。',
     '- 需要盯住后续消息时，用 subscription 工具：关键词条件用 keyword，语义条件用 semantic，等待某条消息的回复用 reply。',
+    '- 需要在未来某个时间点或按周期自动唤醒自己（提醒、定时检查）时，用 scheduler 工具：一次性用 once（at 为毫秒时间戳），周期用 cron（5 段表达式，按 Asia/Shanghai）。',
+    '- 用 scheduler 后要核对返回的 nextRunAtLocal 是否等于主人要求的时间；不一致就取消后重建。',
     '- 当「触发来源」显示某个订阅被命中时，必须执行它的触发动作。',
     '- 工具返回 triggerAction 时，按它继续推进，直到确实不需要再调用工具。',
     '- 任务状态含义：needs_info 缺信息、running 推进中、done 完成、stopped 停止。任务有新进展就及时更新 abstract。',
@@ -48,7 +51,8 @@ export function buildUserPrompt(input: {
   now: number
 }): string {
   const { provider, store, wake, now } = input
-  const rec = wake.rec
+  // 定时唤醒没有「本条消息」，其余唤醒都带消息
+  const rec = wake.kind === 'scheduler' ? null : wake.rec
   const contacts = provider.listContacts()
   const lines: string[] = []
 
@@ -102,15 +106,35 @@ export function buildUserPrompt(input: {
   }
   lines.push('')
 
-  lines.push('# 本条消息')
-  const senderName = rec.uid === provider.ownerUin ? '主人' : rec.nick
-  lines.push(`会话：${rec.chatId}（${rec.kind === 'group' ? '群聊' : '私聊'}）`)
-  lines.push(`发送者：${senderName}（${rec.uid}）`)
-  lines.push(`内容：${rec.text}`)
-  lines.push(`消息 id：${rec.mid}`)
-  if (rec.replyTo) lines.push(`回复的消息 id：${rec.replyTo}`)
-  lines.push(`@我：${rec.atBot ? '是' : '否'}`)
+  lines.push('# 定时')
+  const schedulers = store.schedulers()
+  if (schedulers.length === 0) lines.push('（暂无定时）')
+  for (const scheduler of schedulers) {
+    lines.push(`- ${scheduler.id} [${scheduler.status}] ${scheduler.title}`)
+    if (scheduler.trigger.type === 'once') {
+      lines.push(`  触发：一次性 ${formatZoned(scheduler.trigger.at, DEFAULT_TIMEZONE)}`)
+    } else {
+      lines.push(`  触发：cron ${scheduler.trigger.expression}（${scheduler.trigger.timezone}）`)
+    }
+    if (scheduler.nextRunAt !== null) {
+      const timezone = scheduler.trigger.type === 'cron' ? scheduler.trigger.timezone : DEFAULT_TIMEZONE
+      lines.push(`  下次：${formatZoned(scheduler.nextRunAt, timezone)}`)
+    }
+    lines.push(`  动作：${scheduler.triggerAction}（已触发 ${scheduler.runCount} 次）`)
+  }
   lines.push('')
+
+  if (rec) {
+    lines.push('# 本条消息')
+    const senderName = rec.uid === provider.ownerUin ? '主人' : rec.nick
+    lines.push(`会话：${rec.chatId}（${rec.kind === 'group' ? '群聊' : '私聊'}）`)
+    lines.push(`发送者：${senderName}（${rec.uid}）`)
+    lines.push(`内容：${rec.text}`)
+    lines.push(`消息 id：${rec.mid}`)
+    if (rec.replyTo) lines.push(`回复的消息 id：${rec.replyTo}`)
+    lines.push(`@我：${rec.atBot ? '是' : '否'}`)
+    lines.push('')
+  }
 
   lines.push('# 触发来源')
   if (wake.kind === 'master') {
@@ -121,6 +145,11 @@ export function buildUserPrompt(input: {
   } else if (wake.kind === 'judge') {
     lines.push(`存在待判定的订阅：${wake.subscriptionIds.join('、')}。`)
     lines.push('如果本条消息满足其中某个订阅的条件，调用 triggerSubscription 并按其 triggerAction 继续；否则不要调用任何工具。')
+  } else if (wake.kind === 'scheduler') {
+    lines.push(`定时 ${wake.schedulerId} 到点。`)
+    lines.push(`触发动作：${wake.triggerAction}`)
+    if (wake.jobId) lines.push(`关联任务：${wake.jobId}`)
+    lines.push('请执行触发动作。')
   } else {
     lines.push(`订阅 ${wake.subscriptionId} 被命中。`)
     lines.push(`触发动作：${wake.triggerAction}`)

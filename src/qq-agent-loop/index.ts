@@ -11,6 +11,7 @@ import type { LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import { createSerialQueue } from './queue.js'
 import { createRouter } from './router.js'
+import { createSchedulerRunner } from './scheduler.js'
 import { runWake } from './loop.js'
 import { createStore } from './store.js'
 import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
@@ -27,6 +28,8 @@ export type {
   AgentSnapshot,
   Job,
   JobState,
+  Scheduler,
+  SchedulerTrigger,
   Subscription,
   SubscriptionTrigger,
   ToolExecutionResult,
@@ -58,6 +61,8 @@ export interface AgentLoop {
   snapshot(): AgentSnapshot
   /** 清空任务、订阅与事件（旧唤醒自动作废）。 */
   reset(): void
+  /** 立即检查一次到期定时（测试用；正常由内部计时器驱动）。 */
+  tickSchedulers(): void
   /** 等当前队列跑空（测试用）。 */
   idle(): Promise<void>
 }
@@ -115,11 +120,16 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         )
       } catch (error) {
         log('error', `agent 运行失败：${error instanceof Error ? error.message : String(error)}`)
+      } finally {
+        // 唤醒里的工具可能新建 / 取消 / 改了定时，唤醒结束后重新上弦（否则新定时永远等不到 tick）
+        if (gen === generation) schedulerRunner.refresh()
       }
     })
   }
 
   const router = createRouter({ provider: options.provider, store, now, dispatch, log })
+  const schedulerRunner = createSchedulerRunner({ store, now, dispatch, log })
+  schedulerRunner.start()
 
   return {
     handle(rec) {
@@ -132,15 +142,22 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         queue: queue.size(),
         jobs: store.jobs(),
         subscriptions: store.subscriptions(),
+        schedulers: store.schedulers(),
         events: events.slice(),
       }
     },
 
     reset() {
       generation += 1
+      schedulerRunner.stop()
       store.reset()
       events = []
-      log('stop', '已重置 agent 状态（任务 / 订阅 / 日志）')
+      schedulerRunner.start()
+      log('stop', '已重置 agent 状态（任务 / 订阅 / 定时 / 日志）')
+    },
+
+    tickSchedulers() {
+      schedulerRunner.tick()
     },
 
     idle() {

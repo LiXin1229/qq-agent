@@ -1,13 +1,14 @@
 // Luma · agent-loop 的工具集。
 //
 // 模型只能通过这里的工具改变世界：查会话 / 查消息 / 建任务 / 发消息 / 问主人 /
-// 建订阅 / 触发订阅。每个工具都返回纯 JSON，loop 会把它记进当前 Job 的账本。
+// 建订阅 / 触发订阅 / 建定时。每个工具都返回纯 JSON，loop 会把它记进当前 Job 的账本。
 // 参数校验失败不抛异常，统一返回 { ok:false, error }，让模型自己改正。
 
 import type { ChatProvider, Contact, SendTarget } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { ToolSchema } from './llm.js'
-import type { JobState, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
+import type { JobState, Scheduler, SchedulerTrigger, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
+import { DEFAULT_TIMEZONE, formatZoned, isValidTimeZone, nextCronRun, parseCron } from './cron.js'
 
 /** 一次工具执行的环境。 */
 export interface ToolRuntime {
@@ -211,6 +212,34 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       additionalProperties: false,
     },
   },
+  {
+    name: 'scheduler',
+    description:
+      '创建 / 查询 / 取消定时唤醒。不传 id 表示新建；传 id 表示查询，传 id + status=ended 表示取消。once 用绝对毫秒时间戳；cron 用 5 段表达式（分 时 日 月 周），按 Asia/Shanghai。返回值里的 nextRunAt / nextRunAtLocal 用于核对时间是否换算正确。',
+    parameters: {
+      type: 'object',
+      properties: {
+        id: { type: 'string', description: '要查询 / 取消的定时 id；新建时不要传' },
+        status: { type: 'string', enum: ['ended'], description: '传 ended 表示取消该定时' },
+        title: { type: 'string', description: '一句话标题，说明这个定时在等什么' },
+        jobId: { type: 'string', description: '关联任务 id；缺省用当前任务' },
+        trigger: {
+          type: 'object',
+          description: '触发条件',
+          properties: {
+            type: { type: 'string', enum: ['once', 'cron'] },
+            at: { type: 'number', description: 'type=once：触发时间（毫秒时间戳，必须在未来）' },
+            expression: { type: 'string', description: 'type=cron：5 段表达式，例如 "0 9 * * 1-5"' },
+            timezone: { type: 'string', description: 'type=cron：IANA 时区，缺省 Asia/Shanghai' },
+          },
+          required: ['type'],
+          additionalProperties: false,
+        },
+        triggerAction: { type: 'string', description: '到点后交给 agent 的下一步指令，例如「提醒 master」' },
+      },
+      additionalProperties: false,
+    },
+  },
 ]
 
 /**
@@ -240,6 +269,8 @@ export async function runTool(name: string, args: Record<string, unknown>, runti
       return createSubscription(args, runtime)
     case 'triggerSubscription':
       return triggerSubscription(args, runtime)
+    case 'scheduler':
+      return upsertScheduler(args, runtime)
     default:
       return fail(`未知工具：${name}`)
   }
@@ -454,6 +485,85 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
     returns: { ok: true, triggerAction: subscription.triggerAction, jobId: subscription.jobId },
     jobId: subscription.jobId ?? runtime.jobId,
   }
+}
+
+/**
+ * 新建 / 查询 / 取消定时。
+ * @param args 见 TOOL_SCHEMAS。
+ * @param runtime 执行环境。
+ * @returns 定时 id、下一次触发时间，或定时详情。
+ */
+function upsertScheduler(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const id = asText(args.id)
+  if (id) {
+    const existing = runtime.store.scheduler(id)
+    if (!existing) return fail(`定时不存在：${id}`)
+    if (args.status === 'ended') {
+      runtime.store.updateScheduler(id, { status: 'ended', nextRunAt: null })
+      return { returns: { ok: true, id, status: 'ended' }, jobId: existing.jobId ?? runtime.jobId }
+    }
+    return { returns: { ok: true, scheduler: schedulerView(existing) }, jobId: existing.jobId ?? runtime.jobId }
+  }
+
+  const title = asText(args.title)
+  const triggerAction = asText(args.triggerAction)
+  if (!title) return fail('title 不能为空')
+  if (!triggerAction) return fail('triggerAction 不能为空')
+  const trigger = asSchedulerTrigger(args.trigger, runtime.now())
+  if (!trigger) {
+    return fail('trigger 需要 type=once（at 为未来毫秒时间戳）或 type=cron（合法 5 段表达式 + 有效时区）')
+  }
+
+  const nextRunAt = trigger.type === 'once' ? trigger.at : nextCronRun(trigger.expression, runtime.now(), trigger.timezone)
+  if (nextRunAt === null) return fail('cron 表达式在 5 年内没有下一次触发时间')
+
+  const jobId = asText(args.jobId) || runtime.jobId
+  const scheduler = runtime.store.createScheduler({ title, jobId, trigger, triggerAction, nextRunAt })
+  return {
+    returns: {
+      ok: true,
+      id: scheduler.id,
+      nextRunAt,
+      nextRunAtLocal: formatZoned(nextRunAt, trigger.type === 'cron' ? trigger.timezone : DEFAULT_TIMEZONE),
+    },
+    jobId,
+  }
+}
+
+/**
+ * 把定时压成给模型看的纯 JSON。
+ * @param scheduler 定时实体。
+ * @returns 含可读时间字段的视图。
+ */
+function schedulerView(scheduler: Scheduler): Record<string, unknown> {
+  const timezone = scheduler.trigger.type === 'cron' ? scheduler.trigger.timezone : DEFAULT_TIMEZONE
+  return {
+    ...scheduler,
+    nextRunAtLocal: scheduler.nextRunAt === null ? null : formatZoned(scheduler.nextRunAt, timezone),
+  }
+}
+
+/**
+ * 读取定时触发条件。
+ * @param value 原始值。
+ * @param now 当前时间戳（once 必须严格晚于它）。
+ * @returns 合法触发条件；不合法给 null。
+ */
+function asSchedulerTrigger(value: unknown, now: number): SchedulerTrigger | null {
+  if (!value || typeof value !== 'object') return null
+  const record = value as Record<string, unknown>
+  if (record.type === 'once') {
+    const at = typeof record.at === 'number' && Number.isFinite(record.at) ? Math.floor(record.at) : NaN
+    if (!Number.isFinite(at) || at <= now) return null
+    return { type: 'once', at }
+  }
+  if (record.type === 'cron') {
+    const expression = asText(record.expression)
+    const timezone = asText(record.timezone) || DEFAULT_TIMEZONE
+    if (!parseCron(expression) || !isValidTimeZone(timezone)) return null
+    return { type: 'cron', expression, timezone }
+  }
+  return null
 }
 
 /**

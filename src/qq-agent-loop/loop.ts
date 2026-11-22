@@ -96,7 +96,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
           store,
           now,
           jobId,
-          chatId: wake.rec.chatId,
+          // 定时唤醒没有来源会话，默认目标回落到主人私聊（提醒类动作最常用）
+          chatId: wake.kind === 'scheduler' ? `private:${provider.ownerUin}` : wake.rec.chatId,
         })
         returns = outcome.returns
         owner = outcome.jobId
@@ -156,6 +157,7 @@ function sendsToOwner(name: string, args: Record<string, unknown>, provider: Cha
  */
 function initialJobId(store: EntityStore, wake: WakeCause): string | null {
   if (wake.kind === 'subscription') return wake.jobId
+  if (wake.kind === 'scheduler') return wake.jobId
   if (wake.kind === 'judge') {
     for (const id of wake.subscriptionIds) {
       const job = store.subscription(id)?.jobId ?? null
