@@ -25,6 +25,31 @@ export interface UpdateJobInput {
   state?: JobState
 }
 
+/** 任务结束时被级联关闭的子实体 id。 */
+export interface ClosedEntities {
+  /** 被关闭的订阅 id。 */
+  subscriptions: string[]
+  /** 被关闭的定时 id。 */
+  schedulers: string[]
+}
+
+/** 更新任务的结果：任务本身 + 本次级联关闭的子实体。 */
+export interface UpdateJobResult {
+  /** 更新后的任务。 */
+  job: Job
+  /** 本次被级联关闭的子实体（仅「活跃 → 终态」那一次非空）。 */
+  closed: ClosedEntities
+}
+
+/**
+ * 任务状态是否已结束（done / stopped）。
+ * @param state 任务状态。
+ * @returns 已结束返回 true。
+ */
+export function isJobTerminal(state: JobState): boolean {
+  return state === 'done' || state === 'stopped'
+}
+
 /** 新建 Subscription 的入参。 */
 export interface CreateSubscriptionInput {
   title: string
@@ -60,8 +85,10 @@ export interface EntityStore {
   job(id: string): Job | null
   /** 新建任务。 */
   createJob(input: CreateJobInput): Job
-  /** 更新任务；不存在返回 null。 */
-  updateJob(id: string, patch: UpdateJobInput): Job | null
+  /** 更新任务；不存在返回 null。任务转入 done/stopped 时会级联关闭其订阅与定时。 */
+  updateJob(id: string, patch: UpdateJobInput): UpdateJobResult | null
+  /** 关联任务是否已结束（done / stopped 或任务不存在）；jobId 为 null 时返回 false。 */
+  jobEnded(jobId: string | null): boolean
   /** 往任务的账本里追加一条工具执行记录；任务不存在时静默忽略。 */
   addToolResult(jobId: string, result: ToolExecutionResult): void
   /** 全部订阅（按创建顺序）。 */
@@ -131,12 +158,37 @@ export function createStore(now: () => number): EntityStore {
     updateJob(id, patch) {
       const job = jobList.find((item) => item.id === id)
       if (!job) return null
+      // 记录迁移前的状态：只有「活跃 → 终态」那一次才级联，重复置终态不会重复关子实体
+      const wasTerminal = isJobTerminal(job.state)
       if (patch.name !== undefined) job.name = patch.name.trim() || job.name
       if (patch.description !== undefined) job.description = patch.description
       if (patch.abstract !== undefined) job.abstract = patch.abstract
       if (patch.state !== undefined) job.state = patch.state
       job.updatedAt = now()
-      return job
+
+      const closed: ClosedEntities = { subscriptions: [], schedulers: [] }
+      if (!wasTerminal && isJobTerminal(job.state)) {
+        // 任务结束：该任务名下的活跃订阅与定时一并关闭（定时还要清掉 nextRunAt，避免继续上弦）
+        for (const subscription of subscriptionList) {
+          if (subscription.jobId !== id || subscription.status !== 'active') continue
+          subscription.status = 'ended'
+          closed.subscriptions.push(subscription.id)
+        }
+        for (const scheduler of schedulerList) {
+          if (scheduler.jobId !== id || scheduler.status !== 'active') continue
+          scheduler.status = 'ended'
+          scheduler.nextRunAt = null
+          closed.schedulers.push(scheduler.id)
+        }
+      }
+      return { job, closed }
+    },
+
+    jobEnded(jobId) {
+      if (!jobId) return false
+      const job = jobList.find((item) => item.id === jobId)
+      // 任务已被回收（不存在）也按已结束处理，防止孤儿实体一直触发
+      return job === undefined || isJobTerminal(job.state)
     },
 
     addToolResult(jobId, result) {

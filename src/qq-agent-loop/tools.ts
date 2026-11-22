@@ -372,7 +372,16 @@ function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
       state: state ?? undefined,
     })
     if (!updated) return fail(`任务不存在：${id}`)
-    return { returns: { ok: true, id }, jobId: id }
+    // 任务结束时仓库会级联关闭关联订阅 / 定时，把结果回显给模型，避免它再手动取消一遍
+    const closedCount = updated.closed.subscriptions.length + updated.closed.schedulers.length
+    return {
+      returns: {
+        ok: true,
+        id,
+        ...(closedCount > 0 ? { closed: updated.closed } : {}),
+      },
+      jobId: id,
+    }
   }
 
   const job = runtime.store.createJob({
@@ -410,6 +419,7 @@ async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise
   const target = asTarget(args.target)
   const question = asText(args.text)
   if (!jobId) return fail('ask 需要 jobId（先建任务再提问）')
+  if (runtime.store.jobEnded(jobId)) return fail(`任务 ${jobId} 已结束，先把它改回 running 再提问`)
   if (!target) return fail('target 需要 kind + chatId')
   if (!question) return fail('text 不能为空')
 
@@ -452,6 +462,9 @@ function createSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
   if (!triggerAction) return fail('triggerAction 不能为空')
 
   const jobId = asText(args.jobId) || runtime.jobId
+  if (jobId && runtime.store.jobEnded(jobId)) {
+    return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建订阅`)
+  }
   const subscription = runtime.store.createSubscription({
     title,
     jobId,
@@ -518,6 +531,9 @@ function upsertScheduler(args: Record<string, unknown>, runtime: ToolRuntime): T
   if (nextRunAt === null) return fail('cron 表达式在 5 年内没有下一次触发时间')
 
   const jobId = asText(args.jobId) || runtime.jobId
+  if (jobId && runtime.store.jobEnded(jobId)) {
+    return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建定时`)
+  }
   const scheduler = runtime.store.createScheduler({ title, jobId, trigger, triggerAction, nextRunAt })
   return {
     returns: {

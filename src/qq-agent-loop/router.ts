@@ -49,17 +49,27 @@ export function createRouter(options: RouterOptions): Router {
 
       /** 落在本条消息上的活跃订阅（范围匹配）。 */
       const watches = store.subscriptions().filter((item) => item.status === 'active' && inScope(item, rec))
+      // 兜底守卫生效后的订阅（关联任务已结束时直接关掉，不再参与判定）
+      const liveWatches: Subscription[] = []
+      for (const subscription of watches) {
+        if (!store.jobEnded(subscription.jobId)) {
+          liveWatches.push(subscription)
+          continue
+        }
+        store.updateSubscription(subscription.id, { status: 'ended' })
+        log('skip', `订阅 ${subscription.id} 的关联任务 ${subscription.jobId} 已结束，关闭订阅`)
+      }
 
       // ① 主人私聊必定唤醒；顺手带上需要 AI 判定的订阅
       if (isMasterPrivate(provider, rec)) {
-        const judgeIds = watches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
+        const judgeIds = liveWatches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
         log('wake', judgeIds.length > 0 ? `主人私聊，唤醒 agent（待判定订阅 ${judgeIds.join('、')}）` : '主人私聊，唤醒 agent')
         dispatch({ kind: 'master', rec, subscriptionIds: judgeIds })
         return
       }
 
       // ② keyword 订阅：程序机械命中，直接触发
-      for (const subscription of watches) {
+      for (const subscription of liveWatches) {
         if (subscription.trigger.type !== 'keyword') continue
         if (!keywordMatches(subscription, rec.text)) continue
         fire(subscription)
@@ -74,7 +84,7 @@ export function createRouter(options: RouterOptions): Router {
       }
 
       // ③ semantic / reply：叫 AI 来判断是否命中
-      const judgeIds = watches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
+      const judgeIds = liveWatches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
       if (judgeIds.length > 0) {
         log('wake', `唤醒 agent 判定订阅 ${judgeIds.join('、')} 是否命中`)
         dispatch({ kind: 'judge', rec, subscriptionIds: judgeIds })

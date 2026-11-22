@@ -93,6 +93,13 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
     )
 
     for (const scheduler of due) {
+      // 兜底守卫：关联任务已结束（或已不存在）时不再唤醒，直接把定时收掉
+      if (store.jobEnded(scheduler.jobId)) {
+        store.updateScheduler(scheduler.id, { status: 'ended', nextRunAt: null })
+        log('skip', `定时 ${scheduler.id} 的关联任务 ${scheduler.jobId} 已结束，跳过并关闭`)
+        continue
+      }
+
       const jobId = scheduler.jobId
       const isOnce = scheduler.trigger.type === 'once'
       const nextRunAt =

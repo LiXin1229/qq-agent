@@ -211,6 +211,127 @@ test('真实计时器：唤醒中新建的定时会被重新上弦，到点自�
   assert.match(ownerFeed[ownerFeed.length - 1].text, /到点啦/)
 })
 
+test('任务结束：级联关闭关联订阅与定时，且不再触发、拒绝新建', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+
+  let clock = 1_700_000_000_000
+  const mock = createMockQQ(() => clock)
+  const due = clock + 60_000
+
+  const llm = scriptedLlm([
+    // 唤醒 1：建任务 + 订阅 + 定时
+    {
+      text: '',
+      toolCalls: [
+        call('job', { name: '盯群并提醒', state: 'running' }, 'call-job-1'),
+        call(
+          'subscription',
+          {
+            title: '群里提到上课',
+            jobId: 'job-1',
+            scope: [{ kind: 'group', chatId: 'group:30001', senders: [] }],
+            trigger: { type: 'keyword', keywords: ['上课'] },
+            once: false,
+            triggerAction: '通知主人',
+          },
+          'call-sub-1',
+        ),
+        call(
+          'scheduler',
+          { title: '到点提醒', jobId: 'job-1', trigger: { type: 'once', at: due }, triggerAction: '提醒主人' },
+          'call-scheduler-1',
+        ),
+      ],
+    },
+    say(''),
+    // 唤醒 2：任务完成 + 尝试给已结束任务再建定时（应被拒绝）
+    {
+      text: '',
+      toolCalls: [
+        call('job', { id: 'job-1', state: 'done', abstract: '已完成' }, 'call-job-2'),
+        call(
+          'scheduler',
+          { title: '多余的定时', jobId: 'job-1', trigger: { type: 'once', at: due + 60_000 }, triggerAction: '提醒' },
+          'call-scheduler-2',
+        ),
+      ],
+    },
+    say(''),
+  ])
+
+  const agent = createAgentLoop({
+    provider: mock.provider,
+    llm: () => llm.client,
+    now: () => clock,
+    log: () => {},
+  })
+  mock.setAgent((rec) => agent.handle(rec))
+
+  clock += 1_000
+  assert.ok(mock.send('private:10000', '10000', '盯着群，到点提醒我'))
+  await agent.idle()
+  assert.equal(agent.snapshot().jobs.length, 1)
+  assert.equal(agent.snapshot().subscriptions[0].status, 'active')
+  assert.equal(agent.snapshot().schedulers[0].status, 'active')
+
+  // 任务完成：关联订阅与定时被级联关闭
+  clock += 1_000
+  assert.ok(mock.send('private:10000', '10000', '这件事做完了'))
+  await agent.idle()
+
+  const snapshot = agent.snapshot()
+  assert.equal(snapshot.jobs[0].state, 'done')
+  assert.equal(snapshot.subscriptions[0].status, 'ended')
+  assert.equal(snapshot.schedulers.length, 1) // 给已结束任务新建的定时被拒绝
+  assert.equal(snapshot.schedulers[0].status, 'ended')
+  assert.equal(snapshot.schedulers[0].nextRunAt, null)
+  // 级联结果回显在 job 工具返回值里
+  const jobResults = snapshot.jobs[0].toolExecutionResults.filter((item) => item.name === 'job')
+  assert.deepEqual(jobResults[jobResults.length - 1].returns.closed, { subscriptions: ['sub-1'], schedulers: ['sch-1'] })
+  // 给已结束任务建定时被拒绝
+  assert.ok(snapshot.events.some((event) => event.kind === 'tool' && /scheduler 失败/.test(event.text)))
+
+  // 到点不触发；群消息也不再命中已关闭的订阅（脚本已用完，再唤醒就会抛错）
+  clock = due + 120_000
+  agent.tickSchedulers()
+  assert.ok(mock.send('group:30001', '20001', '明天还上课吗'))
+  await agent.idle()
+  assert.equal(llm.remaining(), 0)
+})
+
+test('兜底守卫：关联任务不存在的定时到点直接关闭，不唤醒', async () => {
+  const { createStore } = await loadModule('qq-agent-loop/store')
+  const { createSchedulerRunner } = await loadModule('qq-agent-loop/scheduler')
+
+  let clock = 1_000
+  const store = createStore(() => clock)
+  store.createScheduler({
+    title: '孤儿定时',
+    jobId: 'job-999',
+    trigger: { type: 'once', at: clock + 1_000 },
+    triggerAction: '提醒主人',
+    nextRunAt: clock + 1_000,
+  })
+
+  const wakes = []
+  const runner = createSchedulerRunner({
+    store,
+    now: () => clock,
+    dispatch: (wake) => wakes.push(wake),
+    log: () => {},
+  })
+  runner.start()
+
+  clock = 3_000
+  runner.tick()
+  runner.stop()
+
+  assert.equal(wakes.length, 0)
+  assert.equal(store.scheduler('sch-1').status, 'ended')
+  assert.equal(store.scheduler('sch-1').nextRunAt, null)
+})
+
 test('cron 定时：取消后不再触发，reset 清空', async () => {
   const { createMockQQ } = await loadModule('mock-qq/index')
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')
