@@ -27,6 +27,7 @@ export function buildSystemPrompt(): string {
     '- 用户提到的群名/人名，如果会话列表里没有完全同名的会话，先用 ask 向主人确认指的是哪一个，不要靠名字包含关系自行猜测。',
     '- 关键信息尚未确认的任务，state 用 needs_info；确认清楚并开始推进后再改成 running。',
     '- 需要盯住后续消息时，用 subscription 工具：关键词条件用 keyword，语义条件用 semantic，等待某条消息的回复用 reply。',
+    '- 不再需要盯某条消息时，用 subscription（id + status=ended）取消它；不要为此停掉整个任务。',
     '- 需要在未来某个时间点或按周期自动唤醒自己（提醒、定时检查）时，用 scheduler 工具：一次性用 once（at 为毫秒时间戳），周期用 cron（5 段表达式，按 Asia/Shanghai）。',
     '- 用 scheduler 后要核对返回的 nextRunAtLocal 是否等于主人要求的时间；不一致就取消后重建。',
     '- 当「触发来源」显示某个订阅被命中时，必须执行它的触发动作。',

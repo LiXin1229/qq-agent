@@ -232,6 +232,57 @@ test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里�
   assert.ok(kinds.includes('stop'))
 })
 
+test('订阅工具：按 id 查询、取消；取消后不再命中', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+
+  let clock = 1_700_000_000_000
+  const mock = createMockQQ(() => clock)
+  const llm = scriptedLlm([
+    {
+      text: '',
+      toolCalls: [
+        call('job', { name: '盯群', state: 'running' }, 'call-job-1'),
+        call(
+          'subscription',
+          {
+            title: '群里提到上课',
+            jobId: 'job-1',
+            scope: [{ kind: 'group', chatId: 'group:30001', senders: [] }],
+            trigger: { type: 'keyword', keywords: ['上课'] },
+            triggerAction: '通知主人',
+          },
+          'call-sub-1',
+        ),
+        call('subscription', { id: 'sub-1' }, 'call-sub-2'),
+        call('subscription', { id: 'sub-1', status: 'ended' }, 'call-sub-3'),
+      ],
+    },
+    say(''),
+  ])
+  const agent = createAgentLoop({ provider: mock.provider, llm: () => llm.client, now: () => clock, log: () => {} })
+  mock.setAgent((rec) => agent.handle(rec))
+
+  clock += 1_000
+  assert.ok(mock.send('private:10000', '10000', '盯着群'))
+  await agent.idle()
+
+  const snapshot = agent.snapshot()
+  assert.equal(snapshot.subscriptions[0].status, 'ended')
+  const results = snapshot.jobs[0].toolExecutionResults.filter((item) => item.name === 'subscription')
+  assert.equal(results.length, 3)
+  assert.equal(results[1].returns.subscription.id, 'sub-1')
+  assert.deepEqual(results[2].returns, { ok: true, id: 'sub-1', status: 'ended' })
+
+  // 取消后群消息不再唤醒（脚本已用完，真唤醒会抛错并留下 error 事件）
+  const wakesBefore = agent.snapshot().events.filter((event) => event.kind === 'wake').length
+  clock += 1_000
+  assert.ok(mock.send('group:30001', '20001', '明天上课吗'))
+  await agent.idle()
+  assert.equal(agent.snapshot().events.filter((event) => event.kind === 'wake').length, wakesBefore)
+  assert.equal(llm.remaining(), 0)
+})
+
 test('路由：机器人自己发的消息不唤醒；非主人私聊的无关消息也不唤醒', async () => {
   const { createMockQQ } = await loadModule('mock-qq/index')
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')

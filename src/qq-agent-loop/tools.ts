@@ -71,15 +71,6 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     },
   },
   {
-    name: 'querySubscriptions',
-    description: '查询订阅列表；传 id 时查单个订阅。',
-    parameters: {
-      type: 'object',
-      properties: { id: { type: 'string', description: '订阅 id，例如 sub-1' } },
-      additionalProperties: false,
-    },
-  },
-  {
     name: 'job',
     description:
       '创建或更新一个长期任务。不传 id 表示新建（返回新 id）；传 id 表示更新摘要 / 状态等字段。凡是需要跨多轮推进的事，都应该建任务。',
@@ -159,10 +150,12 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'subscription',
     description:
-      '创建一个订阅，用于盯住某个会话的后续消息。keyword 由程序机械匹配（keywords 为空表示任意消息）；semantic / reply 由你在收到消息时判断是否命中。',
+      '创建 / 查询 / 取消订阅。不传 id 表示新建；传 id 表示查询，传 id + status=ended 表示取消。订阅用于盯住某个会话的后续消息：keyword 由程序机械匹配（keywords 为空表示任意消息）；semantic / reply 由你在收到消息时判断是否命中。',
     parameters: {
       type: 'object',
       properties: {
+        id: { type: 'string', description: '要查询 / 取消的订阅 id；新建时不要传' },
+        status: { type: 'string', enum: ['ended'], description: '传 ended 表示取消该订阅' },
         title: { type: 'string', description: '一句话标题，说明在等什么' },
         jobId: { type: 'string', description: '关联任务 id；缺省用当前任务' },
         scope: {
@@ -198,7 +191,6 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         once: { type: 'boolean', description: '只触发一次？默认 false' },
         triggerAction: { type: 'string', description: '命中后交给 agent 的下一步指令，例如「通知 master」' },
       },
-      required: ['title', 'scope', 'trigger', 'triggerAction'],
       additionalProperties: false,
     },
   },
@@ -257,8 +249,6 @@ export async function runTool(name: string, args: Record<string, unknown>, runti
       return queryMessages(args, runtime)
     case 'queryJobs':
       return queryJobs(args, runtime)
-    case 'querySubscriptions':
-      return querySubscriptions(args, runtime)
     case 'job':
       return upsertJob(args, runtime)
     case 'sendMessage':
@@ -266,7 +256,7 @@ export async function runTool(name: string, args: Record<string, unknown>, runti
     case 'ask':
       return ask(args, runtime)
     case 'subscription':
-      return createSubscription(args, runtime)
+      return upsertSubscription(args, runtime)
     case 'triggerSubscription':
       return triggerSubscription(args, runtime)
     case 'scheduler':
@@ -336,21 +326,6 @@ function queryJobs(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
     return job ? ok({ job }) : fail(`任务不存在：${id}`)
   }
   return ok({ jobs: runtime.store.jobs() })
-}
-
-/**
- * 查订阅。
- * @param args 见 TOOL_SCHEMAS。
- * @param runtime 执行环境。
- * @returns 订阅列表或单个订阅。
- */
-function querySubscriptions(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
-  const id = asText(args.id)
-  if (id) {
-    const subscription = runtime.store.subscription(id)
-    return subscription ? ok({ subscription }) : fail(`订阅不存在：${id}`)
-  }
-  return ok({ subscriptions: runtime.store.subscriptions() })
 }
 
 /**
@@ -446,12 +421,25 @@ async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise
 }
 
 /**
- * 新建订阅。
- * @param args 见 TOOL_SCHEMAS。
+ * 新建 / 查询 / 取消订阅。
+ * @param args 见 TOOL_SCHEMAS：不传 id 新建；传 id 查询；传 id + status=ended 取消。
  * @param runtime 执行环境。
- * @returns 订阅 id。
+ * @returns 新建返回 id；查询返回订阅；取消返回状态。
  */
-function createSubscription(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  const id = asText(args.id)
+  if (id) {
+    const subscription = runtime.store.subscription(id)
+    if (!subscription) return fail(`订阅不存在：${id}`)
+    // 取消：只允许转向 ended（与定时一致）
+    if (args.status !== undefined) {
+      if (args.status !== 'ended') return fail('status 目前只支持 ended')
+      runtime.store.updateSubscription(id, { status: 'ended' })
+      return { returns: { ok: true, id, status: 'ended' }, jobId: subscription.jobId ?? runtime.jobId }
+    }
+    return { returns: { ok: true, subscription }, jobId: subscription.jobId ?? runtime.jobId }
+  }
+
   const title = asText(args.title)
   const scope = asScopes(args.scope)
   const trigger = asTrigger(args.trigger)
