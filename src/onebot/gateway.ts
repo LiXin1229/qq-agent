@@ -151,6 +151,8 @@ export function createEventClient(options: EventClientOptions): EventClient {
   /** onReady 是否已触发过：触发过之后，「掉线→再连上」才算 onReconnect（而不是第一次就绪）。 */
   let everReady = false
   let warnedNoUrl = false
+  /** 已经为哪个地址告过「连不上」：同一地址的连续失败只告警一次，避免退避封顶后每分钟刷一条。 */
+  let warnedFailHost = ''
   let consecutiveFails = 0
   let loopDone: Promise<void> = Promise.resolve()
   /** 检测到掉线的时刻；null 表示当前在线或从没连上过。 */
@@ -280,6 +282,8 @@ export function createEventClient(options: EventClientOptions): EventClient {
         opened = true
         connected = true
         consecutiveFails = 0
+        // 连上过就清掉告警记忆：以后再掉线是新一轮故障，值得再告警一次
+        warnedFailHost = ''
         // 没配 expectUin 时无从核对，建连即视为就绪；配了就等第一条 self_id 对得上的事件
         if (verified) markReady()
       })
@@ -295,7 +299,15 @@ export function createEventClient(options: EventClientOptions): EventClient {
 
       sock.addEventListener('error', () => {
         if (opened) return
-        log?.warn(`OneBot WS 连不上：${hostOf(target.wsUrl)}（下一轮自动重试）`)
+        // 同一次故障只告警一条：退避封顶后每轮都刷 warn 会把面板和终端刷满，
+        // 排障要的重复信息降级到 debug（面板按级别过滤仍看得到）
+        const host = hostOf(target.wsUrl)
+        if (warnedFailHost !== host) {
+          warnedFailHost = host
+          log?.warn(`OneBot WS 连不上：${host}（自动重试中，同一地址连续失败不再重复告警）`)
+        } else {
+          log?.debug(`OneBot WS 仍连不上：${host}（第 ${consecutiveFails + 1} 次失败）`)
+        }
         // 握手被拒（token 不对）时有的实现只发 error 不发 close：
         // 主动收尾，让主循环照常退避重试，别在这条死连接上干等
         try {
