@@ -10,6 +10,8 @@
 //   4. group:30001 大肥鱼测试群（主人在） —— 群聊 + master 在场（名字与 S1 例子一致，不含「测试群」全名）
 //   5. group:30002 摸鱼群（主人不在）    —— 群聊 + master 不在场
 
+import { readFileSync } from 'node:fs'
+import { existsSync, writeJson } from '../core/store.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
 
 /** 一个参与者的资料。 */
@@ -101,11 +103,19 @@ export interface MockState {
  * @param now 取当前时刻（ms）；测试注入假时钟用，默认 Date.now。
  * @returns 内存态对象。
  */
-export function createMockState(now: () => number = Date.now): MockState {
+export function createMockState(now: () => number = Date.now, file?: string): MockState {
   /** 每会话的消息列表；key 是 chatId。 */
   const messages = new Map<string, FeedRecord[]>()
   /** 全局递增的消息序号，mid 与 seq 都从它来。 */
   let counter = 0
+  if (file && existsSync(file)) {
+    const saved = JSON.parse(readFileSync(file, 'utf8'))
+    counter = saved.counter
+    for (const [chatId, records] of saved.messages) messages.set(chatId, records)
+  }
+  function save(): void {
+    if (file) writeJson(file, { counter, messages: [...messages] })
+  }
 
   /**
    * 确保某会话的消息列表存在。
@@ -152,6 +162,7 @@ export function createMockState(now: () => number = Date.now): MockState {
       const bucket = bucketOf(chatId)
       if (!bucket) return null
       bucket.push(rec)
+      save()
       return rec
     },
     read(chatId, limit = 200) {
@@ -161,6 +172,7 @@ export function createMockState(now: () => number = Date.now): MockState {
     },
     reset() {
       messages.clear()
+      save()
     },
   }
 }

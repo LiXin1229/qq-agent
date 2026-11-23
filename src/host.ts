@@ -12,6 +12,7 @@
 // 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
 // 改完必须 `npm run build:host` 并重启 DSH。
 
+import { dataDir } from './core/store.js'
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
@@ -81,7 +82,7 @@ export function apply(ctx: HostContext): void {
     })
 
     // mock-qq：agent 调试面板用的模拟 QQ（内存态，不连 SnowLuma、不写 feed）。
-    const mock = createMockQQ()
+    const mock = createMockQQ(Date.now, dataDir('mock-qq.json'))
     registerMockRoutes({
       webServer,
       effect: (install, label) => ctx.effect(install, label),
@@ -93,6 +94,10 @@ export function apply(ctx: HostContext): void {
     // 模型走宿主 llm 服务（每次唤醒现取，服务后注册也能用上）。
     const agent = createAgentLoop({
       provider: mock.provider,
+      stateFile: dataDir('mock-agent.json'),
+      recoveryMessages: () => mock.provider.listContacts().flatMap(
+        (chat) => mock.provider.readMessages(chat.chatId, Infinity),
+      ),
       llm: () =>
         createHostLlm({
           getLlm: () => ctx.get('llm') as HostLlmService | undefined,
@@ -101,6 +106,7 @@ export function apply(ctx: HostContext): void {
       now: () => Date.now(),
       log: (line) => log.info(line),
     })
+    ctx.effect(() => () => agent.close(), 'luma: agent 任务恢复')
     cancelAgentTasks = agent.cancelForAccountChange
     registerAgentRoutes({
       webServer,

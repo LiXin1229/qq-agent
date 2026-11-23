@@ -398,3 +398,50 @@ test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错
   })
   await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
 })
+
+test('restart consumes an offline reply before the overdue reminder, once across two restarts', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const dir = mkdtempSync(join(tmpdir(), 'agent-recovery-'))
+  let now = 1700000000000
+  const mock = createMockQQ(() => now, join(dir, 'history.json'))
+  const script = scriptedLlm([
+    { text: '', toolCalls: [call('job', { name: 'Check attendance', state: 'running' })] },
+    { text: '', toolCalls: [
+      call('subscription', { jobId: 'job-1', title: 'Reply', scope: [{ kind: 'private', chatId: 'private:20001' }],
+        trigger: { type: 'keyword', keywords: ['yes'] }, once: true, triggerAction: 'Finish' }),
+      call('scheduler', { jobId: 'job-1', title: 'Reminder', trigger: { type: 'once', at: now + 60000 },
+        triggerAction: 'Remind' }),
+    ] },
+    say(''),
+    { text: '', toolCalls: [call('job', { id: 'job-1', state: 'done' })] },
+    say(''),
+  ])
+  function open() {
+    return createAgentLoop({ provider: mock.provider, now: () => now, llm: () => script.client,
+      stateFile: join(dir, 'agent.json'), recoveryMessages: () => mock.provider.listContacts()
+        .flatMap(chat => mock.provider.readMessages(chat.chatId, Infinity)) })
+  }
+  let agent = open()
+  try {
+    agent.handle(mock.send('private:10000', '10000', 'Check attendance'))
+    await agent.idle()
+    assert.equal(agent.snapshot().schedulers[0].status, 'active')
+    agent.close()
+    mock.send('private:20001', '20001', 'yes')
+    now += 120000
+    agent = open()
+    await agent.idle()
+    agent.tickSchedulers()
+    assert.equal(agent.snapshot().jobs[0].state, 'done')
+    assert.equal(agent.snapshot().schedulers[0].runCount, 0)
+    agent.close()
+    agent = open()
+    await agent.idle()
+    assert.equal(agent.snapshot().subscriptions[0].triggeredCount, 1)
+    assert.equal(agent.snapshot().events.filter(event => event.kind === 'wake').length, 0)
+  } finally {
+    agent.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

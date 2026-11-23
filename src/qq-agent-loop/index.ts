@@ -6,6 +6,8 @@
 // 面板通过 registerAgentRoutes 读取 snapshot() 观察现场。
 // 目录外部（host.ts / 面板）只允许从本文件导入。
 
+import { openAgentState, type PendingWake } from './persistence.js'
+import { recoverAgent } from './recovery.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
 import type { LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
@@ -13,7 +15,7 @@ import { createSerialQueue } from './queue.js'
 import { createRouter } from './router.js'
 import { createSchedulerRunner } from './scheduler.js'
 import { runWake } from './loop.js'
-import { createStore, isJobTerminal } from './store.js'
+import { isJobTerminal } from './store.js'
 import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
 
 // 目录外部只从这里导入：运行时工厂 + HTTP 路由 + 关键类型。
@@ -50,6 +52,9 @@ export interface AgentLoopOptions {
   /** 额外日志出口（宿主 logger）。 */
   log?: (line: string) => void
   /** 单次唤醒最多跑几轮，默认 6。 */
+  stateFile?: string
+  /** Complete authorized message history since the previous session. */
+  recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
   maxRounds?: number
 }
 
@@ -60,6 +65,7 @@ export interface AgentLoop {
   /** 当前现场快照（面板轮询用）。 */
   snapshot(): AgentSnapshot
   /** 清空任务、订阅与事件（旧唤醒自动作废）。 */
+  close(): void
   reset(): void
   cancelForAccountChange(): void
   /** 立即检查一次到期定时（测试用；正常由内部计时器驱动）。 */
@@ -75,7 +81,7 @@ export interface AgentLoop {
  */
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? Date.now
-  const store = createStore(now)
+  const { store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
   const queue = createSerialQueue()
   /** 最近活动日志。 */
   let events: AgentEvent[] = []
@@ -102,10 +108,25 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
    * @param wake 唤醒来源。
    * @returns 无。
    */
+  let routing: PendingWake[] | null = null
   function dispatch(wake: WakeCause): void {
+    const entry = { wake, started: false }
+    pending.push(entry)
+    if (routing) {
+      routing.push(entry)
+      return
+    }
+    save()
+    enqueue(entry)
+  }
+
+  function enqueue(entry: PendingWake): void {
+    const wake = entry.wake
     const gen = generation
     queue.push(async () => {
       if (gen !== generation) return
+      entry.started = true
+      save()
       try {
         await runWake(
           {
@@ -114,6 +135,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             llm: options.llm,
             now,
             maxRounds: options.maxRounds,
+            checkpoint: save,
             alive: () => gen === generation,
             log,
           },
@@ -123,18 +145,57 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         log('error', `agent 运行失败：${error instanceof Error ? error.message : String(error)}`)
       } finally {
         // 唤醒里的工具可能新建 / 取消 / 改了定时，唤醒结束后重新上弦（否则新定时永远等不到 tick）
-        if (gen === generation) schedulerRunner.refresh()
+        if (gen === generation) {
+          pending.splice(pending.indexOf(entry), 1)
+          save()
+          schedulerRunner.refresh()
+        }
       }
     })
   }
 
   const router = createRouter({ provider: options.provider, store, now, dispatch, log })
   const schedulerRunner = createSchedulerRunner({ store, now, dispatch, log })
-  schedulerRunner.start()
+  function handle(rec: FeedRecord): void {
+    if (!accept(rec)) return
+    const entries: PendingWake[] = []
+    routing = entries
+    try {
+      router.handle(rec)
+      save()
+    } finally {
+      routing = null
+    }
+    for (const entry of entries) enqueue(entry)
+  }
+
+  let closed = false
+  let recovering = restored
+  const arriving: FeedRecord[] = []
+  const recoveryGeneration = generation
+  const recovery = restored ? recoverAgent({
+    pending, arriving, store, now, enqueue, handle, log, save,
+    idle: queue.idle,
+    alive: () => !closed && generation === recoveryGeneration,
+    historySinceShutdown: options.recoveryMessages,
+    resume() {
+      recovering = false
+      schedulerRunner.start()
+    },
+  }).catch((error) => {
+    log('error', `恢复未完成，定时保持暂停：${String(error)}`)
+  }) : Promise.resolve(schedulerRunner.start())
 
   return {
     handle(rec) {
-      router.handle(rec)
+      if (closed) return
+      if (recovering) arriving.push(rec)
+      else handle(rec)
+    },
+    close() {
+      closed = true
+      generation += 1
+      schedulerRunner.stop()
     },
 
     snapshot() {
@@ -150,28 +211,36 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
     cancelForAccountChange() {
       generation += 1
+      recovering = false
+      arriving.length = 0
+      pending.length = 0
       for (const job of store.jobs()) {
         if (!isJobTerminal(job.state)) store.updateJob(job.id, { state: 'stopped' })
       }
-      schedulerRunner.refresh()
+      save()
+      schedulerRunner.start()
       log('stop', 'QQ 账号已变更，旧任务已取消')
     },
 
     reset() {
       generation += 1
       schedulerRunner.stop()
+      recovering = false
+      arriving.length = 0
       store.reset()
+      pending.length = 0
+      save()
       events = []
       schedulerRunner.start()
       log('stop', '已重置 agent 状态（任务 / 订阅 / 定时 / 日志）')
     },
 
     tickSchedulers() {
-      schedulerRunner.tick()
+      if (!recovering && !closed) schedulerRunner.tick()
     },
 
     idle() {
-      return queue.idle()
+      return recovery.then(() => queue.idle())
     },
   }
 }

@@ -116,19 +116,25 @@ export interface EntityStore {
  * @param now 时钟（测试可注入假时钟）。
  * @returns 仓库实例。
  */
-export function createStore(now: () => number): EntityStore {
+export interface StoredEntities {
+  jobs: Job[]
+  subscriptions: Subscription[]
+  schedulers: Scheduler[]
+}
+
+export function createStore(now: () => number, initial?: StoredEntities): EntityStore {
   /** 全部任务，保持创建顺序。 */
-  let jobList: Job[] = []
+  let jobList: Job[] = initial?.jobs ?? []
   /** 全部订阅，保持创建顺序。 */
-  let subscriptionList: Subscription[] = []
+  let subscriptionList: Subscription[] = initial?.subscriptions ?? []
   /** 全部定时，保持创建顺序。 */
-  let schedulerList: Scheduler[] = []
+  let schedulerList: Scheduler[] = initial?.schedulers ?? []
   /** job 的自增序号。 */
-  let jobSeq = 0
+  let jobSeq = jobList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), 0)
   /** subscription 的自增序号。 */
-  let subscriptionSeq = 0
+  let subscriptionSeq = subscriptionList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), 0)
   /** scheduler 的自增序号。 */
-  let schedulerSeq = 0
+  let schedulerSeq = schedulerList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), 0)
 
   return {
     jobs() {

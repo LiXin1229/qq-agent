@@ -22,6 +22,7 @@ export interface LoopOptions {
   /** 时钟。 */
   now: () => number
   /** 这次唤醒是否还有效（面板重置后旧任务会作废）。 */
+  checkpoint?: () => void
   alive: () => boolean
   /** 记录活动日志。 */
   log(kind: AgentEventKind, text: string): void
@@ -109,6 +110,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
         jobId = owner
         store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
       }
+      if (!options.alive()) return
+      options.checkpoint?.()
       log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${summarize(call.args, returns)}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && sendsToOwner(call.name, call.args, provider)) sentToOwner = true

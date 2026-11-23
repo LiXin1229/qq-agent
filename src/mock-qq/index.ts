@@ -53,8 +53,8 @@ export interface MockQQ {
  * @param now 取当前时刻（ms）；测试注入假时钟用，默认 Date.now。
  * @returns 运行时对象。
  */
-export function createMockQQ(now: () => number = Date.now): MockQQ {
-  const state: MockState = createMockState(now)
+export function createMockQQ(now: () => number = Date.now, stateFile?: string): MockQQ {
+  const state: MockState = createMockState(now, stateFile)
   /** agent 消息处理器（setAgent 设置）；面板消息落库后回调。 */
   let agent: ((rec: FeedRecord) => void) | null = null
   /** provider.onMessage 的订阅者；与 agent 一并在人类消息落库后收到回调。 */

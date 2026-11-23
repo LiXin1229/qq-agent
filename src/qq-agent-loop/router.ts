@@ -122,7 +122,7 @@ export function createRouter(options: RouterOptions): Router {
  * @returns 需要处理返回 true。
  */
 function shouldHandle(provider: ChatProvider, rec: FeedRecord): boolean {
-  if (rec.src !== 'live') return false
+  if (rec.src === 'backfill' && rec.bf !== 'restart' && rec.bf !== 'reconnect') return false
   if (rec.recalled) return false
   if (rec.uid === provider.selfUin) return false
   return rec.text.trim() !== ''
