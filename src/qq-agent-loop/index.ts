@@ -13,7 +13,7 @@ import { createSerialQueue } from './queue.js'
 import { createRouter } from './router.js'
 import { createSchedulerRunner } from './scheduler.js'
 import { runWake } from './loop.js'
-import { createStore } from './store.js'
+import { createStore, isJobTerminal } from './store.js'
 import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
 
 // 目录外部只从这里导入：运行时工厂 + HTTP 路由 + 关键类型。
@@ -61,6 +61,7 @@ export interface AgentLoop {
   snapshot(): AgentSnapshot
   /** 清空任务、订阅与事件（旧唤醒自动作废）。 */
   reset(): void
+  cancelForAccountChange(): void
   /** 立即检查一次到期定时（测试用；正常由内部计时器驱动）。 */
   tickSchedulers(): void
   /** 等当前队列跑空（测试用）。 */
@@ -145,6 +146,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         schedulers: store.schedulers(),
         events: events.slice(),
       }
+    },
+
+    cancelForAccountChange() {
+      generation += 1
+      for (const job of store.jobs()) {
+        if (!isJobTerminal(job.state)) store.updateJob(job.id, { state: 'stopped' })
+      }
+      schedulerRunner.refresh()
+      log('stop', 'QQ 账号已变更，旧任务已取消')
     },
 
     reset() {

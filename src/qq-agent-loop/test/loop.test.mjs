@@ -230,6 +230,12 @@ test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里�
   assert.ok(kinds.includes('wake'))
   assert.ok(kinds.includes('tool'))
   assert.ok(kinds.includes('stop'))
+  agent.cancelForAccountChange()
+  const cancelled = agent.snapshot()
+  assert.equal(cancelled.jobs[0].state, 'stopped')
+  assert.ok(cancelled.subscriptions.every((sub) => sub.status !== 'active'))
+  assert.deepEqual(cancelled.jobs[0].toolExecutionResults, snapshot.jobs[0].toolExecutionResults)
+
 })
 
 test('订阅工具：按 id 查询、取消；取消后不再命中', async () => {

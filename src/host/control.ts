@@ -178,7 +178,7 @@ function describeConfigChanges(before: LumaConfig, after: LumaConfig): string {
  * @param logger 插件日志器（内部按区域取 core / snowluma 两个出口）。
  * @returns 控制面实例，状态全部封装在闭包里。
  */
-export function createControl(logger: Logger): LumaControl {
+export function createControl(logger: Logger, onAccountChange?: () => void): LumaControl {
   const log = logger.child('core')
 
   let cfg: LumaConfig = loadConfig()
@@ -488,6 +488,7 @@ export function createControl(logger: Logger): LumaControl {
     save(patch: unknown): { ok: true; config: LumaConfig; status: PanelStatus } {
       const before = cfg
       cfg = saveConfig(mergeConfig(cfg, patch))
+      if (before.userQQ !== cfg.userQQ || before.botQQ !== cfg.botQQ) onAccountChange?.()
       syncSecrets()
       const changes = describeConfigChanges(before, cfg)
       log.info(changes ? `配置已保存：${changes}` : '配置已保存：没有变化')

@@ -42,7 +42,8 @@ const PREFIX = '/luma/api'
 export function apply(ctx: HostContext): void {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
-  const control = createControl(logger)
+  let cancelAgentTasks: (() => void) | undefined
+  const control = createControl(logger, () => cancelAgentTasks?.())
   // 权限 / 存储 / 回补的运行时；机器人号取当前配置快照（改号后靠重启跟随），
   // 主人号每次现取（权限短路与投递判定立即跟随）。
   const settings = control.config().config
@@ -100,6 +101,7 @@ export function apply(ctx: HostContext): void {
       now: () => Date.now(),
       log: (line) => log.info(line),
     })
+    cancelAgentTasks = agent.cancelForAccountChange
     registerAgentRoutes({
       webServer,
       effect: (install, label) => ctx.effect(install, label),

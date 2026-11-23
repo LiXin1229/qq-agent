@@ -401,6 +401,7 @@ async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise
   const sent = await runtime.provider.sendMessage(target, question)
   if (!sent.ok || !sent.mid) return fail(`提问发送失败：${target.chatId}`)
 
+  if (runtime.store.jobEnded(jobId)) return fail('任务已结束')
   const replyScope = asScope(args.replyScope) ?? { kind: target.kind, chatId: target.chatId, senders: null }
   const subscription = runtime.store.createSubscription({
     title: `等待 ${replyScope.chatId} 回复：${question}`,
