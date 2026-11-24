@@ -121,7 +121,8 @@ export function apply(ctx: HostContext): void {
       prefix: PREFIX,
       control,
       runtime,
-      messageWindows: () => liveWindows.snapshot(liveChat.provider.listContacts().map(chat => chat.chatId)),
+      messageWindows: () => liveWindows.snapshot(liveChat.provider.listContacts().map(chat => chat.chatId),
+        `private:${liveChat.provider.ownerUin}`),
     })
   }
 

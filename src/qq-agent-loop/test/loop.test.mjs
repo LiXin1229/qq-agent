@@ -615,7 +615,10 @@ test('traffic recommendation and editable conversation overrides', async () => {
   try {
     const file = join(dir, 'windows.json')
     let now = 0
+    writeFileSync(file, JSON.stringify({ rules: { quietSeconds: 5 }, conversations: { 'group:1': 0 } }))
     const windows = createMessageWindows(file, () => now)
+    assert.deepEqual(windows.settings('group:1'), { recommendedSeconds: 7, seconds: 0 })
+    assert.equal(JSON.parse(readFileSync(file, 'utf8')).rules.quietSeconds, 7)
     for (let period = 0; period < 6; period++) {
       now = period * 300000
       for (let message = 0; message < 15; message++) windows.observe('group:1')
@@ -625,16 +628,17 @@ test('traffic recommendation and editable conversation overrides', async () => {
     writeFileSync(file, JSON.stringify({ conversations: { 'group:2': 0 } }))
     assert.deepEqual(windows.settings('group:2'), { recommendedSeconds: 30, seconds: 0 })
     now += 120000
-    assert.deepEqual(windows.settings('group:2'), { recommendedSeconds: 5, seconds: 0 })
+    assert.deepEqual(windows.settings('group:2'), { recommendedSeconds: 7, seconds: 0 })
   } finally {
     rmSync(dir, { recursive: true, force: true })
   }
 })
 
-test('keyword and semantic subscriptions share a window and immediate mode runs once per message', async () => {
+test('keyword and semantic subscriptions share a fixed window and immediate mode runs once per message', async (t) => {
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')
   const { createMockQQ } = await loadModule('mock-qq/index')
   const dir = mkdtempSync(join(tmpdir(), 'agent-windows-'))
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
   let agent
   try {
     const chatId = 'group:30001'
@@ -652,9 +656,10 @@ test('keyword and semantic subscriptions share a window and immediate mode runs 
     await agent.idle()
     mock.setAgent(rec => agent.handle(rec))
     mock.send(chatId, '20001', 'hit one')
+    t.mock.timers.tick(900)
     mock.send(chatId, '20001', 'hit two')
     assert.equal(calls.length, 0)
-    await new Promise(resolve => setTimeout(resolve, 1100))
+    t.mock.timers.tick(100)
     await agent.idle()
     assert.equal(calls.length, 1)
     assert.match(calls[0], /hit one/)
@@ -666,6 +671,91 @@ test('keyword and semantic subscriptions share a window and immediate mode runs 
     assert.equal(calls.length, 3)
   } finally {
     agent?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('owner messages wait for seven seconds of silence and resume the same window after restart', async (t) => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const dir = mkdtempSync(join(tmpdir(), 'owner-window-'))
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
+  const mock = createMockQQ(Date.now)
+  const chatId = `private:${mock.provider.ownerUin}`
+  const calls = []
+  const options = {
+    stateFile: join(dir, 'agent.json'), windowFile: join(dir, 'windows.json'), provider: mock.provider,
+    llm: () => ({ async chat({ messages }) { calls.push(messages[0].content[0].text); return say('收到') } }),
+  }
+  let agent = createAgentLoop(options)
+  try {
+    mock.setAgent(rec => agent.handle(rec))
+    for (const text of ['第一句', '第二句', '第三句']) {
+      mock.send(chatId, mock.provider.ownerUin, text)
+      t.mock.timers.tick(6000)
+      await agent.idle()
+      assert.equal(calls.length, 0)
+    }
+    agent.close()
+    agent = createAgentLoop(options)
+    await agent.idle()
+    t.mock.timers.tick(999)
+    assert.equal(calls.length, 0)
+    t.mock.timers.tick(1)
+    await agent.idle()
+    assert.equal(calls.length, 1)
+    assert.match(calls[0].split('# 触发来源')[1], /第一句[\s\S]+第二句[\s\S]+第三句/)
+    assert.equal(mock.provider.readMessages(chatId, 1)[0].text, '收到')
+  } finally {
+    agent.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('a correction in the same owner window reaches the missed-schedule decision before dispatch', async (t) => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const dir = mkdtempSync(join(tmpdir(), 'owner-schedule-window-'))
+  t.mock.timers.enable({ apis: ['Date', 'setTimeout'], now: 1_700_000_000_000 })
+  const mock = createMockQQ(Date.now)
+  const chatId = `private:${mock.provider.ownerUin}`
+  const stateFile = join(dir, 'agent.json')
+  const dueAt = Date.now() - 60_000
+  writeFileSync(stateFile, JSON.stringify({ schedulers: [{
+    id: 'sch-1', title: '发提醒', jobId: null, trigger: { type: 'once', at: dueAt }, nextRunAt: dueAt,
+    status: 'active', triggerAction: '发提醒', runCount: 0, lastRunAt: null, createdAt: dueAt - 60_000,
+  }] }))
+  const decisions = []
+  const prompts = []
+  const agent = createAgentLoop({
+    stateFile, windowFile: join(dir, 'windows.json'), provider: mock.provider,
+    llm: () => ({ async chat({ messages, tools }) {
+      if (tools[0].name === 'interpretMissedScheduleReply') {
+        decisions.push(JSON.parse(messages[0].content[0].text).currentMessages)
+        return { text: '', toolCalls: [call('interpretMissedScheduleReply', { decision: 'skip', ids: ['sch-1'], remaining: [2] })] }
+      }
+      prompts.push(messages[0].content[0].text)
+      return say('我在线')
+    } }),
+  })
+  try {
+    await agent.idle()
+    mock.setAgent(rec => agent.handle(rec))
+    const texts = ['补执行 sch-1', '等等，先别执行', '你在线吗']
+    for (const text of texts) mock.send(chatId, mock.provider.ownerUin, text)
+    t.mock.timers.tick(6999)
+    assert.deepEqual(decisions, [])
+    assert.equal(agent.snapshot().schedulers[0].missedRunAt, dueAt)
+    t.mock.timers.tick(1)
+    await agent.idle()
+    assert.deepEqual(decisions, [texts])
+    assert.equal(agent.snapshot().schedulers[0].runCount, 0)
+    assert.equal(agent.snapshot().schedulers[0].missedRunAt, undefined)
+    assert.equal(prompts.length, 1)
+    assert.match(prompts[0], /# 本条消息[\s\S]+内容：你在线吗/)
+    assert.equal(mock.provider.readMessages(chatId, 1)[0].text, '我在线')
+  } finally {
+    agent.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

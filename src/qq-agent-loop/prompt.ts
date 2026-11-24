@@ -129,7 +129,7 @@ export function buildUserPrompt(input: {
   }
   lines.push('')
 
-  if (rec) {
+  if (rec && !(wake.kind === 'master' && wake.followups?.length)) {
     lines.push('# 本条消息')
     const senderName = rec.uid === provider.ownerUin ? '主人' : rec.nick
     lines.push(`会话：${rec.chatId}（${rec.kind === 'group' ? '群聊' : '私聊'}）`)
@@ -147,7 +147,12 @@ export function buildUserPrompt(input: {
     for (const item of wake.items) lines.push(JSON.stringify(item))
   } else if (wake.kind === 'master') {
     lines.push('主人私聊消息（必定唤醒）。')
-    if (wake.subscriptionIds.length > 0) {
+    if (wake.followups?.length) {
+      lines.push('以下是主人连续发送的消息，按收到顺序合并理解并回复。若主人补充或更正了前面的要求，按更正后的意思处理。按每条消息所列的 subscriptionIds 判定订阅是否命中。')
+      for (const { rec: message, subscriptionIds } of [wake, ...wake.followups]) {
+        lines.push(JSON.stringify({ rec: message, subscriptionIds }))
+      }
+    } else if (wake.subscriptionIds.length > 0) {
       lines.push(`另外，订阅 ${wake.subscriptionIds.join('、')} 落在这条消息上：如果它满足条件，调用 triggerSubscription 并按其 triggerAction 继续。`)
     }
   } else if (wake.kind === 'judge') {

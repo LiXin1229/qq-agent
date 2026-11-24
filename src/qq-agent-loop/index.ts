@@ -6,7 +6,7 @@
 // 面板通过 registerAgentRoutes 读取 snapshot() 观察现场。
 // 目录外部（host.ts / 面板）只允许从本文件导入。
 
-import { createMessageWindows } from './message-windows.js'
+import { createMessageWindows, OWNER_QUIET_SECONDS } from './message-windows.js'
 import { interpretMissedScheduleReply, missedScheduleNotice, parseMissedScheduleCommand, pendingMissedSchedules } from './missed-schedules.js'
 import { backlogRecords, AUTO_OFFLINE_LIMIT, pullOffline, resolveRange, clearOfflineFiles, newOfflineRequest, processOffline, type HistoryPage } from './offline.js'
 import { openAgentState, type PendingWake } from './persistence.js'
@@ -95,6 +95,14 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const { lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
   const windows = options.messageWindows ?? (options.windowFile ? createMessageWindows(options.windowFile, now) : undefined)
   const buffers = new Map<string, { entry: PendingWake; timer: ReturnType<typeof setTimeout> }>()
+  const ownerChatId = () => `private:${options.provider.ownerUin}`
+  function startWindow(chatId: string, entry: PendingWake, delay: number, fromIncomingMessage = false) {
+    const timer = setTimeout(() => {
+      buffers.delete(chatId)
+      enqueue(entry, fromIncomingMessage)
+    }, delay)
+    buffers.set(chatId, { entry, timer })
+  }
   function clearWindows() {
     for (const { timer } of buffers.values()) clearTimeout(timer)
     buffers.clear()
@@ -148,6 +156,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       save()
       let completed = false
       let replyPending = true
+      let processingWake = wake
       try {
         if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) {
           completed = true
@@ -171,20 +180,28 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         }
         const request = recoveryState.offline
         const liveOwnerMessage = wake.kind === 'master' && wake.rec.src === 'live' && wake.rec.uid === options.provider.ownerUin
+        const latestOwnerRecord = wake.kind === 'master' ? wake.followups?.at(-1)?.rec ?? wake.rec : undefined
         if (liveOwnerMessage && fromIncomingMessage && !entry.offline) {
           void options.provider.notifyTyping?.(wake.rec.chatId, () => replyPending && gen === generation).catch(() => {})
         }
-        const ownerReply = liveOwnerMessage
-          && request?.since === null && request.askedAt !== undefined && wake.rec.at >= Math.floor(request.askedAt / 1000) * 1000
+        const ownerReply = liveOwnerMessage && latestOwnerRecord && request?.since === null && request.askedAt !== undefined
+          && latestOwnerRecord.at >= Math.floor(request.askedAt / 1000) * 1000
         if (liveOwnerMessage && !entry.offline && !wake.rec.recalled &&
-            wake.rec.chatId === `private:${options.provider.ownerUin}`) {
-          const otherPromptPending = ownerReply || wake.subscriptionIds.some(id => store.subscription(id)?.trigger.type === 'reply')
-          const reply = await handleMissedScheduleReply(wake.rec.text, otherPromptPending, () => gen === generation)
+            wake.rec.chatId === ownerChatId()) {
+          const messages = [wake, ...(wake.followups ?? [])]
+          const otherPromptPending = ownerReply || messages.some(message =>
+            message.subscriptionIds.some(id => store.subscription(id)?.trigger.type === 'reply'))
+          const reply = await handleMissedScheduleReply(messages.map(message => message.rec.text), otherPromptPending, () => gen === generation)
           if (gen !== generation) return
-          if (reply !== undefined) {
-            completed = true
-            await notifyOwner(reply)
-            return
+          if (reply) {
+            await notifyOwner(reply.text)
+            if (gen !== generation) return
+            const [first, ...followups] = messages.filter((_, index) => reply.remaining.includes(index))
+            if (!first) {
+              completed = true
+              return
+            }
+            processingWake = { ...first, kind: 'master', followups }
           }
         }
         completed = await runWake(
@@ -204,7 +221,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             } : undefined,
             chooseRange: ownerReply ? args => {
               if (recoveryState.offline !== request || request.since !== null) return { ok: false, error: '请求已处理' }
-              const since = resolveRange(args, offlineStart(request), request.until, wake.rec.at)
+              const since = resolveRange(args, offlineStart(request), request.until, latestOwnerRecord.at)
               request.chats.forEach((chat, index) => {
                 if (options.canRead && !options.canRead(chat.chatId)) return
                 for (const rec of backlogRecords(options.stateFile, request, index)) {
@@ -225,7 +242,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             alive: () => gen === generation,
             log,
           },
-          wake,
+          processingWake,
         )
       } catch (error) {
         log('error', `agent 运行失败：${error instanceof Error ? error.message : String(error)}`)
@@ -253,23 +270,32 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
   /** 在主人私聊的串行唤醒内消歧。只有明确选择的待补定时才能排队。 */
   async function handleMissedScheduleReply(
-    text: string, otherPromptPending: boolean, alive: () => boolean,
-  ): Promise<string | undefined> {
+    messages: string[], otherPromptPending: boolean, alive: () => boolean,
+  ): Promise<{ text: string; remaining: number[] } | undefined> {
     const waiting = pendingMissedSchedules(store)
-    const exact = parseMissedScheduleCommand(text)
-    if (!exact && !waiting.length) return
+    const text = messages.join('\n')
+    const exact = messages.length === 1 ? parseMissedScheduleCommand(text) : null
+    if (!waiting.length && !messages.some(message => parseMissedScheduleCommand(message))) return
     const occurrences = new Map(waiting.map(scheduler => [scheduler.id, scheduler.missedRunAt]))
     const clarification = recoveryState.missedScheduleClarification ?? []
     let command
+    let remaining: number[] = []
+    const result = (reply: string) => ({ text: reply, remaining })
     try {
-      command = exact ?? await interpretMissedScheduleReply(options.llm(), { text, waiting, clarification, otherPromptPending })
+      if (exact) command = exact
+      else {
+        const decision = await interpretMissedScheduleReply(options.llm(), { messages, waiting, clarification, otherPromptPending })
+        command = decision.intent
+        remaining = decision.remaining
+      }
     } catch (error) {
       if (!alive()) return
       log('error', `离线定时回复判定失败：${String(error)}`)
-      return '暂时无法判断这条回复。若要处理离线定时，可回复「查看待补定时」或直接说「补执行 sch-编号」「跳过 sch-编号」。'
+      if (messages.length > 1) remaining = messages.map((_, index) => index)
+      return result('暂时无法判断这条回复。若要处理离线定时，可回复「查看待补定时」或直接说「补执行 sch-编号」「跳过 sch-编号」。')
     }
     if (!alive() || command.kind === 'unrelated') return
-    if (command.kind === 'list') return missedScheduleNotice(pendingMissedSchedules(store))
+    if (command.kind === 'list') return result(missedScheduleNotice(pendingMissedSchedules(store)))
     if (command.kind === 'clarify') {
       const question = command.reason === 'context'
         ? '你是在回复离线定时，还是另一个问题？若是定时，请说要补执行或跳过哪项。'
@@ -278,7 +304,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           : '你想处理哪项离线定时？请说任务名称、编号，或明确说全部。'
       recoveryState.missedScheduleClarification = [...clarification.slice(-3), { reply: text.slice(0, 500), question }]
       save()
-      return question
+      return result(question)
     }
     const available = pendingMissedSchedules(store)
     const ids = command.ids
@@ -286,7 +312,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ids.includes(scheduler.id) && occurrences.get(scheduler.id) === scheduler.missedRunAt)
     recoveryState.missedScheduleClarification = undefined
     if (!selected.length || (ids !== 'all' && selected.length !== ids.length)) {
-      return '指定的待补定时已处理或有变动。请回复「查看待补定时」确认。'
+      return result('指定的待补定时已处理或有变动。请回复「查看待补定时」确认。')
     }
     const run = command.kind === 'run'
     const entries: PendingWake[] = []
@@ -298,7 +324,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     }
     save()
     for (const entry of entries) enqueue(entry)
-    return run ? `已安排补执行 ${selected.length} 项定时。` : `已跳过 ${selected.length} 项离线定时。`
+    return result(run ? `已安排补执行 ${selected.length} 项定时。` : `已跳过 ${selected.length} 项离线定时。`)
   }
 
   function handle(rec: FeedRecord): void {
@@ -309,6 +335,23 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       router.handle(rec)
     } finally {
       routing = null
+    }
+    const ownerEntry = entries[0]
+    if (windows && ownerEntry?.wake.kind === 'master' && rec.src === 'live' && rec.uid === options.provider.ownerUin) {
+      const buffer = buffers.get(rec.chatId)
+      let entry = ownerEntry
+      if (buffer?.entry.wake.kind === 'master') {
+        clearTimeout(buffer.timer)
+        const followups = buffer.entry.wake.followups ??= []
+        followups.push({ rec, subscriptionIds: ownerEntry.wake.subscriptionIds })
+        pending.pop()
+        entry = buffer.entry
+      }
+      const delay = OWNER_QUIET_SECONDS * 1000
+      entry.readyAt = now() + delay
+      save()
+      startWindow(rec.chatId, entry, Math.max(0, entry.readyAt - now()), true)
+      return
     }
     const items = entries.map(entry => entry.wake).filter(wake => wake.kind === 'judge' || wake.kind === 'subscription')
     if (!windows || !items.length || rec.src === 'backfill') {
@@ -334,13 +377,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     save()
     if (buffer) enqueue(buffer.entry)
     if (!seconds) enqueue(entry)
-    else {
-      const timer = setTimeout(() => {
-        buffers.delete(rec.chatId)
-        enqueue(entry)
-      }, seconds * 1000)
-      buffers.set(rec.chatId, { entry, timer })
-    }
+    else startWindow(rec.chatId, entry, seconds * 1000)
   }
 
   let closed = false
@@ -436,7 +473,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const restartedAt = now()
   const recoveryGeneration = generation
   const recovery = restored ? recoverAgent({
-    pending, arriving, store, restartedAt, enqueue, handle, log, save, notifyOwner,
+    pending, arriving, store, restartedAt, handle, log, save, notifyOwner,
+    enqueue(entry) {
+      if (windows && entry.wake.kind === 'master' && entry.readyAt !== undefined && entry.readyAt > now()) {
+        startWindow(entry.wake.rec.chatId, entry, entry.readyAt - now())
+      } else enqueue(entry)
+    },
     idle: queue.idle,
     alive: () => !closed && generation === recoveryGeneration,
     historySinceShutdown: options.recoveryMessages,
@@ -465,7 +507,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
     snapshot() {
       return {
-        messageWindows: windows?.snapshot(options.provider.listContacts().map(c => c.chatId)),
+        messageWindows: windows?.snapshot(options.provider.listContacts().map(c => c.chatId), ownerChatId()),
         busy: queue.size() > 0,
         queue: queue.size(),
         jobs: store.jobs(),

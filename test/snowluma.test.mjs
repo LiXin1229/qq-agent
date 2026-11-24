@@ -932,13 +932,14 @@ async function verifyAgentGateway(t, devMode) {
       method: 'PUT', url: '/luma/api/access/group%3A30001', body: { write },
     })
   }
+  const waitForOwner = (probe) => waitFor(probe, 10000)
   try {
     assert.equal(host.routes.has('/luma/api/mock/chats'), devMode)
     assert.equal(host.routes.has('/luma/api/agent/state'), devMode)
     assert.ok(await waitFor(() => ws), '应该连到 WebSocket')
     pushOwner(1)
     const typingCalls = () => httpCalls.filter((item) => item.path === '/set_input_status')
-    const typing = await waitFor(() => typingCalls()[0])
+    const typing = await waitForOwner(() => typingCalls()[0])
     assert.deepEqual(typing.body, { user_id: 10002, event_type: 1 })
     assert.equal(typing.headers.authorization, 'Bearer agent-token')
     assert.equal(calls, 1, '模型调用不等待输入状态接口返回')
@@ -952,7 +953,7 @@ async function verifyAgentGateway(t, devMode) {
 
     assert.equal((await setGroupWrite(true)).write, true)
     pushOwner(2)
-    await waitFor(() => results.length === 1)
+    await waitForOwner(() => results.length === 1)
     assert.equal(results[0].ok, true)
     const sentGroups = () => httpCalls.filter((item) => item.path === '/send_group_msg')
     assert.deepEqual(sentGroups().map((item) => item.body), [
@@ -961,7 +962,7 @@ async function verifyAgentGateway(t, devMode) {
 
     assert.equal((await setGroupWrite(false)).write, false)
     pushOwner(3)
-    await waitFor(() => results.length === 2)
+    await waitForOwner(() => results.length === 2)
     assert.match(results[1].error, /未开启写权限/)
     assert.equal(sentGroups().length, 1)
 
@@ -969,7 +970,7 @@ async function verifyAgentGateway(t, devMode) {
     const authorizedTypingCount = typingCalls().length
     loginUin = 90001
     pushOwner(4)
-    await waitFor(() => results.length === 3)
+    await waitForOwner(() => results.length === 3)
     assert.match(results[2].error, /登录号与机器人 QQ 不一致/)
     assert.equal(sentGroups().length, 1)
     assert.equal(typingCalls().length, authorizedTypingCount)
@@ -981,7 +982,7 @@ async function verifyAgentGateway(t, devMode) {
         body: { chatId: 'private:10000', senderUin: '10000', text: '测试模拟联调' },
       })
       assert.equal(reply.ok, true)
-      assert.ok(await waitFor(async () => {
+      assert.ok(await waitForOwner(async () => {
         const { chats } = await call(host.routes, '/luma/api/mock/chats')
         return chats.some((chat) => chat.chatId === 'private:10000' && chat.last?.text === '模拟回复')
       }))

@@ -12,6 +12,7 @@ export interface PendingWake {
   wake: WakeCause
   resume?: { messages: AgentMessage[]; jobId: string | null }
   offline?: boolean
+  readyAt?: number
   started: boolean
 }
 

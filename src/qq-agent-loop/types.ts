@@ -120,9 +120,10 @@ export interface Scheduler {
 /** 一次唤醒的来源。 */
 export type SubscriptionWake = Extract<SingleWake, { kind: 'judge' | 'subscription' }>
 export type WakeCause = SingleWake | { kind: 'batch'; rec: FeedRecord; items: SubscriptionWake[] }
+export type OwnerMessage = { rec: FeedRecord; subscriptionIds: string[] }
 type SingleWake =
   /** 主人私聊消息：必定唤醒；同一条消息若落在订阅的监听范围里，AI 还要顺手判定。 */
-  | { kind: 'master'; rec: FeedRecord; subscriptionIds: string[] }
+  | ({ kind: 'master'; followups?: OwnerMessage[] } & OwnerMessage)
   /** 有 reply / semantic 订阅落在该会话：唤醒让 AI 判断是否命中。 */
   | { kind: 'judge'; rec: FeedRecord; subscriptionIds: string[] }
   /** keyword 订阅被程序机械命中：带上 triggerAction 直接推进。 */

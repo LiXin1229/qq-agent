@@ -1,12 +1,19 @@
 import { existsSync, readJson, writeJson } from '../core/store.js'
 
-const defaults = { quietSeconds: 5, burstSeconds: 30, busySeconds: 180, burstCount: 5, busyCount: 90, busyPeriods: 6 }
+export const OWNER_QUIET_SECONDS = 7
+const defaults = { quietSeconds: 7, burstSeconds: 30, busySeconds: 180, burstCount: 5, busyCount: 90, busyPeriods: 6 }
 type Rules = typeof defaults
-type Config = { rules: Partial<Rules>; conversations: Record<string, number | 'auto'> }
-const initial: Config = { rules: defaults, conversations: {} }
+type Config = { version?: number; rules: Partial<Rules>; conversations: Record<string, number | 'auto'> }
+const initial: Config = { version: 2, rules: defaults, conversations: {} }
 
 export function createMessageWindows(file: string, now: () => number) {
   if (!existsSync(file)) writeJson(file, initial)
+  else {
+    const config = readJson<Config>(file, initial)
+    if (config?.version === undefined && config?.rules?.quietSeconds === 5) {
+      writeJson(file, { ...config, version: 2, rules: { ...config.rules, quietSeconds: defaults.quietSeconds } })
+    }
+  }
   // One counter per second. Only the most recent hour contributes.
   const traffic = new Map<string, Map<number, number>>()
   function observe(chatId: string) {
@@ -40,9 +47,11 @@ export function createMessageWindows(file: string, now: () => number) {
       ? override : recommendedSeconds
     return { recommendedSeconds, seconds }
   }
-  function snapshot(chatIds: string[]) {
+  function snapshot(chatIds: string[], ownerChatId?: string) {
     const config = readJson<Config>(file, initial)
-    return Object.fromEntries(chatIds.map(id => [id, settings(id, config)]))
+    return Object.fromEntries(chatIds.map(id => [id, id === ownerChatId
+      ? { recommendedSeconds: OWNER_QUIET_SECONDS, seconds: OWNER_QUIET_SECONDS }
+      : settings(id, config)]))
   }
   return { observe, settings, snapshot, clear: () => traffic.clear() }
 }
