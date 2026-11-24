@@ -1,0 +1,119 @@
+import type { ChatProvider } from '../qq-agent-loop/index.js'
+import { readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
+import { callAction, failText } from './action.js'
+import type { OneBotEndpoint } from './types.js'
+
+interface LiveChatOptions {
+  runtime: FeedRuntime
+  account: () => { botQQ: string; userQQ: string }
+  endpoint: () => OneBotEndpoint
+  active: () => boolean
+}
+
+const ACTION_TIMEOUT_MS = 5000
+
+/** 从规范会话 ID 中取出数字 QQ 号或群号。 */
+function targetId(chatId: string, kind: 'group' | 'private'): number | null {
+  if (!chatId.startsWith(kind + ':')) return null
+  const id = chatId.slice(kind.length + 1)
+  return /^[1-9]\d{0,14}$/.test(id) ? Number(id) : null
+}
+
+/** 调用 OneBot 动作并返回成功响应的数据。 */
+async function action(endpoint: OneBotEndpoint, name: string, payload: Record<string, unknown>): Promise<unknown> {
+  const result = await callAction(endpoint, name, payload, ACTION_TIMEOUT_MS)
+  if (result.retcode !== undefined ? result.retcode !== 0 : result.status !== 'ok') {
+    throw new Error(failText(result))
+  }
+  return result.data
+}
+
+/** 连接 Agent 和已授权的真实 QQ 会话，实时事件由消息存储入口分发。 */
+export function createLiveChatProvider({ runtime, account, endpoint, active }: LiveChatOptions) {
+  const { access, feed } = runtime
+  const listeners = new Set<Parameters<ChatProvider['onMessage']>[0]>()
+
+  /** 核对 HTTP 动作连接的登录号，并提供一个检查连接配置是否仍有效的函数。 */
+  async function verifyEndpoint() {
+    const currentAccount = account()
+    const target = endpoint()
+    /** 在异步校验后重新确认账号和网关配置，防止旧请求使用已更换的连接。 */
+    const isCurrent = (): boolean => {
+      if (!active() || account() !== currentAccount) return false
+      const current = endpoint()
+      return current.httpUrl === target.httpUrl && current.httpToken === target.httpToken
+    }
+    if (!active() || !target.httpUrl || !currentAccount.botQQ || !currentAccount.userQQ) {
+      throw new Error('QQ 网关或账号尚未配置')
+    }
+    const login = await action(target, 'get_login_info', {}) as { user_id?: unknown } | null | undefined
+    if (String(login?.user_id ?? '') !== currentAccount.botQQ) throw new Error('OneBot HTTP 登录号与机器人 QQ 不一致')
+    if (!isCurrent()) throw new Error('QQ 连接配置已变更')
+    return { target, isCurrent }
+  }
+
+  const provider: ChatProvider = {
+    get selfUin() {
+      return account().botQQ
+    },
+    get ownerUin() {
+      return account().userQQ
+    },
+    async sendMessage(destination, text) {
+      const { kind, chatId } = destination
+      const id = targetId(chatId, kind)
+      if (id === null) throw new Error(`投递目标无效：${chatId}`)
+      if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
+      const { target } = await verifyEndpoint()
+      if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
+      const group = kind === 'group'
+      const data = await action(target, group ? 'send_group_msg' : 'send_private_msg', {
+        [group ? 'group_id' : 'user_id']: id,
+        message: text,
+        auto_escape: true,
+      }) as { message_id?: string | number } | null | undefined
+      return { ok: true, mid: data?.message_id == null ? null : String(data.message_id) }
+    },
+    onMessage(handler) {
+      listeners.add(handler)
+      return () => { listeners.delete(handler) }
+    },
+    listContacts() {
+      const owner = access.ownerChatId()
+      const chatIds = [owner, ...access.list().filter((entry) => entry.read).map((entry) => entry.chatId)]
+      return chatIds.filter((chatId): chatId is string => Boolean(chatId)).map((chatId) => {
+        const kind = chatId.startsWith('group:') ? 'group' : 'private'
+        const uin = kind === 'private' ? chatId.slice('private:'.length) : null
+        const name = uin ? readContext(feed, access, chatId, { limit: 1 })[0]?.nick : null
+        return { chatId, kind, name: name || chatId, uin, memberCount: null, ownerIn: chatId === owner }
+      })
+    },
+    async listMembers(chatId) {
+      const id = targetId(chatId, 'group')
+      if (id === null || !access.canRead(chatId)) return null
+      const { target, isCurrent } = await verifyEndpoint()
+      if (!access.canRead(chatId)) return null
+      const data = await action(target, 'get_group_member_list', { group_id: id })
+      if (!isCurrent() || !access.canRead(chatId)) return null
+      if (!Array.isArray(data)) throw new Error('OneBot 返回的群成员列表无效')
+      return data.flatMap((member) => {
+        const uin = String(member?.user_id ?? '')
+        if (targetId(`private:${uin}`, 'private') === null) return []
+        const name = String(member.card || member.nickname || uin)
+        return [{ chatId: `private:${uin}`, kind: 'private' as const, name, uin, memberCount: null, ownerIn: uin === provider.ownerUin }]
+      })
+    },
+    readMessages(chatId, limit) {
+      return readContext(feed, access, chatId, { limit })
+    },
+  }
+
+  return {
+    provider,
+    /** 仅分发通过入库权限检查的实时消息。 */
+    dispatch(rec: FeedRecord) {
+      if (rec.src !== 'live' || !access.canRead(rec.chatId)) return
+      for (const handler of listeners) handler(rec)
+    },
+  }
+}

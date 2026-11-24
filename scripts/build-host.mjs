@@ -6,8 +6,8 @@
 //   - node_modules（含 @deepseek-ai/*）保持 external，避免把 DSH 自己的包重复打进来。
 //
 // 用法：
-//   node scripts/build-host.mjs          构建一次
-//   node scripts/build-host.mjs --watch  监听源码，改一次重打一次（仍需重启 DSH 才生效）
+//   node scripts/build-host.mjs                 构建一次（生产模式）
+//   node scripts/build-host.mjs --watch        监听源码，改一次重打一次（仍需重启 DSH 才生效）
 
 import { build, context } from 'esbuild'
 import { writeFileSync, mkdirSync } from 'node:fs'
@@ -48,6 +48,7 @@ const options = {
   target: ['node22'],
   // 第三方包一律 external：运行时由 DSH 的 node_modules 提供。
   packages: 'external',
+  define: { 'process.env.LUMA_DEV_MODE': JSON.stringify(WATCH ? '1' : '0') },
   write: false,
   sourcemap: 'inline',
   legalComments: 'none',

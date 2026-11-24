@@ -11,6 +11,7 @@ import http from 'node:http'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
+import { build } from 'esbuild'
 
 /** 机器人号：测试里配置和假控制台都用它。 */
 const BOT_UIN = '10001'
@@ -342,9 +343,10 @@ function call(routes, path, options = {}) {
  * 加载产物（DSH 真正会加载的 dist/host.js）并挂上假宿主。
  * @returns {Promise<{ routes: Map<string, Function>, dispose: () => void }>}
  */
-async function mountHost() {
+async function mountHost(services = {}, plugin) {
   const host = makeHost()
-  const module = await import('../dist/host.js')
+  host.ctx.get = (name) => services[name]
+  const module = plugin ?? await import('../dist/host.js')
   assert.equal(module.name, 'luma')
   module.apply(host.ctx)
   assert.ok(host.routes.has('/luma/api/status'), '状态接口没注册')
@@ -836,6 +838,145 @@ test('撤销接入：控制台撤销失败时不谎报已撤销', async () => {
 })
 
 // ---------- OneBot HTTP 自测发送 ----------
+
+/** 在指定构建模式下验证真实收发、写权限和模拟消息隔离。 */
+async function verifyAgentGateway(t, devMode) {
+  let plugin
+  if (devMode) {
+    const { outputFiles } = await build({
+      entryPoints: ['src/host.ts'],
+      bundle: true,
+      format: 'esm',
+      platform: 'node',
+      write: false,
+      define: { 'process.env.LUMA_DEV_MODE': '"1"' },
+    })
+    plugin = await import(`data:text/javascript;base64,${Buffer.from(outputFiles[0].contents).toString('base64')}`)
+  }
+  let ws
+  class TestSocket extends EventTarget {
+    constructor() {
+      super()
+      queueMicrotask(() => {
+        this.dispatchEvent(new Event('open'))
+        ws = this
+      })
+    }
+    close() {
+      this.dispatchEvent(new Event('close'))
+    }
+  }
+  const originalSocket = globalThis.WebSocket
+  globalThis.WebSocket = TestSocket
+  t.after(() => {
+    if (originalSocket) globalThis.WebSocket = originalSocket
+    else delete globalThis.WebSocket
+  })
+  const httpCalls = []
+  let loginUin = Number(BOT_UIN)
+  t.mock.method(globalThis, 'fetch', async (url, options) => {
+    const path = new URL(url).pathname
+    httpCalls.push({ path, headers: options.headers, body: JSON.parse(options.body) })
+    const data = path === '/get_login_info' ? { user_id: loginUin } : { messages: [], message_id: 42 }
+    return Response.json({ retcode: 0, data })
+  })
+  const dir = makeSnowLumaDir()
+  writeFileSync(join(dir, 'config', 'onebot.json'), JSON.stringify({
+    networks: {
+      httpServers: [{ host: '127.0.0.1', port: 31001, accessToken: 'agent-token' }],
+      wsServers: [{ host: '127.0.0.1', port: 31002 }],
+    },
+  }))
+  useDataDir(baseConfig(dir, 0))
+  const results = []
+  let calls = 0
+  const host = await mountHost({
+    agentDefaultModel: { currentSelection: () => ({ provider: 'test', model: 'test' }) },
+    llm: {
+      async *stream({ messages }) {
+        const last = messages.at(-1)
+        if (last.role === 'tool') {
+          results.push(JSON.parse(last.content[0].text))
+        } else if (last.content[0].text.includes('测试模拟联调')) {
+          yield { type: 'text-delta', text: '模拟回复' }
+        } else if (++calls === 1) {
+          yield { type: 'text-delta', text: '收到' }
+        } else {
+          yield {
+            type: 'tool-call-delta',
+            name: 'sendMessage',
+            argumentsDelta: JSON.stringify({ target: { kind: 'group', chatId: 'group:30001' }, text: '群消息' }),
+          }
+        }
+      },
+    },
+  }, plugin)
+  /** 发一条来自管理员的 OneBot 私聊推送。 */
+  function pushOwner(messageId) {
+    ws.dispatchEvent(new MessageEvent('message', { data: JSON.stringify({
+      post_type: 'message', message_type: 'private', self_id: Number(BOT_UIN),
+      user_id: 10002, message_id: messageId, time: Math.floor(Date.now() / 1000),
+      message: '请处理', raw_message: '请处理',
+    }) }))
+  }
+  /** 通过面板接口修改群写权限。 */
+  function setGroupWrite(write) {
+    return call(host.routes, '/luma/api/access', {
+      method: 'PUT', url: '/luma/api/access/group%3A30001', body: { write },
+    })
+  }
+  try {
+    assert.equal(host.routes.has('/luma/api/mock/chats'), devMode)
+    assert.equal(host.routes.has('/luma/api/agent/state'), devMode)
+    assert.ok(await waitFor(() => ws), '应该连到 WebSocket')
+    pushOwner(1)
+    const sent = await waitFor(() => httpCalls.find((item) => item.path === '/send_private_msg'))
+    assert.ok(sent, '应该回复管理员私聊')
+    assert.deepEqual(sent.body, { user_id: 10002, message: '收到', auto_escape: true })
+    assert.equal(sent.headers.authorization, 'Bearer agent-token')
+
+    assert.equal((await setGroupWrite(true)).write, true)
+    pushOwner(2)
+    await waitFor(() => results.length === 1)
+    assert.equal(results[0].ok, true)
+    const sentGroups = () => httpCalls.filter((item) => item.path === '/send_group_msg')
+    assert.deepEqual(sentGroups().map((item) => item.body), [
+      { group_id: 30001, message: '群消息', auto_escape: true },
+    ])
+
+    assert.equal((await setGroupWrite(false)).write, false)
+    pushOwner(3)
+    await waitFor(() => results.length === 2)
+    assert.match(results[1].error, /未开启写权限/)
+    assert.equal(sentGroups().length, 1)
+
+    assert.equal((await setGroupWrite(true)).write, true)
+    loginUin = 90001
+    pushOwner(4)
+    await waitFor(() => results.length === 3)
+    assert.match(results[2].error, /登录号与机器人 QQ 不一致/)
+    assert.equal(sentGroups().length, 1)
+
+    if (devMode) {
+      const previousCalls = httpCalls.filter((item) => item.path.startsWith('/send_')).length
+      const reply = await call(host.routes, '/luma/api/mock/send', {
+        method: 'POST',
+        body: { chatId: 'private:10000', senderUin: '10000', text: '测试模拟联调' },
+      })
+      assert.equal(reply.ok, true)
+      assert.ok(await waitFor(async () => {
+        const { chats } = await call(host.routes, '/luma/api/mock/chats')
+        return chats.some((chat) => chat.chatId === 'private:10000' && chat.last?.text === '模拟回复')
+      }))
+      assert.equal(httpCalls.filter((item) => item.path.startsWith('/send_')).length, previousCalls)
+    }
+  } finally {
+    host.dispose()
+  }
+}
+
+test('生产 Agent 从 OneBot 实时收发，群聊写权限撤销后立即拒发', (t) => verifyAgentGateway(t, false))
+test('开发 Agent 同时接入 OneBot 和独立的模拟 QQ', (t) => verifyAgentGateway(t, true))
 
 test('自测发送：走 SnowLuma 配置里的 OneBot HTTP 地址，把消息发给管理员号', async () => {
   const webui = await startFakeWebui()

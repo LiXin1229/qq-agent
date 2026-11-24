@@ -45,7 +45,7 @@ export interface ChatProvider {
   /** 列出机器人所在且可读的会话（群 + 私聊）。 */
   listContacts(): Contact[]
   /** 展开某个群的成员；会话不存在或不是群时返回 null。 */
-  listMembers(chatId: string): Contact[] | null
+  listMembers(chatId: string): Contact[] | null | Promise<Contact[] | null>
   /** 读某个会话最近的消息（按时间升序返回最后 limit 条）。 */
   readMessages(chatId: string, limit?: number): FeedRecord[]
 }

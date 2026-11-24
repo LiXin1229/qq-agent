@@ -33,7 +33,7 @@ export interface IngressOptions {
   /** 落盘后的分发出口（Signal 生成 / 会话路由接在这里）。 */
   dispatch: (rec: FeedRecord) => void
   /** 机器人自己的 QQ 号：用来硬过滤自发消息。 */
-  selfUin: string
+  selfUin: string | (() => string)
   /** 日志出口：单个事件处理异常时告警，不打断连接。 */
   log?: LogSink
 }
@@ -97,6 +97,8 @@ function isEmpty(ev: OnebotEvent): boolean {
  */
 export function createIngress(options: IngressOptions): Ingress {
   const { access, feed, dispatch, selfUin, log } = options
+  /** 实时处理使用当前配置的机器人号。 */
+  const currentSelfUin = (): string => typeof selfUin === 'function' ? selfUin() : selfUin
 
   /**
    * 处理一条 request：只落盘，不触发任何自动动作。
@@ -105,7 +107,7 @@ export function createIngress(options: IngressOptions): Ingress {
    * @returns 无。
    */
   function handleRequest(ev: OnebotEvent, chatId: string): void {
-    const rec = toFeedRecord(ev, chatId, null, { selfUin })
+    const rec = toFeedRecord(ev, chatId, null, { selfUin: currentSelfUin() })
     rec.text = JSON.stringify(ev)
     rec.segs = ['request']
     rec.mid = typeof ev.flag === 'string' && ev.flag !== '' ? ev.flag : rec.mid
@@ -144,9 +146,10 @@ export function createIngress(options: IngressOptions): Ingress {
       return
     }
     if (ev.post_type !== 'message' && ev.post_type !== 'message_sent') return
-    if (isSelf(ev, selfUin) || isEmpty(ev)) return
+    const botUin = currentSelfUin()
+    if (isSelf(ev, botUin) || isEmpty(ev)) return
 
-    const rec = toFeedRecord(ev, chatId, null, { selfUin })
+    const rec = toFeedRecord(ev, chatId, null, { selfUin: botUin })
     // 幂等命中（重复投递）不再分发，避免下游把同一条处理两次
     if (feed.append([rec]) > 0) {
       log?.debug(`${chatId} [${rec.src}] ${rec.nick}(${rec.uid}): ${rec.text}`)

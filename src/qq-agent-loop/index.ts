@@ -55,6 +55,8 @@ export interface AgentLoopOptions {
   stateFile?: string
   /** Complete authorized message history since the previous session. */
   recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
+  /** 开始执行前确认该唤醒的消息仍可读。 */
+  canRead?: (chatId: string) => boolean
   maxRounds?: number
 }
 
@@ -128,6 +130,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       entry.started = true
       save()
       try {
+        if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) return
         await runWake(
           {
             provider: options.provider,

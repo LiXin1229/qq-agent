@@ -48,7 +48,7 @@ export interface EventClientOptions {
   /** 收到一个事件就回调（不解析、不过滤——那是 ingress 的事）。 */
   onEvent: (ev: OnebotEvent) => void
   /** 期望的机器人号：事件 self_id 不符时丢弃并断开；空串表示不核对。 */
-  expectUin?: string
+  expectUin?: string | (() => string)
   /** 第一次「连接就绪且登录号核对通过」时回调（装配层在这里排 restart 回补）。 */
   onReady?: () => void
   /** 曾经就绪过、掉线后再连上且核对通过时回调（装配层记缺口、排 reconnect 回补）。 */
@@ -143,6 +143,11 @@ export function createEventClient(options: EventClientOptions): EventClient {
   const connectTimeoutMs = Math.max(1, options.connectTimeoutMs ?? 10_000)
   const wait = options.wait ?? defaultWait
   const factory: SocketFactory | null = options.socket ?? defaultSocketFactory()
+  /** 取当前配置的机器人号，运行中改号时下一条事件即时采用新值。 */
+  const expectedUin = (): string => {
+    const expected = options.expectUin
+    return (typeof expected === 'function' ? expected() : expected ?? '').trim()
+  }
 
   let started = false
   let stopped = false
@@ -194,7 +199,7 @@ export function createEventClient(options: EventClientOptions): EventClient {
     if (typeof ev.echo === 'string' && ev.echo !== '') return false
     if (typeof ev.post_type !== 'string') return false
 
-    const expected = (options.expectUin ?? '').trim()
+    const expected = expectedUin()
     const self = ev.self_id
     if (expected !== '' && self !== undefined && self !== null && String(self) !== expected) {
       log?.error(`OneBot 登错号：事件 self_id=${String(self)}，期望 ${expected}。断开连接并丢弃该事件`)
@@ -234,7 +239,7 @@ export function createEventClient(options: EventClientOptions): EventClient {
       let settled = false
       let opened = false
       /** 本次连接是否已通过登录号核对（没配 expectUin 时建连即视为通过）。 */
-      let verified = (options.expectUin ?? '').trim() === ''
+      let verified = expectedUin() === ''
 
       /**
        * 连接就绪（登录号核对通过才算）：首次触发 onReady；之后每次「掉线→再连上」触发 onReconnect。

@@ -69,7 +69,7 @@ export interface BackfillOptions {
   /** 取当前时刻，默认 Date.now；测试注入假时钟。 */
   now?: () => number
   /** 机器人 QQ 号：归一化时判定 atBot。 */
-  selfUin?: string
+  selfUin?: string | (() => string)
   /** 日志出口：单页失败、作业失败时告警。 */
   log?: LogSink
 }
@@ -202,7 +202,8 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
         break
       }
 
-      const records = page.map((msg) => toFeedRecord(msg, job.chatId, job.reason, { selfUin }))
+      const botUin = typeof selfUin === 'function' ? selfUin() : selfUin
+      const records = page.map((msg) => toFeedRecord(msg, job.chatId, job.reason, { selfUin: botUin }))
       feed.appendIfAbsent(records)
       collected.push(...records)
       fetched += page.length

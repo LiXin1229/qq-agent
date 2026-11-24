@@ -30,6 +30,8 @@ import { ChatGlyph, NavBar } from './ui'
 import type { NavItem } from './ui'
 import { ToastView, useToast } from './components/toast'
 
+const devMode = process.env.LUMA_DEV_MODE === '1'
+
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly NavItem[] = [
   { id: 'wizard', label: '向导' },
@@ -37,7 +39,7 @@ const MODULES: readonly NavItem[] = [
   { id: 'chat', label: '聊天' },
   { id: 'access', label: '会话权限' },
   { id: 'messages', label: '消息调试' },
-  { id: 'agent-debug', label: 'agent 调试' },
+  ...(devMode ? [{ id: 'agent-debug', label: 'agent 调试' }] : []),
 ]
 
 /** 当前选中的模块。 */
@@ -122,7 +124,7 @@ function readTab(): ModuleId {
       saved === 'chat' ||
       saved === 'access' ||
       saved === 'messages' ||
-      saved === 'agent-debug'
+      (devMode && saved === 'agent-debug')
     ) {
       return saved
     }
@@ -576,7 +578,7 @@ export function LumaPage(): React.ReactElement {
    */
   const onboarded = completed && !!savedConfig && savedConfig.botQQ.trim() !== '' && savedConfig.userQQ.trim() !== ''
   /** 没走完向导前只能停在向导，其他模块不放行。 */
-  const effectiveTab: ModuleId = onboarded ? tab : 'wizard'
+  const effectiveTab: ModuleId = onboarded ? (!devMode && tab === 'agent-debug' ? 'connect' : tab) : 'wizard'
 
   const badge = badgeOf(status, dirCheck, dir)
   /** QQ 进程接入的真实状态（SnowLuma 停了就不算已接入）。 */

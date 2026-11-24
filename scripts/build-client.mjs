@@ -7,8 +7,8 @@
 // 再把整段 CJS 代码塞进 factory 函数体里：局部 module / exports / require 正好对上。
 //
 // 用法：
-//   node scripts/build-client.mjs          构建一次
-//   node scripts/build-client.mjs --watch  监听源码，改一次重打一次（开发时用这个）
+//   node scripts/build-client.mjs                 构建一次（生产模式）
+//   node scripts/build-client.mjs --watch        监听源码，改一次重打一次（开发时用这个）
 
 import { build, context } from 'esbuild'
 import { readFileSync, writeFileSync, mkdirSync } from 'node:fs'
@@ -72,6 +72,7 @@ const options = {
   // react 和 DSH 的共享 UI 基元都由宿主的模块表提供，不能打进插件包里：
   // 打进包会复制一份实例，且 CSS Modules 会被 text loader 变成字符串而失效。
   external: ['react', '@deepseek-ai/dsh-client-ui-primitives'],
+  define: { 'process.env.LUMA_DEV_MODE': JSON.stringify(WATCH ? '1' : '0') },
   write: false,
   sourcemap: 'inline',
   legalComments: 'none',

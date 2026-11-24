@@ -272,10 +272,10 @@ export async function runTool(name: string, args: Record<string, unknown>, runti
  * @param runtime 执行环境。
  * @returns 会话或成员列表。
  */
-function queryContacts(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+async function queryContacts(args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
   const chatId = asText(args.chatId)
   if (chatId) {
-    const members = runtime.provider.listMembers(chatId)
+    const members = await runtime.provider.listMembers(chatId)
     if (!members) return fail(`不是群会话或不存在：${chatId}`)
     return ok({ chatId, members: members.map(contactView) })
   }
@@ -375,7 +375,10 @@ function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
  * @returns ok + mid。
  */
 async function sendMessage(args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
-  const target = asTarget(args.target) ?? { kind: 'private' as const, chatId: runtime.chatId }
+  const target = asTarget(args.target) ?? {
+    kind: runtime.chatId.startsWith('group:') ? 'group' : 'private',
+    chatId: runtime.chatId,
+  }
   const text = asText(args.text)
   if (!text) return fail('text 不能为空')
   const sent = await runtime.provider.sendMessage(target, text)

@@ -70,7 +70,7 @@ export interface FeedRuntimeOptions {
    *  传函数时每次现取（面板改号后立即生效）。 */
   ownerUin: string | (() => string)
   /** 机器人 QQ 号：硬过滤自发消息、判定 atBot。 */
-  selfUin: string
+  selfUin: string | (() => string)
   /** 取当前时刻，默认 Date.now；测试注入假时钟。 */
   now?: () => number
   /** 日志出口。 */

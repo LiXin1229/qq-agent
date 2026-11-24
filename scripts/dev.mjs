@@ -4,7 +4,8 @@
 //   - client/client.js 变化 → DSH 的 client-hmr 自动热替换插件，1~2 秒生效；
 //   - dist/host.js 变化    → 必须重启 DSH（宿主没有代码热替换）。
 //
-// 用法：npm run dev
+// 用法：
+//   npm run dev  持续构建开发版，提供真实 QQ 网关和 agent 调试页
 
 import { spawn } from 'node:child_process'
 import { dirname, join } from 'node:path'

@@ -17,14 +17,15 @@ import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
 import { registerRoutes } from './host/routes.js'
 import { createMockQQ, registerMockRoutes } from './mock-qq/index.js'
+import { createLiveChatProvider } from './onebot/chat-provider.js'
 import { createEventClient } from './onebot/gateway.js'
 import {
   createAgentLoop,
   createHostLlm,
   registerAgentRoutes,
 } from './qq-agent-loop/index.js'
-import type { HostDefaultModel, HostLlmService } from './qq-agent-loop/index.js'
-import { createFeedRuntime, fetchFriendHistory, fetchGroupHistory } from './qq-msg-store/index.js'
+import type { AgentLoop, AgentLoopOptions, HostDefaultModel, HostLlmService } from './qq-agent-loop/index.js'
+import { createFeedRuntime, fetchFriendHistory, fetchGroupHistory, type FeedRecord } from './qq-msg-store/index.js'
 import type { HostContext } from './types/host-context.js'
 
 /** 插件名：与 cordis.patch.yml 里的 id 一致，日志和面板里都按这个名字找它。 */
@@ -35,6 +36,7 @@ export const inject = ['webServer']
 
 /** 面板接口前缀，网页半边写死同一个值。 */
 const PREFIX = '/luma/api'
+const devMode = process.env.LUMA_DEV_MODE === '1'
 
 /**
  * 插件挂载入口，由 DSH 在激活该插件时调用。
@@ -43,16 +45,20 @@ const PREFIX = '/luma/api'
 export function apply(ctx: HostContext): void {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
-  let cancelAgentTasks: (() => void) | undefined
-  const control = createControl(logger, () => cancelAgentTasks?.())
-  // 权限 / 存储 / 回补的运行时；机器人号取当前配置快照（改号后靠重启跟随），
-  // 主人号每次现取（权限短路与投递判定立即跟随）。
-  const settings = control.config().config
+  let liveAgent: AgentLoop | undefined
+  let accountChanged = false
+  const control = createControl(logger, () => {
+    accountChanged = true
+    liveAgent?.cancelForAccountChange()
+  })
+  let dispatchLive: ((rec: FeedRecord) => void) | undefined
+  let active = true
   const runtime = createFeedRuntime({
     // 主人号每次现取：面板改号后权限短路与回补立即跟随（与 Policy 热生效口径一致）
     ownerUin: () => control.config().config.userQQ,
-    selfUin: settings.botQQ,
+    selfUin: () => control.config().config.botQQ,
     log: logger.child('store'),
+    dispatch: (rec) => dispatchLive?.(rec),
     // 回补靠它拉网关历史；地址每次现读，面板改了配置下一轮自动生效
     fetch: async (chatId, page) => {
       const endpoint = control.endpoint()
@@ -69,6 +75,26 @@ export function apply(ctx: HostContext): void {
     },
   })
 
+  const liveChat = createLiveChatProvider({
+    runtime,
+    account: () => control.config().config,
+    endpoint: () => control.endpoint(),
+    active: () => active,
+  })
+
+  /** 真实和模拟 Agent 复用模型接入，各自管理状态和生命周期。 */
+  function startAgent(options: Omit<AgentLoopOptions, 'llm' | 'log'>): AgentLoop {
+    return createAgentLoop({
+      ...options,
+      llm: () =>
+        createHostLlm({
+          getLlm: () => ctx.get('llm') as HostLlmService | undefined,
+          getModel: () => ctx.get('agentDefaultModel') as HostDefaultModel | undefined,
+        }),
+      log: (line) => log.info(line),
+    })
+  }
+
   const webServer = ctx.webServer
   if (!webServer) {
     log.warn('宿主没有 webServer 服务，面板接口不注册（后台的 SnowLuma 管理照常）')
@@ -80,7 +106,9 @@ export function apply(ctx: HostContext): void {
       control,
       runtime,
     })
+  }
 
+  if (webServer && devMode) {
     // mock-qq：agent 调试面板用的模拟 QQ（内存态，不连 SnowLuma、不写 feed）。
     const mock = createMockQQ(Date.now, dataDir('mock-qq.json'))
     registerMockRoutes({
@@ -92,39 +120,49 @@ export function apply(ctx: HostContext): void {
 
     // agent-loop：面板上以人类身份发的每条消息都会回调到 handle；
     // 模型走宿主 llm 服务（每次唤醒现取，服务后注册也能用上）。
-    const agent = createAgentLoop({
+    const mockAgent = startAgent({
       provider: mock.provider,
       stateFile: dataDir('mock-agent.json'),
       recoveryMessages: () => mock.provider.listContacts().flatMap(
         (chat) => mock.provider.readMessages(chat.chatId, Infinity),
       ),
-      llm: () =>
-        createHostLlm({
-          getLlm: () => ctx.get('llm') as HostLlmService | undefined,
-          getModel: () => ctx.get('agentDefaultModel') as HostDefaultModel | undefined,
-        }),
-      now: () => Date.now(),
-      log: (line) => log.info(line),
     })
-    ctx.effect(() => () => agent.close(), 'luma: agent 任务恢复')
-    cancelAgentTasks = agent.cancelForAccountChange
+    ctx.effect(() => () => mockAgent.close(), 'luma: 模拟 Agent')
     registerAgentRoutes({
       webServer,
       effect: (install, label) => ctx.effect(install, label),
       prefix: PREFIX,
-      agent,
+      agent: mockAgent,
     })
-    mock.setAgent((rec) => agent.handle(rec))
+    mock.setAgent((rec) => mockAgent.handle(rec))
   }
 
   // OneBot 事件接入（分步实现方案第 0 步）：连 SnowLuma 的正向 WS 收全量事件。
   // 地址每次尝试都现读，面板改了 SnowLuma 目录 / 机器人号下一轮自动生效。
   const live = createEventClient({
     endpoint: () => control.endpoint(),
-    expectUin: settings.botQQ,
+    expectUin: () => control.config().config.botQQ,
     onEvent: (ev) => {
-      // log.debug(`raw event: ${ev.post_type} ${JSON.stringify(ev).slice(0, 300)}`)
-      runtime.ingress.onEvent(ev)
+      const { botQQ, userQQ } = control.config().config
+      const verified = botQQ !== '' && userQQ !== '' && botQQ !== userQQ && String(ev.self_id ?? '') === botQQ
+      if (active && verified) {
+        if (!liveAgent) {
+          const loop = startAgent({
+            provider: liveChat.provider,
+            stateFile: dataDir('agent.json'),
+            canRead: (chatId) => runtime.access.canRead(chatId),
+          })
+          liveAgent = loop
+          if (accountChanged) loop.cancelForAccountChange()
+          liveChat.provider.onMessage((rec) => loop.handle(rec))
+        }
+        dispatchLive = liveChat.dispatch
+      }
+      try {
+        runtime.ingress.onEvent(ev)
+      } finally {
+        dispatchLive = undefined
+      }
     },
     // 连接就绪 + 登录号核对通过（self_id 不符的会被丢弃并断开）→ 排一次 restart 回补；
     // 上面 SnowLuma 启动后那条仍然保留：没配 WS 地址时靠它兜底
@@ -135,6 +173,8 @@ export function apply(ctx: HostContext): void {
 
   ctx.effect(
     () => () => {
+      active = false
+      liveAgent?.close()
       // 卸载即 flush，不挂 process.on('exit')
       void runtime.close()
     },
