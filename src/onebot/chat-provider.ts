@@ -74,6 +74,13 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       }) as { message_id?: string | number } | null | undefined
       return { ok: true, mid: data?.message_id == null ? null : String(data.message_id) }
     },
+    async notifyTyping(chatId, isReplyPending) {
+      const id = targetId(chatId, 'private')
+      if (id === null || chatId !== access.ownerChatId() || !access.canWrite(chatId)) return
+      const { target } = await verifyEndpoint()
+      if (!isReplyPending() || !access.canWrite(chatId)) return
+      await action(target, 'set_input_status', { user_id: id, event_type: 1 })
+    },
     onMessage(handler) {
       listeners.add(handler)
       return () => { listeners.delete(handler) }

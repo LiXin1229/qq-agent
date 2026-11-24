@@ -138,7 +138,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     enqueue(entry)
   }
 
-  function enqueue(entry: PendingWake): void {
+  function enqueue(entry: PendingWake, fromIncomingMessage = false): void {
     const wake = entry.wake
     const gen = generation
     queue.push(async () => {
@@ -146,6 +146,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       entry.started = !entry.offline
       save()
       let completed = false
+      let replyPending = true
       try {
         if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) {
           completed = true
@@ -168,7 +169,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           wake.rec = first.rec
         }
         const request = recoveryState.offline
-        const ownerReply = wake.kind === 'master' && wake.rec.src === 'live' && wake.rec.uid === options.provider.ownerUin
+        const liveOwnerMessage = wake.kind === 'master' && wake.rec.src === 'live' && wake.rec.uid === options.provider.ownerUin
+        if (liveOwnerMessage && fromIncomingMessage && !entry.offline) {
+          void options.provider.notifyTyping?.(wake.rec.chatId, () => replyPending && gen === generation).catch(() => {})
+        }
+        const ownerReply = liveOwnerMessage
           && request?.since === null && request.askedAt !== undefined && wake.rec.at >= Math.floor(request.askedAt / 1000) * 1000
         completed = await runWake(
           {
@@ -213,6 +218,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       } catch (error) {
         log('error', `agent 运行失败：${error instanceof Error ? error.message : String(error)}`)
       } finally {
+        replyPending = false
         // 唤醒里的工具可能新建 / 取消 / 改了定时，唤醒结束后重新上弦（否则新定时永远等不到 tick）
         if (gen === generation) {
           if (completed || !entry.offline) pending.splice(pending.indexOf(entry), 1)
@@ -238,7 +244,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const items = entries.map(entry => entry.wake).filter(wake => wake.kind === 'judge' || wake.kind === 'subscription')
     if (!windows || !items.length || rec.src === 'backfill') {
       save()
-      for (const entry of entries) enqueue(entry)
+      for (const entry of entries) enqueue(entry, true)
       return
     }
     // Replace this record's routed wakes with one durable batch before checkpointing seen IDs.

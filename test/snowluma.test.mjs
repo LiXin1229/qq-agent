@@ -873,10 +873,16 @@ async function verifyAgentGateway(t, devMode) {
     else delete globalThis.WebSocket
   })
   const httpCalls = []
+  const firstReply = Promise.withResolvers()
+  const firstTyping = Promise.withResolvers()
   let loginUin = Number(BOT_UIN)
   t.mock.method(globalThis, 'fetch', async (url, options) => {
     const path = new URL(url).pathname
     httpCalls.push({ path, headers: options.headers, body: JSON.parse(options.body) })
+    if (path === '/set_input_status') {
+      await firstTyping.promise
+      return Response.json({ retcode: 1404, message: 'unknown action' })
+    }
     const data = path === '/get_login_info' ? { user_id: loginUin } : { messages: [], message_id: 42 }
     return Response.json({ retcode: 0, data })
   })
@@ -900,6 +906,7 @@ async function verifyAgentGateway(t, devMode) {
         } else if (last.content[0].text.includes('测试模拟联调')) {
           yield { type: 'text-delta', text: '模拟回复' }
         } else if (++calls === 1) {
+          await firstReply.promise
           yield { type: 'text-delta', text: '收到' }
         } else {
           yield {
@@ -930,10 +937,18 @@ async function verifyAgentGateway(t, devMode) {
     assert.equal(host.routes.has('/luma/api/agent/state'), devMode)
     assert.ok(await waitFor(() => ws), '应该连到 WebSocket')
     pushOwner(1)
+    const typingCalls = () => httpCalls.filter((item) => item.path === '/set_input_status')
+    const typing = await waitFor(() => typingCalls()[0])
+    assert.deepEqual(typing.body, { user_id: 10002, event_type: 1 })
+    assert.equal(typing.headers.authorization, 'Bearer agent-token')
+    assert.equal(calls, 1, '模型调用不等待输入状态接口返回')
+    firstReply.resolve()
     const sent = await waitFor(() => httpCalls.find((item) => item.path === '/send_private_msg'))
-    assert.ok(sent, '应该回复管理员私聊')
+    assert.ok(sent, '输入状态接口挂起期间仍应回复管理员私聊')
     assert.deepEqual(sent.body, { user_id: 10002, message: '收到', auto_escape: true })
     assert.equal(sent.headers.authorization, 'Bearer agent-token')
+    assert.equal(typingCalls().length, 1)
+    firstTyping.resolve()
 
     assert.equal((await setGroupWrite(true)).write, true)
     pushOwner(2)
@@ -951,11 +966,13 @@ async function verifyAgentGateway(t, devMode) {
     assert.equal(sentGroups().length, 1)
 
     assert.equal((await setGroupWrite(true)).write, true)
+    const authorizedTypingCount = typingCalls().length
     loginUin = 90001
     pushOwner(4)
     await waitFor(() => results.length === 3)
     assert.match(results[2].error, /登录号与机器人 QQ 不一致/)
     assert.equal(sentGroups().length, 1)
+    assert.equal(typingCalls().length, authorizedTypingCount)
 
     if (devMode) {
       const previousCalls = httpCalls.filter((item) => item.path.startsWith('/send_')).length
@@ -969,8 +986,11 @@ async function verifyAgentGateway(t, devMode) {
         return chats.some((chat) => chat.chatId === 'private:10000' && chat.last?.text === '模拟回复')
       }))
       assert.equal(httpCalls.filter((item) => item.path.startsWith('/send_')).length, previousCalls)
+      assert.equal(typingCalls().length, authorizedTypingCount)
     }
   } finally {
+    firstReply.resolve()
+    firstTyping.resolve()
     host.dispose()
   }
 }

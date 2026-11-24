@@ -40,6 +40,8 @@ export interface ChatProvider {
   readonly ownerUin: string
   /** 发一条文字消息；返回投递结果与消息 id。 */
   sendMessage(target: SendTarget, text: string): Promise<{ ok: boolean; mid: string | null }>
+  /** 通知主人私聊正在输入；异步检查后仅在回复仍在处理时发送。 */
+  notifyTyping?(chatId: string, isReplyPending: () => boolean): Promise<void>
   /** 订阅新消息事件；返回退订函数。每条消息回调一次，形状与 feed 落盘记录一致。 */
   onMessage(handler: (rec: FeedRecord) => void): () => void
   /** 列出机器人所在且可读的会话（群 + 私聊）。 */
