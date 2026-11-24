@@ -6,6 +6,7 @@
 // 面板通过 registerAgentRoutes 读取 snapshot() 观察现场。
 // 目录外部（host.ts / 面板）只允许从本文件导入。
 
+import { createMessageWindows } from './message-windows.js'
 import { openAgentState, type PendingWake } from './persistence.js'
 import { recoverAgent } from './recovery.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
@@ -19,6 +20,7 @@ import { isJobTerminal } from './store.js'
 import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
 
 // 目录外部只从这里导入：运行时工厂 + HTTP 路由 + 关键类型。
+export { createMessageWindows } from './message-windows.js'
 export { registerAgentRoutes } from './routes.js'
 export type { RegisterAgentRoutesOptions } from './routes.js'
 export { createHostLlm } from './llm.js'
@@ -52,6 +54,8 @@ export interface AgentLoopOptions {
   /** 额外日志出口（宿主 logger）。 */
   log?: (line: string) => void
   /** 单次唤醒最多跑几轮，默认 6。 */
+  messageWindows?: ReturnType<typeof createMessageWindows>
+  windowFile?: string
   stateFile?: string
   /** Complete authorized message history since the previous session. */
   recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
@@ -84,6 +88,13 @@ export interface AgentLoop {
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? Date.now
   const { store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
+  const windows = options.messageWindows ?? (options.windowFile ? createMessageWindows(options.windowFile, now) : undefined)
+  const buffers = new Map<string, { entry: PendingWake; timer: ReturnType<typeof setTimeout> }>()
+  function clearWindows() {
+    for (const { timer } of buffers.values()) clearTimeout(timer)
+    buffers.clear()
+    windows?.clear()
+  }
   const queue = createSerialQueue()
   /** 最近活动日志。 */
   let events: AgentEvent[] = []
@@ -131,6 +142,22 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       save()
       try {
         if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) return
+        if (wake.kind === 'batch') {
+          wake.items = wake.items.flatMap((item): typeof wake.items => {
+            if (item.kind === 'subscription') {
+              const sub = store.subscription(item.subscriptionId)
+              return sub && !store.jobEnded(sub.jobId) && (sub.status === 'active' || sub.once) ? [item] : []
+            }
+            const subscriptionIds = item.subscriptionIds.filter(id => {
+              const sub = store.subscription(id)
+              return sub?.status === 'active' && !store.jobEnded(sub.jobId)
+            })
+            return subscriptionIds.length ? [{ ...item, subscriptionIds }] : []
+          })
+          const first = wake.items[0]
+          if (!first) return
+          wake.rec = first.rec
+        }
         await runWake(
           {
             provider: options.provider,
@@ -157,7 +184,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     })
   }
 
-  const router = createRouter({ provider: options.provider, store, now, dispatch, log })
+  const router = createRouter({ provider: options.provider, store, now, dispatch, log, observe: windows?.observe })
   const schedulerRunner = createSchedulerRunner({ store, now, dispatch, log })
   function handle(rec: FeedRecord): void {
     if (!accept(rec)) return
@@ -165,11 +192,40 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     routing = entries
     try {
       router.handle(rec)
-      save()
     } finally {
       routing = null
     }
-    for (const entry of entries) enqueue(entry)
+    const items = entries.map(entry => entry.wake).filter(wake => wake.kind === 'judge' || wake.kind === 'subscription')
+    if (!windows || !items.length || rec.src === 'backfill') {
+      save()
+      for (const entry of entries) enqueue(entry)
+      return
+    }
+    // Replace this record's routed wakes with one durable batch before checkpointing seen IDs.
+    pending.splice(pending.length - entries.length, entries.length)
+    const seconds = windows.settings(rec.chatId).seconds
+    const buffer = buffers.get(rec.chatId)
+    if (buffer && buffer.entry.wake.kind === 'batch') {
+      if (seconds > 0) {
+        buffer.entry.wake.items.push(...items)
+        save()
+        return
+      }
+      clearTimeout(buffer.timer)
+      buffers.delete(rec.chatId)
+    }
+    const entry: PendingWake = { started: false, wake: { kind: 'batch', rec, items } }
+    pending.push(entry)
+    save()
+    if (buffer) enqueue(buffer.entry)
+    if (!seconds) enqueue(entry)
+    else {
+      const timer = setTimeout(() => {
+        buffers.delete(rec.chatId)
+        enqueue(entry)
+      }, seconds * 1000)
+      buffers.set(rec.chatId, { entry, timer })
+    }
   }
 
   let closed = false
@@ -196,6 +252,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       else handle(rec)
     },
     close() {
+      clearWindows()
       closed = true
       generation += 1
       schedulerRunner.stop()
@@ -203,6 +260,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
     snapshot() {
       return {
+        messageWindows: windows?.snapshot(options.provider.listContacts().map(c => c.chatId)),
         busy: queue.size() > 0,
         queue: queue.size(),
         jobs: store.jobs(),
@@ -213,6 +271,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     },
 
     cancelForAccountChange() {
+      clearWindows()
       generation += 1
       recovering = false
       arriving.length = 0
@@ -226,6 +285,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     },
 
     reset() {
+      clearWindows()
       generation += 1
       schedulerRunner.stop()
       recovering = false

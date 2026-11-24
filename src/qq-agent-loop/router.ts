@@ -13,6 +13,7 @@ import type { AgentEventKind, Subscription, WakeCause } from './types.js'
 
 /** 路由依赖。 */
 export interface RouterOptions {
+  observe?(chatId: string): void
   /** QQ 抽象（只看 ownerUin / selfUin）。 */
   provider: ChatProvider
   /** 实体仓库（查订阅、改触发状态、记账本）。 */
@@ -48,6 +49,8 @@ export function createRouter(options: RouterOptions): Router {
       log('message', `${rec.nick}(${rec.uid}) @ ${rec.chatId}：${oneLine(rec.text)}`)
 
       /** 落在本条消息上的活跃订阅（范围匹配）。 */
+      if (rec.src !== 'backfill' && store.subscriptions().some(item => item.status === 'active' &&
+        !store.jobEnded(item.jobId) && item.scope.some(scope => scope.chatId === rec.chatId))) options.observe?.(rec.chatId)
       const watches = store.subscriptions().filter((item) => item.status === 'active' && inScope(item, rec))
       // 兜底守卫生效后的订阅（关联任务已结束时直接关掉，不再参与判定）
       const liveWatches: Subscription[] = []

@@ -445,3 +445,64 @@ test('restart consumes an offline reply before the overdue reminder, once across
     rmSync(dir, { recursive: true, force: true })
   }
 })
+
+test('traffic recommendation and editable conversation overrides', async () => {
+  const { createMessageWindows } = await loadModule('qq-agent-loop/message-windows')
+  const dir = mkdtempSync(join(tmpdir(), 'message-windows-'))
+  try {
+    const file = join(dir, 'windows.json')
+    let now = 0
+    const windows = createMessageWindows(file, () => now)
+    for (let period = 0; period < 6; period++) {
+      now = period * 300000
+      for (let message = 0; message < 15; message++) windows.observe('group:1')
+    }
+    assert.equal(windows.settings('group:1').recommendedSeconds, 180)
+    for (let i = 0; i < 5; i++) windows.observe('group:2')
+    writeFileSync(file, JSON.stringify({ conversations: { 'group:2': 0 } }))
+    assert.deepEqual(windows.settings('group:2'), { recommendedSeconds: 30, seconds: 0 })
+    now += 120000
+    assert.deepEqual(windows.settings('group:2'), { recommendedSeconds: 5, seconds: 0 })
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('keyword and semantic subscriptions share a window and immediate mode runs once per message', async () => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const dir = mkdtempSync(join(tmpdir(), 'agent-windows-'))
+  let agent
+  try {
+    const chatId = 'group:30001'
+    const stateFile = join(dir, 'agent.json')
+    const windowFile = join(dir, 'windows.json')
+    const subscriptions = [{ type: 'keyword', keywords: ['hit'] }, { type: 'semantic', instruction: 'check' }]
+      .map((trigger, i) => ({ id: 'sub-' + i, title: 'watch', trigger, jobId: null, scope: [{ chatId, senders: null }],
+        once: false, triggerAction: 'report', status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }))
+    writeFileSync(stateFile, JSON.stringify({ subscriptions, jobs: [], schedulers: [] }))
+    writeFileSync(windowFile, JSON.stringify({ conversations: { [chatId]: 1 } }))
+    const mock = createMockQQ(Date.now)
+    const calls = []
+    agent = createAgentLoop({ stateFile, windowFile, provider: mock.provider,
+      llm: () => ({ async chat(input) { calls.push(JSON.stringify(input)); return say('') } }) })
+    await agent.idle()
+    mock.setAgent(rec => agent.handle(rec))
+    mock.send(chatId, '20001', 'hit one')
+    mock.send(chatId, '20001', 'hit two')
+    assert.equal(calls.length, 0)
+    await new Promise(resolve => setTimeout(resolve, 1100))
+    await agent.idle()
+    assert.equal(calls.length, 1)
+    assert.match(calls[0], /hit one/)
+    assert.match(calls[0], /hit two/)
+    writeFileSync(windowFile, JSON.stringify({ conversations: { [chatId]: 0 } }))
+    mock.send(chatId, '20001', 'hit three')
+    mock.send(chatId, '20001', 'hit four')
+    await agent.idle()
+    assert.equal(calls.length, 3)
+  } finally {
+    agent?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})

@@ -116,7 +116,9 @@ export interface Scheduler {
 }
 
 /** 一次唤醒的来源。 */
-export type WakeCause =
+export type SubscriptionWake = Extract<SingleWake, { kind: 'judge' | 'subscription' }>
+export type WakeCause = SingleWake | { kind: 'batch'; rec: FeedRecord; items: SubscriptionWake[] }
+type SingleWake =
   /** 主人私聊消息：必定唤醒；同一条消息若落在订阅的监听范围里，AI 还要顺手判定。 */
   | { kind: 'master'; rec: FeedRecord; subscriptionIds: string[] }
   /** 有 reply / semantic 订阅落在该会话：唤醒让 AI 判断是否命中。 */
@@ -154,6 +156,7 @@ export interface AgentEvent {
 
 /** 面板轮询拿到的一帧 agent 状态。 */
 export interface AgentSnapshot {
+  messageWindows?: Record<string, { recommendedSeconds: number; seconds: number }>
   /** 队列里还有任务（含正在跑的那个）。 */
   busy: boolean
   /** 待执行任务数。 */

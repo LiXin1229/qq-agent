@@ -159,6 +159,10 @@ function sendsToOwner(name: string, args: Record<string, unknown>, provider: Cha
  * @returns 任务 id；没有返回 null。
  */
 function initialJobId(store: EntityStore, wake: WakeCause): string | null {
+  if (wake.kind === 'batch') {
+    const jobs = new Set(wake.items.map(item => initialJobId(store, item)))
+    return jobs.size === 1 ? (jobs.values().next().value ?? null) : null
+  }
   if (wake.kind === 'subscription') return wake.jobId
   if (wake.kind === 'scheduler') return wake.jobId
   if (wake.kind === 'judge') {

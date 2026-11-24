@@ -12,6 +12,7 @@
 // 注意：这个文件是 TypeScript 源码，DSH 实际加载的是 scripts/build-host.mjs 打出来的 dist/host.js。
 // 改完必须 `npm run build:host` 并重启 DSH。
 
+import { createMessageWindows } from './qq-agent-loop/index.js'
 import { dataDir } from './core/store.js'
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
@@ -45,6 +46,8 @@ const devMode = process.env.LUMA_DEV_MODE === '1'
 export function apply(ctx: HostContext): void {
   const logger = createLogger({ dsh: ctx })
   const log = logger.child('core')
+  const windowFile = dataDir('message-windows.json')
+  const liveWindows = createMessageWindows(windowFile, Date.now)
   let liveAgent: AgentLoop | undefined
   let accountChanged = false
   const control = createControl(logger, () => {
@@ -86,6 +89,7 @@ export function apply(ctx: HostContext): void {
   function startAgent(options: Omit<AgentLoopOptions, 'llm' | 'log'>): AgentLoop {
     return createAgentLoop({
       ...options,
+      windowFile,
       llm: () =>
         createHostLlm({
           getLlm: () => ctx.get('llm') as HostLlmService | undefined,
@@ -105,6 +109,7 @@ export function apply(ctx: HostContext): void {
       prefix: PREFIX,
       control,
       runtime,
+      messageWindows: () => liveWindows.snapshot(liveChat.provider.listContacts().map(chat => chat.chatId)),
     })
   }
 
@@ -149,6 +154,7 @@ export function apply(ctx: HostContext): void {
         if (!liveAgent) {
           const loop = startAgent({
             provider: liveChat.provider,
+            messageWindows: liveWindows,
             stateFile: dataDir('agent.json'),
             canRead: (chatId) => runtime.access.canRead(chatId),
           })

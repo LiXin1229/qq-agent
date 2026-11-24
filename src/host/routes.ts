@@ -14,6 +14,7 @@ type Handler = (req: HttpRequest, res: HttpResponse) => unknown | Promise<unknow
 
 /** 注册路由需要的依赖。 */
 export interface RegisterRoutesOptions {
+  messageWindows?: () => Record<string, { recommendedSeconds: number; seconds: number }>
   /** 宿主提供的面板 HTTP 服务。 */
   webServer: WebServerService
   /** 宿主生命周期注册器（ctx.effect），用来在插件卸载时摘掉路由。 */
@@ -215,6 +216,7 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
     }
   }
 
+  route('/message-windows', () => ({ ok: true, conversations: options.messageWindows?.() ?? {} }))
   route('/status', () => control.status())
 
   route('/config', async (req) => {

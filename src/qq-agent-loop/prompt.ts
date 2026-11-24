@@ -140,7 +140,10 @@ export function buildUserPrompt(input: {
   }
 
   lines.push('# 触发来源')
-  if (wake.kind === 'master') {
+  if (wake.kind === 'batch') {
+    lines.push('按顺序处理本批消息。subscription 项已命中，直接执行 triggerAction。judge 项按各自 subscriptionIds 判断，命中时调用 triggerSubscription。')
+    for (const item of wake.items) lines.push(JSON.stringify(item))
+  } else if (wake.kind === 'master') {
     lines.push('主人私聊消息（必定唤醒）。')
     if (wake.subscriptionIds.length > 0) {
       lines.push(`另外，订阅 ${wake.subscriptionIds.join('、')} 落在这条消息上：如果它满足条件，调用 triggerSubscription 并按其 triggerAction 继续。`)
