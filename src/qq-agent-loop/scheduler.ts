@@ -7,7 +7,7 @@
 //   - 定时器 unref，不阻塞宿主进程退出。
 
 import type { EntityStore } from './store.js'
-import type { AgentEventKind, WakeCause } from './types.js'
+import type { AgentEventKind, Scheduler, WakeCause } from './types.js'
 import { nextCronRun } from './cron.js'
 
 /** 单次等待上限：兜底系统休眠 / 时钟调整。 */
@@ -33,6 +33,8 @@ export interface SchedulerRunner {
   stop(): void
   /** 立即检查一次到期定时（测试直接调用，不等真实计时器）。 */
   tick(): void
+  /** 处理主人对一项离线待补定时的决定。 */
+  resolveMissed(scheduler: Scheduler, run: boolean): void
   /**
    * 定时集合被改动后重新上弦。
    * 唤醒过程中的工具（scheduler 创建 / 取消、job 更新）改了实体，
@@ -81,6 +83,32 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
     ;(timer as unknown as { unref?: () => void }).unref?.()
   }
 
+  /** 正常到期和主人批准的补执行共用唤醒和任务账本。 */
+  function fire(scheduler: Scheduler, at: number, missedRunAt?: number): void {
+    const { id, title, jobId, trigger, triggerAction } = scheduler
+    const missed = missedRunAt !== undefined
+    const nextRunAt = trigger.type === 'once' ? null : missed ? scheduler.nextRunAt
+      : nextCronRun(trigger.expression, at, trigger.timezone)
+    store.updateScheduler(id, {
+      lastRunAt: at,
+      runCount: scheduler.runCount + 1,
+      nextRunAt,
+      ...(trigger.type === 'once' ? { status: 'ended' as const } : {}),
+      ...(missed ? { missedRunAt: null } : {}),
+    })
+
+    if (jobId) {
+      store.addToolResult(jobId, {
+        name: 'scheduler',
+        params: { id },
+        returns: { ok: true, triggerAction, nextRunAt, ...(missed ? { missedRunAt } : {}) },
+        at,
+      })
+    }
+    log('wake', `定时 ${id} ${missed ? '补执行' : '到点'}：${title}（动作：${triggerAction}）`)
+    dispatch({ kind: 'scheduler', schedulerId: id, jobId, triggerAction, ...(missed ? { missedRunAt } : {}) })
+  }
+
   /**
    * 检查并触发所有到期定时，然后重新上弦。
    * @returns 无。
@@ -100,32 +128,7 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
         continue
       }
 
-      const jobId = scheduler.jobId
-      const isOnce = scheduler.trigger.type === 'once'
-      const nextRunAt =
-        scheduler.trigger.type === 'cron'
-          ? nextCronRun(scheduler.trigger.expression, at, scheduler.trigger.timezone)
-          : null
-
-      store.updateScheduler(scheduler.id, {
-        lastRunAt: at,
-        runCount: scheduler.runCount + 1,
-        nextRunAt,
-        // 一次性定时触发后自动结束
-        ...(isOnce ? { status: 'ended' as const } : {}),
-      })
-
-      if (jobId) {
-        store.addToolResult(jobId, {
-          name: 'scheduler',
-          params: { id: scheduler.id },
-          returns: { ok: true, triggerAction: scheduler.triggerAction, nextRunAt },
-          at,
-        })
-      }
-
-      log('wake', `定时 ${scheduler.id} 到点：${scheduler.title}（动作：${scheduler.triggerAction}）`)
-      dispatch({ kind: 'scheduler', schedulerId: scheduler.id, jobId, triggerAction: scheduler.triggerAction })
+      fire(scheduler, at)
     }
 
     arm()
@@ -146,6 +149,14 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
     },
 
     tick,
+
+    resolveMissed(scheduler, run) {
+      if (run) fire(scheduler, now(), scheduler.missedRunAt)
+      else store.updateScheduler(scheduler.id, {
+        missedRunAt: null,
+        ...(scheduler.trigger.type === 'once' ? { status: 'ended' as const, nextRunAt: null } : {}),
+      })
+    },
 
     refresh() {
       arm()

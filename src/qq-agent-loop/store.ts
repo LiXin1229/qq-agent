@@ -73,6 +73,7 @@ export interface CreateSchedulerInput {
 export interface UpdateSchedulerInput {
   status?: Scheduler['status']
   nextRunAt?: number | null
+  missedRunAt?: number | null
   lastRunAt?: number | null
   runCount?: number
 }
@@ -184,6 +185,7 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
           if (scheduler.jobId !== id || scheduler.status !== 'active') continue
           scheduler.status = 'ended'
           scheduler.nextRunAt = null
+          delete scheduler.missedRunAt
           closed.schedulers.push(scheduler.id)
         }
       }
@@ -269,6 +271,8 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
       if (!scheduler) return null
       if (patch.status !== undefined) scheduler.status = patch.status
       if (patch.nextRunAt !== undefined) scheduler.nextRunAt = patch.nextRunAt
+      if (patch.status === 'ended' || patch.missedRunAt === null) delete scheduler.missedRunAt
+      else if (patch.missedRunAt !== undefined) scheduler.missedRunAt = patch.missedRunAt
       if (patch.lastRunAt !== undefined) scheduler.lastRunAt = patch.lastRunAt
       if (patch.runCount !== undefined) scheduler.runCount = patch.runCount
       return scheduler

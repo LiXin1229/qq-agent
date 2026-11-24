@@ -30,6 +30,7 @@ export function buildSystemPrompt(): string {
     '- 不再需要盯某条消息时，用 subscription（id + status=ended）取消它；不要为此停掉整个任务。',
     '- 需要在未来某个时间点或按周期自动唤醒自己（提醒、定时检查）时，用 scheduler 工具：一次性用 once（at 为毫秒时间戳），周期用 cron（5 段表达式，按 Asia/Shanghai）。',
     '- 用 scheduler 后要核对返回的 nextRunAtLocal 是否等于主人要求的时间；不一致就取消后重建。',
+    '- 标为离线待补的定时由程序根据主人明确的私聊回复处理。主人询问时可提示回复「查看待补定时」，不要用普通工具代替该流程。',
     '- 当「触发来源」显示某个订阅被命中时，必须执行它的触发动作。',
     '- 工具返回 triggerAction 时，按它继续推进，直到确实不需要再调用工具。',
     '- 任务状态含义：needs_info 缺信息、running 推进中、done 完成、stopped 停止。任务有新进展就及时更新 abstract。',
@@ -123,6 +124,7 @@ export function buildUserPrompt(input: {
       const timezone = scheduler.trigger.type === 'cron' ? scheduler.trigger.timezone : DEFAULT_TIMEZONE
       lines.push(`  下次：${formatZoned(scheduler.nextRunAt, timezone)}`)
     }
+    if (scheduler.missedRunAt !== undefined) lines.push('  有离线待补的轮次，等待主人决定。')
     lines.push(`  动作：${scheduler.triggerAction}（已触发 ${scheduler.runCount} 次）`)
   }
   lines.push('')
@@ -152,7 +154,8 @@ export function buildUserPrompt(input: {
     lines.push(`存在待判定的订阅：${wake.subscriptionIds.join('、')}。`)
     lines.push('如果本条消息满足其中某个订阅的条件，调用 triggerSubscription 并按其 triggerAction 继续；否则不要调用任何工具。')
   } else if (wake.kind === 'scheduler') {
-    lines.push(`定时 ${wake.schedulerId} 到点。`)
+    lines.push(wake.missedRunAt === undefined ? `定时 ${wake.schedulerId} 到点。`
+      : `主人已确认补执行定时 ${wake.schedulerId}，原定时间 ${fmtTime(wake.missedRunAt)}。`)
     lines.push(`触发动作：${wake.triggerAction}`)
     if (wake.jobId) lines.push(`关联任务：${wake.jobId}`)
     lines.push('请执行触发动作。')

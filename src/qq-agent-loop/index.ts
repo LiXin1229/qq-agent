@@ -7,6 +7,7 @@
 // 目录外部（host.ts / 面板）只允许从本文件导入。
 
 import { createMessageWindows } from './message-windows.js'
+import { interpretMissedScheduleReply, missedScheduleNotice, parseMissedScheduleCommand, pendingMissedSchedules } from './missed-schedules.js'
 import { backlogRecords, AUTO_OFFLINE_LIMIT, pullOffline, resolveRange, clearOfflineFiles, newOfflineRequest, processOffline, type HistoryPage } from './offline.js'
 import { openAgentState, type PendingWake } from './persistence.js'
 import { recoverAgent } from './recovery.js'
@@ -175,6 +176,17 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         }
         const ownerReply = liveOwnerMessage
           && request?.since === null && request.askedAt !== undefined && wake.rec.at >= Math.floor(request.askedAt / 1000) * 1000
+        if (liveOwnerMessage && !entry.offline && !wake.rec.recalled &&
+            wake.rec.chatId === `private:${options.provider.ownerUin}`) {
+          const otherPromptPending = ownerReply || wake.subscriptionIds.some(id => store.subscription(id)?.trigger.type === 'reply')
+          const reply = await handleMissedScheduleReply(wake.rec.text, otherPromptPending, () => gen === generation)
+          if (gen !== generation) return
+          if (reply !== undefined) {
+            completed = true
+            await notifyOwner(reply)
+            return
+          }
+        }
         completed = await runWake(
           {
             provider: options.provider,
@@ -232,6 +244,63 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
   const router = createRouter({ provider: options.provider, store, now, dispatch, log, observe: windows?.observe })
   const schedulerRunner = createSchedulerRunner({ store, now, dispatch, log })
+
+  /** 经由当前 QQ 接入给主人发一条系统通知。 */
+  async function notifyOwner(text: string): Promise<void> {
+    const sent = await options.provider.sendMessage({ kind: 'private', chatId: `private:${options.provider.ownerUin}` }, text)
+    if (!sent.ok) throw new Error('网关未确认发送成功')
+  }
+
+  /** 在主人私聊的串行唤醒内消歧。只有明确选择的待补定时才能排队。 */
+  async function handleMissedScheduleReply(
+    text: string, otherPromptPending: boolean, alive: () => boolean,
+  ): Promise<string | undefined> {
+    const waiting = pendingMissedSchedules(store)
+    const exact = parseMissedScheduleCommand(text)
+    if (!exact && !waiting.length) return
+    const occurrences = new Map(waiting.map(scheduler => [scheduler.id, scheduler.missedRunAt]))
+    const clarification = recoveryState.missedScheduleClarification ?? []
+    let command
+    try {
+      command = exact ?? await interpretMissedScheduleReply(options.llm(), { text, waiting, clarification, otherPromptPending })
+    } catch (error) {
+      if (!alive()) return
+      log('error', `离线定时回复判定失败：${String(error)}`)
+      return '暂时无法判断这条回复。若要处理离线定时，可回复「查看待补定时」或直接说「补执行 sch-编号」「跳过 sch-编号」。'
+    }
+    if (!alive() || command.kind === 'unrelated') return
+    if (command.kind === 'list') return missedScheduleNotice(pendingMissedSchedules(store))
+    if (command.kind === 'clarify') {
+      const question = command.reason === 'context'
+        ? '你是在回复离线定时，还是另一个问题？若是定时，请说要补执行或跳过哪项。'
+        : command.reason === 'action'
+          ? '请确认你想补执行还是跳过。若不同任务有不同决定，请分开回复。'
+          : '你想处理哪项离线定时？请说任务名称、编号，或明确说全部。'
+      recoveryState.missedScheduleClarification = [...clarification.slice(-3), { reply: text.slice(0, 500), question }]
+      save()
+      return question
+    }
+    const available = pendingMissedSchedules(store)
+    const ids = command.ids
+    const selected = ids === 'all' ? available : available.filter(scheduler =>
+      ids.includes(scheduler.id) && occurrences.get(scheduler.id) === scheduler.missedRunAt)
+    recoveryState.missedScheduleClarification = undefined
+    if (!selected.length || (ids !== 'all' && selected.length !== ids.length)) {
+      return '指定的待补定时已处理或有变动。请回复「查看待补定时」确认。'
+    }
+    const run = command.kind === 'run'
+    const entries: PendingWake[] = []
+    routing = entries
+    try {
+      for (const scheduler of selected) schedulerRunner.resolveMissed(scheduler, run)
+    } finally {
+      routing = null
+    }
+    save()
+    for (const entry of entries) enqueue(entry)
+    return run ? `已安排补执行 ${selected.length} 项定时。` : `已跳过 ${selected.length} 项离线定时。`
+  }
+
   function handle(rec: FeedRecord): void {
     if (!accept(rec)) return
     const entries: PendingWake[] = []
@@ -367,7 +436,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const restartedAt = now()
   const recoveryGeneration = generation
   const recovery = restored ? recoverAgent({
-    pending, arriving, store, now, enqueue, handle, log, save,
+    pending, arriving, store, restartedAt, enqueue, handle, log, save, notifyOwner,
     idle: queue.idle,
     alive: () => !closed && generation === recoveryGeneration,
     historySinceShutdown: options.recoveryMessages,
@@ -412,8 +481,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       recovering = false
       const discardedRequest = recoveryState.offline
       recoveryState.offline = undefined
+      recoveryState.missedScheduleClarification = undefined
       arriving.length = 0
       pending.length = 0
+      for (const scheduler of pendingMissedSchedules(store)) schedulerRunner.resolveMissed(scheduler, false)
       for (const job of store.jobs()) {
         if (!isJobTerminal(job.state)) store.updateJob(job.id, { state: 'stopped' })
       }
@@ -430,6 +501,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       recovering = false
       const discardedRequest = recoveryState.offline
       recoveryState.offline = undefined
+      recoveryState.missedScheduleClarification = undefined
       arriving.length = 0
       store.reset()
       pending.length = 0

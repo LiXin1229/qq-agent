@@ -108,6 +108,8 @@ export interface Scheduler {
   status: 'active' | 'ended'
   /** 程序维护的下一次触发时间（ms）；已结束为 null。 */
   nextRunAt: number | null
+  /** 离线期间到期、等待主人决定是否补执行的时间。 */
+  missedRunAt?: number
   /** 最近一次触发时间（ms）；从未触发为 null。 */
   lastRunAt: number | null
   /** 已触发次数。 */
@@ -137,6 +139,7 @@ type SingleWake =
       schedulerId: string
       jobId: string | null
       triggerAction: string
+      missedRunAt?: number
     }
 
 /** 活动日志的分类。 */

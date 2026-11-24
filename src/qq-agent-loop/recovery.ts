@@ -1,25 +1,41 @@
 import type { FeedRecord } from '../qq-msg-store/index.js'
+import { nextCronRun } from './cron.js'
+import { missedScheduleNotice, pendingMissedSchedules } from './missed-schedules.js'
 import type { PendingWake } from './persistence.js'
 import type { EntityStore } from './store.js'
-import { nextCronRun } from './cron.js'
 
 interface RecoveryOptions {
   pending: PendingWake[]
   arriving: FeedRecord[]
   store: EntityStore
-  now(): number
+  restartedAt: number
   alive(): boolean
   idle(): Promise<void>
   enqueue(entry: PendingWake): void
   handle(rec: FeedRecord): void
   historySinceShutdown?: () => FeedRecord[] | Promise<FeedRecord[]>
   log(kind: 'error', text: string): void
+  notifyOwner(text: string): Promise<void>
   save(): void
   resume(): void
 }
 
+/** 恢复已有唤醒和定时，并汇报启动前到期的定时。 */
 export async function recoverAgent(options: RecoveryOptions): Promise<void> {
-  const { pending, arriving, store, now, alive, idle, enqueue, handle, historySinceShutdown, log, save, resume } = options
+  const {
+    pending, arriving, store, restartedAt, alive, idle, enqueue, handle, historySinceShutdown, log,
+    notifyOwner, save, resume,
+  } = options
+  const missed = new Set<string>()
+  for (const scheduler of store.schedulers()) {
+    const { id, status, nextRunAt, trigger, jobId } = scheduler
+    if (status !== 'active' || nextRunAt === null || nextRunAt >= restartedAt || store.jobEnded(jobId)) continue
+    store.updateScheduler(id, {
+      missedRunAt: nextRunAt,
+      nextRunAt: trigger.type === 'cron' ? nextCronRun(trigger.expression, restartedAt, trigger.timezone) : null,
+    })
+    missed.add(id)
+  }
   const due: PendingWake[] = []
   for (const entry of [...pending]) {
     if (entry.started) {
@@ -50,14 +66,15 @@ export async function recoverAgent(options: RecoveryOptions): Promise<void> {
         enqueue(entry)
       }
     }
-    for (const scheduler of store.schedulers()) {
-      if (scheduler.trigger.type === 'cron' && scheduler.nextRunAt !== null && scheduler.nextRunAt < now()) {
-        store.updateScheduler(scheduler.id, {
-          nextRunAt: nextCronRun(scheduler.trigger.expression, now(), scheduler.trigger.timezone),
-        })
-      }
-    }
+    const waiting = pendingMissedSchedules(store)
     save()
     resume()
+    if (alive() && waiting.some(scheduler => missed.has(scheduler.id))) {
+      try {
+        await notifyOwner(missedScheduleNotice(waiting, 6))
+      } catch (error) {
+        log('error', `离线定时通知发送失败：${error instanceof Error ? error.message : String(error)}`)
+      }
+    }
   }
 }

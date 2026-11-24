@@ -435,11 +435,174 @@ test('restart consumes an offline reply before the overdue reminder, once across
     agent.tickSchedulers()
     assert.equal(agent.snapshot().jobs[0].state, 'done')
     assert.equal(agent.snapshot().schedulers[0].runCount, 0)
+    assert.equal(mock.provider.readMessages('private:10000', Infinity).some(rec => rec.uid === mock.provider.selfUin), false)
     agent.close()
     agent = open()
     await agent.idle()
     assert.equal(agent.snapshot().subscriptions[0].triggeredCount, 1)
     assert.equal(agent.snapshot().events.filter(event => event.kind === 'wake').length, 0)
+  } finally {
+    agent.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('重启后的逾期定时默认等待主人私聊决定，选择可跨重启且只执行一次', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const dir = mkdtempSync(join(tmpdir(), 'offline-scheduler-notice-'))
+  const stateFile = join(dir, 'agent.json')
+  const now = () => Date.parse('2026-11-24T23:00:00+08:00')
+  const missedAt = now() - 3600000
+  const tomorrowAt = Date.parse('2026-11-25T22:00:00+08:00')
+  const mock = createMockQQ(now)
+  const script = scriptedLlm([say(''), say('')])
+  const schedule = (id, title, trigger, nextRunAt) => ({
+    id, title, trigger, nextRunAt, jobId: null, triggerAction: title,
+    status: 'active', lastRunAt: null, runCount: 0, createdAt: now() - 7200000,
+  })
+  writeFileSync(stateFile, JSON.stringify({
+    lastOnlineAt: now() - 5400000,
+    schedulers: [
+      schedule('sch-1', '取快递', { type: 'once', at: missedAt }, missedAt),
+      schedule('sch-2', '查询次日天气', { type: 'cron', expression: '0 22 * * *', timezone: 'Asia/Shanghai' }, missedAt),
+      schedule('sch-3', '明天提醒', { type: 'once', at: tomorrowAt }, tomorrowAt),
+      schedule('sch-4', '开会提醒', { type: 'once', at: missedAt }, missedAt),
+    ],
+  }))
+  const open = () => createAgentLoop({ provider: mock.provider, stateFile, now, llm: () => script.client })
+  const ownerChat = `private:${mock.provider.ownerUin}`
+  const notifications = () => mock.provider.readMessages(ownerChat, Infinity).filter(rec => rec.uid === mock.provider.selfUin)
+  const decide = text => agent.handle(mock.send(ownerChat, mock.provider.ownerUin, text))
+  let agent = open()
+  try {
+    await agent.idle()
+    agent.tickSchedulers()
+    await agent.idle()
+    assert.equal(notifications().length, 1)
+    assert.match(notifications()[0].text, /3 项离线定时等待决定，默认不补执行/)
+    assert.match(notifications()[0].text, /sch-1 取快递/)
+    assert.match(notifications()[0].text, /sch-2 查询次日天气/)
+    assert.doesNotMatch(notifications()[0].text, /明天提醒/)
+    const [once, cron, future] = agent.snapshot().schedulers
+    assert.equal(once.status, 'active')
+    assert.equal(once.nextRunAt, null)
+    assert.equal(once.missedRunAt, missedAt)
+    assert.equal(once.runCount, 0)
+    assert.equal(script.remaining(), 2)
+    assert.equal(cron.runCount, 0)
+    assert.equal(cron.nextRunAt, tomorrowAt)
+    assert.equal(future.nextRunAt, tomorrowAt)
+    agent.close()
+    agent = open()
+    await agent.idle()
+    agent.tickSchedulers()
+    await agent.idle()
+    assert.equal(notifications().length, 1)
+
+    agent.handle(mock.send('group:30001', mock.provider.ownerUin, '补执行全部'))
+    agent.handle(mock.send('private:20001', '20001', '补执行全部'))
+    const historical = { ...mock.send(ownerChat, mock.provider.ownerUin, '补执行全部'), src: 'backfill', bf: 'restart' }
+    agent.handle(historical)
+    await agent.idle()
+    assert.equal(script.remaining(), 2)
+    assert.equal(agent.snapshot().schedulers[0].missedRunAt, missedAt)
+
+    decide('查看待补定时')
+    await agent.idle()
+    assert.match(notifications().at(-1).text, /sch-4 开会提醒/)
+    decide('补执行 sch-1')
+    decide('补执行 sch-1')
+    decide('补执行 sch-2')
+    decide('跳过全部')
+    await agent.idle()
+    const [approvedOnce, approvedCron, untouched, skipped] = agent.snapshot().schedulers
+    assert.equal(script.remaining(), 0)
+    assert.equal(approvedOnce.status, 'ended')
+    assert.equal(approvedOnce.runCount, 1)
+    assert.equal(approvedOnce.missedRunAt, undefined)
+    assert.equal(approvedCron.runCount, 1)
+    assert.equal(approvedCron.nextRunAt, tomorrowAt)
+    assert.equal(approvedCron.missedRunAt, undefined)
+    assert.equal(untouched.nextRunAt, tomorrowAt)
+    assert.equal(skipped.status, 'ended')
+    assert.equal(skipped.runCount, 0)
+  } finally {
+    agent.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('离线定时支持主人自然语言确认，范围不清时追问并跨重启继续', async () => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const dir = mkdtempSync(join(tmpdir(), 'missed-schedule-replies-'))
+  const stateFile = join(dir, 'agent.json')
+  const now = () => Date.parse('2026-11-24T23:00:00+08:00')
+  const missedAt = now() - 3600000
+  const mock = createMockQQ(now)
+  const ownerChat = `private:${mock.provider.ownerUin}`
+  const wakePrompts = []
+  const llm = {
+    async chat({ messages, tools }) {
+      if (tools.length === 1 && tools[0].name === 'interpretMissedScheduleReply') {
+        const input = JSON.parse(messages[0].content[0].text)
+        if (input.currentReply === '你还在线吗') {
+          return { text: '', toolCalls: [call(tools[0].name, { decision: 'unrelated' })] }
+        }
+        if (input.currentReply === '就那条吧') {
+          return { text: '', toolCalls: [call(tools[0].name, { decision: 'clarify_target' })] }
+        }
+        if (input.currentReply === '快递那项') {
+          assert.deepEqual(input.clarification.map(turn => turn.reply), ['执行吧', '就那条吧'])
+          assert.match(input.clarification[0].question, /哪项离线定时/)
+          return { text: '', toolCalls: [call(tools[0].name, { decision: 'run', ids: ['sch-1'] })] }
+        }
+        assert.equal(input.currentReply, '执行吧')
+        assert.deepEqual(input.pending.map(scheduler => scheduler.id), ['sch-2'])
+        return { text: '', toolCalls: [call(tools[0].name, { decision: 'run', ids: ['sch-2'] })] }
+      }
+      const text = messages[0].content[0].text
+      if (text.includes('主人私聊消息（必定唤醒）。')) return say('我在线。')
+      wakePrompts.push(text)
+      return say('')
+    },
+  }
+  writeFileSync(stateFile, JSON.stringify({
+    schedulers: ['提醒取快递', '查询天气'].map((title, index) => ({
+      id: `sch-${index + 1}`, title, jobId: null, triggerAction: title,
+      trigger: { type: 'once', at: missedAt }, status: 'active', nextRunAt: missedAt, lastRunAt: null, runCount: 0,
+      createdAt: missedAt - 3600000,
+    })),
+  }))
+  const open = () => createAgentLoop({ provider: mock.provider, stateFile, now, llm: () => llm })
+  const lastReply = () => mock.provider.readMessages(ownerChat, Infinity).filter(rec => rec.uid === mock.provider.selfUin).at(-1).text
+  let agent = open()
+  const answer = async text => {
+    agent.handle(mock.send(ownerChat, mock.provider.ownerUin, text))
+    await agent.idle()
+  }
+  try {
+    await agent.idle()
+    await answer('执行吧')
+    assert.match(lastReply(), /哪项离线定时/)
+    assert.deepEqual(agent.snapshot().schedulers.map(item => item.runCount), [0, 0])
+    await answer('就那条吧')
+    assert.match(lastReply(), /哪项离线定时/)
+    assert.deepEqual(agent.snapshot().schedulers.map(item => item.runCount), [0, 0])
+    agent.close()
+    agent = open()
+    await agent.idle()
+
+    await answer('你还在线吗')
+    assert.equal(lastReply(), '我在线。')
+    await answer('快递那项')
+    assert.deepEqual(agent.snapshot().schedulers.map(item => item.runCount), [1, 0])
+    await answer('执行吧')
+    assert.deepEqual(agent.snapshot().schedulers.map(item => item.runCount), [1, 1])
+    assert.equal(wakePrompts.length, 2)
+    assert.match(wakePrompts[0], /主人已确认补执行定时 sch-1/)
+    assert.match(wakePrompts[1], /主人已确认补执行定时 sch-2/)
   } finally {
     agent.close()
     rmSync(dir, { recursive: true, force: true })
