@@ -3,7 +3,12 @@ import type { FeedRecord } from '../qq-msg-store/index.js'
 import { DEFAULT_TIMEZONE, zoneOffsetMs } from './cron.js'
 import type { ToolSchema } from './llm.js'
 
-export type HistoryPage = (chatId: string, seq: number | undefined, count: number, messageId?: number) => Promise<FeedRecord[]>
+export type HistoryPage = (
+  chatId: string,
+  seq: number | undefined,
+  count: number,
+  messageId?: number,
+) => Promise<FeedRecord[]>
 
 interface OfflineChat {
   chatId: string
@@ -34,7 +39,7 @@ export function newOfflineRequest(until: number, chatIds: string[]): OfflineRequ
   }
 }
 
-export const AUTO_OFFLINE_LIMIT = 3
+export const AUTO_OFFLINE_LIMIT = 100
 
 export const rangeTool: ToolSchema = {
   name: 'setOfflineRange',
