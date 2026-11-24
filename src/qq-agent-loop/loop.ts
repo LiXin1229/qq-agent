@@ -7,12 +7,17 @@
 import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
+import { rangeTool } from './offline.js'
 import { TOOL_SCHEMAS, runTool } from './tools.js'
 import type { AgentEventKind, WakeCause } from './types.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
+  resume?: { messages: AgentMessage[]; jobId: string | null }
+  beforeTools?: () => void
+  afterTools?: (messages: AgentMessage[], jobId: string | null) => void
+  chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
@@ -39,32 +44,32 @@ const DEFAULT_MAX_ROUNDS = 6
  * @param wake 唤醒来源。
  * @returns 循环结束时 resolve；模型或工具异常只记录日志，不抛出。
  */
-export async function runWake(options: LoopOptions, wake: WakeCause): Promise<void> {
+export async function runWake(options: LoopOptions, wake: WakeCause): Promise<boolean> {
   const { provider, store, now, log } = options
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
   const system = buildSystemPrompt()
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
-  const messages: AgentMessage[] = [
+  const messages: AgentMessage[] = options.resume?.messages.slice() ?? [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now() }) }] },
   ]
   /** 当前归属任务：工具没指定 jobId 时用它记账。 */
-  let jobId = initialJobId(store, wake)
+  let jobId = options.resume ? options.resume.jobId : initialJobId(store, wake)
   /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
   let sentToOwner = false
 
   for (let round = 1; round <= maxRounds; round += 1) {
-    if (!options.alive()) return
+    if (!options.alive()) return false
     log('round', `第 ${round} 轮`)
 
     /** 本轮模型回复。 */
     let reply
     try {
-      reply = await options.llm().chat({ system, messages, tools: TOOL_SCHEMAS })
+      reply = await options.llm().chat({ system, messages, tools: options.chooseRange ? [...TOOL_SCHEMAS, rangeTool] : TOOL_SCHEMAS })
     } catch (error) {
       log('error', `模型请求失败：${messageOf(error)}`)
-      return
+      return false
     }
-    if (!options.alive()) return
+    if (!options.alive()) return false
 
     // 没有工具调用：本轮结束
     if (reply.toolCalls.length === 0) {
@@ -72,7 +77,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
       // 本次唤醒已经通过 ask / sendMessage 给主人发过同样内容时，不再重复发送
       if (text !== '' && !(wake.kind === 'master' && sentToOwner)) await handleFinalText(text, wake, provider)
       log('stop', '没有更多工具调用，本轮结束')
-      return
+      return true
     }
 
     // 把 assistant 的文本 + 工具调用原样记进历史，保证 tool 结果有对应调用
@@ -85,14 +90,17 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
     messages.push({ role: 'assistant', content: blocks })
 
     // 逐个执行工具
+    options.beforeTools?.()
     for (const call of reply.toolCalls) {
-      if (!options.alive()) return
+      if (!options.alive()) return false
       /** 工具返回。 */
       let returns: Record<string, unknown>
       /** 工具归属的任务。 */
       let owner: string | null = null
       try {
-        const outcome = await runTool(call.name, call.args, {
+        const outcome = call.name === rangeTool.name && options.chooseRange
+          ? { returns: options.chooseRange(call.args), jobId: null }
+          : await runTool(call.name, call.args, {
           provider,
           store,
           now,
@@ -110,7 +118,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
         jobId = owner
         store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
       }
-      if (!options.alive()) return
+      if (!options.alive()) return false
       options.checkpoint?.()
       log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${summarize(call.args, returns)}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
@@ -121,9 +129,11 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<vo
         content: [{ type: 'text', text: JSON.stringify(returns) }],
       })
     }
+    options.afterTools?.(messages.slice(), jobId)
   }
 
   log('stop', `达到最大轮数 ${maxRounds}，停止`)
+  return false
 }
 
 /**

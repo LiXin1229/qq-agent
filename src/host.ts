@@ -20,13 +20,14 @@ import { registerRoutes } from './host/routes.js'
 import { createMockQQ, registerMockRoutes } from './mock-qq/index.js'
 import { createLiveChatProvider } from './onebot/chat-provider.js'
 import { createEventClient } from './onebot/gateway.js'
+import { fetchSnowLumaPrivateHistory } from './onebot/snowluma/private-history.js'
 import {
   createAgentLoop,
   createHostLlm,
   registerAgentRoutes,
 } from './qq-agent-loop/index.js'
 import type { AgentLoop, AgentLoopOptions, HostDefaultModel, HostLlmService } from './qq-agent-loop/index.js'
-import { createFeedRuntime, fetchFriendHistory, fetchGroupHistory, type FeedRecord } from './qq-msg-store/index.js'
+import { createFeedRuntime, fetchGroupHistory, type FeedRecord } from './qq-msg-store/index.js'
 import type { HostContext } from './types/host-context.js'
 
 /** 插件名：与 cordis.patch.yml 里的 id 一致，日志和面板里都按这个名字找它。 */
@@ -56,22 +57,33 @@ export function apply(ctx: HostContext): void {
   })
   let dispatchLive: ((rec: FeedRecord) => void) | undefined
   let active = true
-  const runtime = createFeedRuntime({
+  const storeLog = logger.child('store')
+  const runtime: ReturnType<typeof createFeedRuntime> = createFeedRuntime({
     // 主人号每次现取：面板改号后权限短路与回补立即跟随（与 Policy 热生效口径一致）
     ownerUin: () => control.config().config.userQQ,
     selfUin: () => control.config().config.botQQ,
-    log: logger.child('store'),
+    log: storeLog,
     dispatch: (rec) => dispatchLive?.(rec),
     // 回补靠它拉网关历史；地址每次现读，面板改了配置下一轮自动生效
     fetch: async (chatId, page) => {
       const endpoint = control.endpoint()
       if (chatId.startsWith('group:')) {
-        return fetchGroupHistory(endpoint, chatId.slice('group:'.length), { seq: page.seq, count: page.count })
+        return fetchGroupHistory(endpoint, chatId.slice('group:'.length), page)
       }
       if (chatId.startsWith('private:')) {
-        return fetchFriendHistory(endpoint, chatId.slice('private:'.length), {
-          seq: page.seq,
+        const { botQQ, snowluma } = control.config().config
+        return fetchSnowLumaPrivateHistory(endpoint, {
+          dir: snowluma.dir,
+          botQQ,
+          userId: chatId.slice('private:'.length),
           count: page.count,
+          messageId: page.messageId,
+          canRead: () => {
+            const current = control.config().config
+            return active && current.botQQ === botQQ && current.snowluma.dir === snowluma.dir &&
+              runtime.access.canRead(chatId)
+          },
+          log: storeLog,
         })
       }
       throw new Error(`会话 id 不合法：${chatId}`)
@@ -128,9 +140,14 @@ export function apply(ctx: HostContext): void {
     const mockAgent = startAgent({
       provider: mock.provider,
       stateFile: dataDir('mock-agent.json'),
-      recoveryMessages: () => mock.provider.listContacts().flatMap(
-        (chat) => mock.provider.readMessages(chat.chatId, Infinity),
-      ),
+      offlinePage: async (chatId, before, count) => {
+        const history = mock.provider.readMessages(chatId, Infinity)
+        const end = before ?? history.length
+        const start = Math.max(0, end - count)
+        return history.slice(start, end).map((rec, index) => ({
+          ...rec, seq: start + index, src: 'backfill', bf: 'restart',
+        }))
+      },
     })
     ctx.effect(() => () => mockAgent.close(), 'luma: 模拟 Agent')
     registerAgentRoutes({
@@ -154,6 +171,9 @@ export function apply(ctx: HostContext): void {
         if (!liveAgent) {
           const loop = startAgent({
             provider: liveChat.provider,
+            offlinePage: liveChat.historyPage,
+            waitForOfflineFeed: () => runtime.idle(),
+            readOfflineFeed: chatId => liveChat.provider.readMessages(chatId, Infinity),
             messageWindows: liveWindows,
             stateFile: dataDir('agent.json'),
             canRead: (chatId) => runtime.access.canRead(chatId),

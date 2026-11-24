@@ -8,7 +8,7 @@
 // 跑法：node --test src/qq-agent-loop/test/*.test.mjs（源码用 esbuild 打成临时 ESM 后 import）
 
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import { test } from 'node:test'
@@ -505,4 +505,142 @@ test('keyword and semantic subscriptions share a window and immediate mode runs 
     agent?.close()
     rmSync(dir, { recursive: true, force: true })
   }
+})
+
+test('owner chooses a lookback; restart resumes consumption without fetching the page again', async () => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const dir = mkdtempSync(join(tmpdir(), 'offline-range-'))
+  const stateFile = join(dir, 'agent.json')
+  const now = () => 1700000000000
+  const mock = createMockQQ(now)
+  const chatId = 'group:30001'
+  const sub = { id: 'sub-1', title: 'watch', jobId: null, scope: [{ chatId, senders: null }],
+    trigger: { type: 'keyword', keywords: [] }, once: false, triggerAction: 'report',
+    status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }
+  writeFileSync(stateFile, JSON.stringify({ lastOnlineAt: now() - 48 * 3600000, jobs: [], subscriptions: [sub], schedulers: [] }))
+  const rec = mock.send(chatId, '20001', 'test')
+  const history = [...Array(99).fill(-25), -2, -1, 1].map((hours, seq) => ({
+    ...rec, seq, mid: 'offline-' + seq, at: now() + hours * 3600000, src: 'backfill', bf: 'restart',
+  }))
+  let pages = 0
+  const options = { stateFile, provider: mock.provider, now, async offlinePage(_, end = history.length, size) {
+    pages++
+    return history.slice(Math.max(0, end - size), end)
+  } }
+  let loop
+  try {
+    const script = scriptedLlm([{ text: '', toolCalls: [call('setOfflineRange', { lookbackHours: 24 })] },
+      say(''), say('')]) // Second in-range message encounters a model failure.
+    loop = createAgentLoop({ ...options, llm: () => script.client })
+    await loop.idle()
+    assert.equal(pages, 3)
+    assert.match(mock.provider.readMessages('private:10000', 1)[0].text, /约有 101 条/)
+    const ownerHistory = () => mock.provider.readMessages('private:10000', Infinity)
+    const before = ownerHistory().length
+    loop.close()
+    loop = createAgentLoop({ ...options, llm: () => script.client })
+    await loop.idle()
+    assert.equal(ownerHistory().length, before)
+    loop.handle(mock.send('private:10000', '10000', '最近一天就行'))
+    await loop.idle()
+    const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
+    assert.equal(saved.offline.since, now() - 86400000)
+    assert.equal(saved.offline.chats[0].pull.done, true)
+    assert.equal(saved.offline.chats[0].consumed, 1)
+    assert.ok(saved.offline.chats[0].pull.bytes > 0)
+    loop.close()
+    const remaining = scriptedLlm([say('')])
+    loop = createAgentLoop({ ...options, llm: () => remaining.client })
+    await loop.idle()
+    assert.equal(remaining.remaining(), 0)
+    assert.equal(pages, 3)
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).offline, undefined)
+    assert.equal(loop.snapshot().subscriptions[0].triggeredCount, 2)
+  } finally {
+    loop?.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('interrupted history pull resumes at the saved page and includes the time boundary once', async () => {
+  const { newOfflineRequest, processOffline, clearOfflineFiles } = await loadModule('qq-agent-loop/offline')
+  const dir = mkdtempSync(join(tmpdir(), 'offline-page-'))
+  try {
+    const request = newOfflineRequest(100, ['group:1'])
+    request.since = 48
+    let saved
+    const consumed = []
+    const cursors = []
+    const options = { stateFile: join(dir, 'agent.json'), current: () => true, readable: () => true,
+      save: () => { saved = structuredClone(request) },
+      consume: async rec => { consumed.push(rec.seq); return true },
+      fetch: async (_, seq, count) => {
+        cursors.push(seq)
+        if (seq !== undefined) throw new Error('disconnected')
+        return Array.from({ length: count }, (_, i) => ({ seq: i + 51, at: i + 51 }))
+      },
+    }
+    await assert.rejects(processOffline(request, options), /disconnected/)
+    assert.equal(saved.chats[0].pull.seq, 51)
+    assert.equal(saved.chats[0].consumed, 0)
+    await processOffline(saved, { ...options, save() {}, fetch: async (_, seq) => {
+      cursors.push(seq)
+      return Array.from({ length: 6 }, (_, i) => ({ seq: 46 + i, at: 46 + i }))
+    } })
+    assert.deepEqual(cursors, [undefined, 51, 51])
+    assert.deepEqual(consumed, Array.from({ length: 53 }, (_, i) => 48 + i))
+    clearOfflineFiles(options.stateFile, saved)
+  } finally {
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('small offline backlogs are consumed silently through the inclusive threshold', async () => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { AUTO_OFFLINE_LIMIT } = await loadModule('qq-agent-loop/offline')
+  for (const count of [0, 1, 2, AUTO_OFFLINE_LIMIT]) {
+    const dir = mkdtempSync(join(tmpdir(), 'small-offline-'))
+    const stateFile = join(dir, 'agent.json')
+    const now = () => 1700000000000
+    const mock = createMockQQ(now)
+    const chatId = 'group:30001'
+    const rec = mock.send(chatId, '20001', 'test')
+    const sub = { id: 'sub-1', title: 'watch', jobId: null, scope: [{ chatId, senders: null }],
+      trigger: { type: 'keyword', keywords: [] }, once: false, triggerAction: 'report',
+      status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }
+    writeFileSync(stateFile, JSON.stringify({ lastOnlineAt: now() - 5000, jobs: [], schedulers: [], subscriptions: [sub] }))
+    const before = mock.provider.readMessages('private:10000', Infinity).length
+    const readOfflineFeed = id => {
+      if (count === 2 && id === chatId) return [{ ...rec, at: now() - 6000, mid: 'late', src: 'backfill', bf: 'restart' }]
+      return []
+    }
+    const loop = createAgentLoop({ stateFile, readOfflineFeed, provider: mock.provider, now, llm: () => ({ chat: async () => say('') }),
+      offlinePage: async (_, end = count + 1, size) => [ { ...rec, mid: 'before', at: now() - 6000 },
+        ...Array.from({length: count}, (_, i) => ({ ...rec, mid: String(i), at: now() - 1000 }))
+      ].map((r, seq) => ({ ...r, seq, src: 'backfill', bf: 'restart' })).slice(Math.max(0, end - size), end) })
+    try {
+      await loop.idle()
+      assert.equal(mock.provider.readMessages('private:10000', Infinity).length, before)
+      assert.equal(loop.snapshot().subscriptions[0].triggeredCount, count === 2 ? 3 : count)
+    } finally {
+      loop.close()
+      rmSync(dir, { recursive: true, force: true })
+    }
+  }
+})
+
+test('offline range resolves owner calendar expressions at Shanghai midnight', async () => {
+  const { resolveRange } = await loadModule('qq-agent-loop/offline')
+  const now = Date.parse('2026-11-24T00:15:00+08:00')
+  const from = now - 40 * 86400000
+  const choose = args => resolveRange(args, from, now, now)
+  assert.equal(choose({ lastWeekday: 3 }), Date.parse('2026-11-18T00:00:00+08:00'))
+  assert.equal(choose({ dayOfMonth: 24 }), Date.parse('2026-11-24T00:00:00+08:00'))
+  assert.equal(choose({ dayOfMonth: 31 }), Date.parse('2026-10-31T00:00:00+08:00'))
+  assert.equal(choose({ lookbackHours: 24 }), now - 86400000)
+  assert.equal(choose({ action: 'all' }), from)
+  assert.equal(choose({ action: 'skip' }), 'skip')
+  assert.throws(() => choose({ date: '2026-02-30' }))
 })

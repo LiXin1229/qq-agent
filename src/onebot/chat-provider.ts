@@ -1,5 +1,5 @@
 import type { ChatProvider } from '../qq-agent-loop/index.js'
-import { readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
+import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
 import type { OneBotEndpoint } from './types.js'
 
@@ -110,6 +110,15 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
 
   return {
     provider,
+    async historyPage(chatId: string, _seq: number | undefined, count: number, messageId?: number) {
+      if (!access.canRead(chatId)) return []
+      const { target, isCurrent } = await verifyEndpoint()
+      const [kind, id] = chatId.split(':')
+      const fetch = kind === 'group' ? fetchGroupHistory : fetchFriendHistory
+      const page = await fetch(target, id!, { count, messageId })
+      if (!isCurrent() || !access.canRead(chatId)) throw new Error('回补期间账号或权限已变更')
+      return page.map(msg => toFeedRecord(msg, chatId, 'restart', { selfUin: provider.selfUin }))
+    },
     /** 仅分发通过入库权限检查的实时消息。 */
     dispatch(rec: FeedRecord) {
       if (rec.src !== 'live' || !access.canRead(rec.chatId)) return

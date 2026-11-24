@@ -74,12 +74,12 @@ test('群历史：请求路径、body、翻页参数与 token 都对得上', asy
     handler: () => ({ status: 'ok', retcode: 0, data: { messages: [msg()] } }),
   })
   try {
-    const list = await fetchGroupHistory(endpointOf(gw.port, 'ob-token-xyz'), '123456', { seq: 4567, count: 20 })
+    const list = await fetchGroupHistory(endpointOf(gw.port, 'ob-token-xyz'), '123456', { messageId: -4567, count: 20 })
     assert.equal(list.length, 1)
 
     const [call] = gw.state.calls
     assert.equal(call.action, 'get_group_msg_history')
-    assert.deepEqual(call.body, { group_id: 123456, count: 20, message_seq: 4567 })
+    assert.deepEqual(call.body, { group_id: 123456, count: 20, message_id: -4567 })
     assert.equal(call.headers.authorization, 'Bearer ob-token-xyz')
   } finally {
     gw.close()
@@ -258,4 +258,18 @@ test('toFeedRecord：字段映射（id / 时间 / 来源 / 角色）', () => {
 
   const ms = toFeedRecord(msg({ time: 1794298101874 }), 'group:1', 'grant')
   assert.equal(ms.at, 1794298101874, '已经是毫秒的时间戳不再乘 1000')
+})
+
+test('SnowLuma forward history returns offline messages beyond the local group anchor', async t => {
+  const calls = []
+  t.mock.method(globalThis, 'fetch', async (_, init) => {
+    const body = JSON.parse(init.body)
+    calls.push(body)
+    const page = body.message_id === undefined ? [512, 513] :
+      body.message_id === -513 ? [513, 514] : [514, 515].filter(seq => seq >= -body.message_id)
+    return Response.json({ status: 'ok', data: { messages: page.map(seq => msg({ message_id: -seq, message_seq: seq })) } })
+  })
+  const page = await fetchGroupHistory(endpointOf(3000), '1034817980', { count: 2 })
+  assert.deepEqual(page.map(m => m.message_seq), [514, 515])
+  assert.deepEqual(calls.slice(1).map(c => [c.message_id, c.reverse_order]), [[-513, false], [-514, false], [-515, false]])
 })

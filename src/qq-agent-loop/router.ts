@@ -51,7 +51,7 @@ export function createRouter(options: RouterOptions): Router {
       /** 落在本条消息上的活跃订阅（范围匹配）。 */
       if (rec.src !== 'backfill' && store.subscriptions().some(item => item.status === 'active' &&
         !store.jobEnded(item.jobId) && item.scope.some(scope => scope.chatId === rec.chatId))) options.observe?.(rec.chatId)
-      const watches = store.subscriptions().filter((item) => item.status === 'active' && inScope(item, rec))
+      const watches = store.subscriptions().filter((item) => item.status === 'active' && (rec.src !== 'backfill' || item.createdAt <= rec.at) && inScope(item, rec))
       // 兜底守卫生效后的订阅（关联任务已结束时直接关掉，不再参与判定）
       const liveWatches: Subscription[] = []
       for (const subscription of watches) {
@@ -64,7 +64,7 @@ export function createRouter(options: RouterOptions): Router {
       }
 
       // ① 主人私聊必定唤醒；顺手带上需要 AI 判定的订阅
-      if (isMasterPrivate(provider, rec)) {
+      if (rec.src !== 'backfill' && isMasterPrivate(provider, rec)) {
         const judgeIds = liveWatches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
         log('wake', judgeIds.length > 0 ? `主人私聊，唤醒 agent（待判定订阅 ${judgeIds.join('、')}）` : '主人私聊，唤醒 agent')
         dispatch({ kind: 'master', rec, subscriptionIds: judgeIds })

@@ -76,7 +76,7 @@ export interface FeedRuntimeOptions {
   /** 日志出口。 */
   log?: LogSink
   /** 拉一页历史；连接层接好后由装配层注入，不传时回补只记日志。 */
-  fetch?: (chatId: string, page: { seq?: number; count: number }) => Promise<HistoryMsg[]>
+  fetch?: (chatId: string, page: { seq?: number; messageId?: number; count: number }) => Promise<HistoryMsg[]>
   /** 每种回补原因的次数上限，默认 500 / 200 / 50。 */
   limits?: Record<BackfillReason, number>
   /** 单页条数，默认 50。 */

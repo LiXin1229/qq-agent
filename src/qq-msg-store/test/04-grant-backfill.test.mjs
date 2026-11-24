@@ -5,6 +5,8 @@
 // 这里注入 fetch 等价验证数据面：私聊会话与群会话走同一条回补链路。
 
 import assert from 'node:assert/strict'
+import { mkdirSync } from 'node:fs'
+import { join } from 'node:path'
 import { test } from 'node:test'
 
 import { BOT, OWNER, historyGateway, loadSource, tempDir } from './helpers.mjs'
@@ -115,6 +117,65 @@ test('G-03 回补不开会话：拉到的历史只进库和消费链，不触发
 
     assert.equal(runtime.feed.read('group:1').length, 8, '历史全部进库')
     assert.equal(dispatched.length, 0, '积压里没有突然冒出来的自动应答（dispatch 零次）')
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('私聊授权与启动回补：漫游历史不足时读当前账号的缓存，分页去重并隔离其他会话', async (t) => {
+  const sqlite = await import('node:sqlite').catch(() => null)
+  if (!sqlite) return t.skip('当前 Node 需启用 node:sqlite')
+  const { fetchSnowLumaPrivateHistory } = await loadSource('onebot/snowluma/private-history')
+  const dir = tempDir()
+  const accountDir = join(dir, 'data', BOT)
+  mkdirSync(accountDir, { recursive: true })
+  const db = new sqlite.DatabaseSync(join(accountDir, 'messages.db'))
+  db.exec('CREATE TABLE messages (is_group INTEGER, session_id INTEGER, message_hash INTEGER, timestamp INTEGER, data TEXT)')
+  const insert = db.prepare('INSERT INTO messages VALUES (?, ?, ?, ?, ?)')
+  for (let id = 1; id <= 8; id++) {
+    const time = 1_700_000_000 + id
+    const msg = { message_type: 'private', message_id: id, message_seq: 10, time, user_id: 789, message: '缓存' }
+    insert.run(id === 7 ? 1 : 0, id === 8 ? 333 : 789, id, time, JSON.stringify(msg))
+  }
+  db.close()
+
+  let remote = []
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (_url, { body }) => {
+    const request = JSON.parse(body)
+    requests.push(request)
+    return Response.json({ status: 'ok', retcode: 0, data: { messages: request.message_id ? [] : remote } })
+  })
+  const chatId = 'private:789'
+  const endpoint = { httpUrl: 'http://127.0.0.1:3000', httpToken: '' }
+  const { runtime, dispatched } = makeRuntime({
+    pageSize: 3,
+    fetch: (id, page) => id === chatId ? fetchSnowLumaPrivateHistory(endpoint, {
+      ...page, dir, botQQ: BOT, userId: '789', canRead: () => runtime.access.canRead(chatId),
+    }) : Promise.resolve([]),
+  })
+  try {
+    runtime.start()
+    await runtime.idle()
+    assert.equal(requests.length, 0, '未授权会话不拉历史')
+
+    runtime.setAccess(chatId, { read: true })
+    await runtime.idle()
+    assert.deepEqual(runtime.feed.read(chatId).map(rec => rec.mid), ['1', '2', '3', '4', '5', '6'])
+    assert.deepEqual(requests.map(request => request.message_id), [undefined, 4, 2])
+    assert.equal(dispatched.length, 0)
+
+    remote = [{ message_type: 'private', message_id: 6, message_seq: 10, time: 1_700_000_006,
+      user_id: 789, message: '云端' }]
+    const page = await fetchSnowLumaPrivateHistory(endpoint, {
+      dir, botQQ: BOT, userId: '789', count: 3, canRead: () => true,
+    })
+    assert.deepEqual(page.map(msg => msg.message_id), [4, 5, 6])
+    assert.equal(page.at(-1).message, '云端')
+
+    runtime.start()
+    await runtime.idle()
+    assert.equal(runtime.feed.read(chatId).length, 6, '重启回补不会重复入库')
   } finally {
     await runtime.close()
   }

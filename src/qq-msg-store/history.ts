@@ -41,8 +41,9 @@ export interface HistoryMsg {
 
 /** 拉历史时的可选参数。 */
 export interface HistoryOptions {
-  /** 翻页锚点：从这个 seq 往回取；不传 = 取最近一页。 */
-  seq?: number
+  /** SnowLuma 使用真实 message_id 作为翻页锚点。 */
+  messageId?: number
+  reverseOrder?: boolean
   /** 单页条数，默认 50。 */
   count?: number
   /** 超时（毫秒），默认 8 秒。 */
@@ -232,7 +233,8 @@ async function fetchHistory(
   if (!Number.isInteger(numeric) || numeric <= 0) throw new Error(`${idField} 不合法：${id}`)
 
   const payload: Record<string, unknown> = { [idField]: numeric, count: opts.count ?? 50 }
-  if (opts.seq !== undefined) payload.message_seq = opts.seq
+  if (opts.messageId !== undefined) payload.message_id = opts.messageId
+  if (opts.reverseOrder !== undefined) payload.reverse_order = opts.reverseOrder
 
   let json: Record<string, unknown>
   try {
@@ -256,7 +258,25 @@ export async function fetchGroupHistory(
   groupId: string,
   opts: HistoryOptions = {},
 ): Promise<HistoryMsg[]> {
-  return fetchHistory(endpoint, 'get_group_msg_history', 'group_id', groupId, opts)
+  const page = await fetchHistory(endpoint, 'get_group_msg_history', 'group_id', groupId, opts)
+  if (opts.messageId !== undefined || !page.length) return page
+  // SnowLuma starts unanchored group history at its latest locally known sequence.
+  // Walk forward to include messages sent while the gateway was stopped.
+  const count = opts.count ?? 50
+  let latest = page.slice().sort((a, b) => Number(a.message_seq) - Number(b.message_seq))
+  while (latest.length && count > 0) {
+    const last = latest[latest.length - 1]!
+    const messageId = Number(last.message_id)
+    if (!Number.isSafeInteger(messageId) || !messageId) break
+    const forward = await fetchHistory(endpoint, 'get_group_msg_history', 'group_id', groupId,
+      { ...opts, messageId, count: Math.max(count, 2), reverseOrder: false })
+    const newer = forward.filter(msg => Number(msg.message_seq) > Number(last.message_seq))
+      .sort((a, b) => Number(a.message_seq) - Number(b.message_seq))
+    if (!newer.length) break
+    latest = latest.concat(newer).slice(-count)
+    if (forward.length < Math.max(count, 2)) break
+  }
+  return latest
 }
 
 /**

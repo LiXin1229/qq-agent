@@ -7,6 +7,7 @@
 // 目录外部（host.ts / 面板）只允许从本文件导入。
 
 import { createMessageWindows } from './message-windows.js'
+import { backlogRecords, AUTO_OFFLINE_LIMIT, pullOffline, resolveRange, clearOfflineFiles, newOfflineRequest, processOffline, type HistoryPage } from './offline.js'
 import { openAgentState, type PendingWake } from './persistence.js'
 import { recoverAgent } from './recovery.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
@@ -56,6 +57,9 @@ export interface AgentLoopOptions {
   /** 单次唤醒最多跑几轮，默认 6。 */
   messageWindows?: ReturnType<typeof createMessageWindows>
   windowFile?: string
+  readOfflineFeed?: (chatId: string) => FeedRecord[]
+  waitForOfflineFeed?: () => Promise<void>
+  offlinePage?: HistoryPage
   stateFile?: string
   /** Complete authorized message history since the previous session. */
   recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
@@ -87,7 +91,7 @@ export interface AgentLoop {
  */
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? Date.now
-  const { store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
+  const { lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
   const windows = options.messageWindows ?? (options.windowFile ? createMessageWindows(options.windowFile, now) : undefined)
   const buffers = new Map<string, { entry: PendingWake; timer: ReturnType<typeof setTimeout> }>()
   function clearWindows() {
@@ -121,9 +125,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
    * @param wake 唤醒来源。
    * @returns 无。
    */
+  let routingOffline = false
   let routing: PendingWake[] | null = null
   function dispatch(wake: WakeCause): void {
-    const entry = { wake, started: false }
+    const entry = { wake, started: false, offline: routingOffline }
     pending.push(entry)
     if (routing) {
       routing.push(entry)
@@ -138,10 +143,14 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const gen = generation
     queue.push(async () => {
       if (gen !== generation) return
-      entry.started = true
+      entry.started = !entry.offline
       save()
+      let completed = false
       try {
-        if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) return
+        if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) {
+          completed = true
+          return
+        }
         if (wake.kind === 'batch') {
           wake.items = wake.items.flatMap((item): typeof wake.items => {
             if (item.kind === 'subscription') {
@@ -158,7 +167,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           if (!first) return
           wake.rec = first.rec
         }
-        await runWake(
+        const request = recoveryState.offline
+        const ownerReply = wake.kind === 'master' && wake.rec.src === 'live' && wake.rec.uid === options.provider.ownerUin
+          && request?.since === null && request.askedAt !== undefined && wake.rec.at >= Math.floor(request.askedAt / 1000) * 1000
+        completed = await runWake(
           {
             provider: options.provider,
             store,
@@ -166,6 +178,33 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             now,
             maxRounds: options.maxRounds,
             checkpoint: save,
+            resume: entry.resume,
+            beforeTools: entry.offline ? () => { entry.started = true; save() } : undefined,
+            afterTools: entry.offline ? (messages, jobId) => {
+              entry.resume = { messages, jobId }
+              entry.started = false
+              save()
+            } : undefined,
+            chooseRange: ownerReply ? args => {
+              if (recoveryState.offline !== request || request.since !== null) return { ok: false, error: '请求已处理' }
+              const since = resolveRange(args, offlineStart(request), request.until, wake.rec.at)
+              request.chats.forEach((chat, index) => {
+                if (options.canRead && !options.canRead(chat.chatId)) return
+                for (const rec of backlogRecords(options.stateFile, request, index)) {
+                  if (since === 'skip' || rec.at < since) accept(rec)
+                }
+              })
+              if (since === 'skip') {
+                recoveryState.offline = undefined
+                save()
+                clearOfflineFiles(options.stateFile, request)
+                return { ok: true, skipped: true }
+              }
+              request.since = since
+              save()
+              startOffline()
+              return { ok: true, since, until: request.until }
+            } : undefined,
             alive: () => gen === generation,
             log,
           },
@@ -176,7 +215,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       } finally {
         // 唤醒里的工具可能新建 / 取消 / 改了定时，唤醒结束后重新上弦（否则新定时永远等不到 tick）
         if (gen === generation) {
-          pending.splice(pending.indexOf(entry), 1)
+          if (completed || !entry.offline) pending.splice(pending.indexOf(entry), 1)
+          else log('error', '离线消费未完成，已保留该条执行记录')
           save()
           schedulerRunner.refresh()
         }
@@ -231,6 +271,94 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   let closed = false
   let recovering = restored
   const arriving: FeedRecord[] = []
+  let offlineWork: Promise<void> = Promise.resolve()
+  let runningOffline: typeof recoveryState.offline
+  function offlineStart(request: NonNullable<typeof recoveryState.offline>) {
+    return request.chats.reduce((from, chat) => Math.min(from, chat.records[0]?.at ?? from), request.from ?? 0)
+  }
+  function startOffline() {
+    const request = recoveryState.offline
+    const fetch = options.offlinePage
+    if (!request || !fetch || closed || request === runningOffline) return
+    runningOffline = request
+    const current = () => !closed && recoveryState.offline === request
+    const readable = (chatId: string) => options.canRead?.(chatId) ?? true
+    const history = { fetch, current, save, stateFile: options.stateFile, readable }
+    const runRequest = async () => {
+      if (request.since === null) {
+        if (request.askedAt !== undefined) return false
+        await options.waitForOfflineFeed?.()
+        if (!current()) return false
+        const watches = store.subscriptions().filter(sub => sub.status === 'active' && !store.jobEnded(sub.jobId))
+        const eligible = (rec: FeedRecord) => !hasSeen(rec) && !rec.recalled && rec.text.trim() !== '' &&
+          rec.uid !== options.provider.selfUin && watches.some(sub => sub.createdAt <= rec.at &&
+            sub.scope.some(scope => scope.chatId === rec.chatId && (!scope.senders?.length || scope.senders.includes(rec.uid))))
+        // The feed worker can discover older messages after the original offline window closed.
+        // Keep those unread records alongside the gateway pages, with disjoint time ranges.
+        for (const chat of request.chats) {
+          if (!readable(chat.chatId) || chat.pull.done || chat.pull.seq !== undefined || chat.records.length) continue
+          chat.records = (options.readOfflineFeed?.(chat.chatId) ?? []).filter(rec =>
+            rec.src === 'backfill' && (rec.bf === 'restart' || rec.bf === 'reconnect') &&
+            rec.at < request.from! && eligible(rec))
+          chat.count = chat.records.length
+        }
+        save()
+        if (!await pullOffline(request, { ...history, eligible }) || !current()) return false
+        const count = request.chats.reduce((n, chat) => n + (readable(chat.chatId) ? chat.count ?? 0 : 0), 0)
+        if (count > AUTO_OFFLINE_LIMIT) {
+          request.askedAt = now()
+          save()
+          try {
+            const result = await options.provider.sendMessage({ kind: 'private', chatId: `private:${options.provider.ownerUin}` },
+              `离线期间订阅会话约有 ${count} 条消息，要处理吗？可回“一天前”“全部”或“不用”。`)
+            if (!result.ok) throw new Error('回补询问发送失败')
+          } catch (error) {
+            if (current()) { delete request.askedAt; save() }
+            throw error
+          }
+          if (!current() || request.since === null) return false
+        } else {
+          request.since = offlineStart(request)
+          save()
+        }
+      }
+      return processOffline(request, {
+        ...history,
+        async consume(rec) {
+          routingOffline = true
+          try { handle(rec) } finally { routingOffline = false }
+          await queue.idle()
+          return !pending.some(entry => entry.offline)
+        },
+      })
+    }
+    offlineWork = runRequest().then(done => {
+      if (done && current()) {
+        recoveryState.offline = undefined
+        save()
+        clearOfflineFiles(options.stateFile, request)
+      }
+    }).catch(error => log('error', `离线回补暂停，进度已保存：${String(error)}`)).finally(() => {
+      if (runningOffline === request) runningOffline = undefined
+    })
+  }
+
+  function resumeOffline() {
+    if (!options.offlinePage) return
+    if (!recoveryState.offline) {
+      const chats = store.subscriptions().filter(sub => sub.status === 'active' && !store.jobEnded(sub.jobId))
+        .flatMap(sub => sub.scope.map(scope => scope.chatId)).filter(id => options.canRead?.(id) ?? true)
+      if (!chats.length) return
+      recoveryState.offline = newOfflineRequest(restartedAt, [...new Set(chats)])
+      recoveryState.offline.from = Math.min(lastOnlineAt, restartedAt)
+      save()
+    }
+    // Older pending prompts have no recorded disconnect time.
+    recoveryState.offline.from ??= recoveryState.offline.since ?? Math.min(recoveryState.offline.until,
+      ...store.subscriptions().filter(sub => sub.status === 'active').map(sub => sub.createdAt))
+    startOffline()
+  }
+  const restartedAt = now()
   const recoveryGeneration = generation
   const recovery = restored ? recoverAgent({
     pending, arriving, store, now, enqueue, handle, log, save,
@@ -239,6 +367,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     historySinceShutdown: options.recoveryMessages,
     resume() {
       recovering = false
+      resumeOffline()
       schedulerRunner.start()
     },
   }).catch((error) => {
@@ -253,6 +382,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     },
     close() {
       clearWindows()
+      save()
       closed = true
       generation += 1
       schedulerRunner.stop()
@@ -274,12 +404,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       clearWindows()
       generation += 1
       recovering = false
+      const discardedRequest = recoveryState.offline
+      recoveryState.offline = undefined
       arriving.length = 0
       pending.length = 0
       for (const job of store.jobs()) {
         if (!isJobTerminal(job.state)) store.updateJob(job.id, { state: 'stopped' })
       }
       save()
+      clearOfflineFiles(options.stateFile, discardedRequest)
       schedulerRunner.start()
       log('stop', 'QQ 账号已变更，旧任务已取消')
     },
@@ -289,10 +422,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       generation += 1
       schedulerRunner.stop()
       recovering = false
+      const discardedRequest = recoveryState.offline
+      recoveryState.offline = undefined
       arriving.length = 0
       store.reset()
       pending.length = 0
       save()
+      clearOfflineFiles(options.stateFile, discardedRequest)
       events = []
       schedulerRunner.start()
       log('stop', '已重置 agent 状态（任务 / 订阅 / 定时 / 日志）')
@@ -303,7 +439,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     },
 
     idle() {
-      return recovery.then(() => queue.idle())
+      return recovery.then(() => queue.idle()).then(() => offlineWork).then(() => queue.idle())
     },
   }
 }

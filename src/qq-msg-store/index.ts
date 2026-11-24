@@ -24,7 +24,7 @@ export type { Feed, ReadOptions } from './feed.js'
 // ---------- 网关历史：装配层注入给运行时的 fetch ----------
 
 /** 拉群聊 / 私聊历史，以及网关原始消息的形状。 */
-export { fetchGroupHistory, fetchFriendHistory } from './history.js'
+export { toFeedRecord, fetchGroupHistory, fetchFriendHistory } from './history.js'
 export type { HistoryMsg, HistoryOptions } from './history.js'
 
 // ---------- 共享数据形状：下游对账 / 断言用 ----------

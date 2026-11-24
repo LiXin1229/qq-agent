@@ -57,7 +57,7 @@ export interface BackfillOptions {
   /** 缺口：补不到的部分留痕。 */
   gaps: GapStore
   /** 拉一页历史；seq 为 undefined 表示「最新一页」。 */
-  fetch: (chatId: string, page: { seq?: number; count: number }) => Promise<HistoryMsg[]>
+  fetch: (chatId: string, page: { seq?: number; messageId?: number; count: number }) => Promise<HistoryMsg[]>
   /** 每种原因的次数上限，默认配 500 / 200 / 50。 */
   limits: Record<BackfillReason, number>
   /** 单页条数，默认 50。 */
@@ -178,6 +178,7 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
     /** 有游标才谈得上「命中」；没有游标就是首次授予。 */
     const hitMid = cursor?.lastMid ?? null
     const collected: FeedRecord[] = []
+    let messageId: number | undefined
     let seq: number | undefined
     let fetched = 0
     let hit = false
@@ -188,7 +189,7 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
       const count = Math.min(pageSize, cap - fetched)
       let page: HistoryMsg[]
       try {
-        page = await fetchPage(job.chatId, { seq, count })
+        page = await fetchPage(job.chatId, { seq, count, ...(messageId ? { messageId } : {}) })
         requests += 1
       } catch (error) {
         log?.warn(
@@ -215,11 +216,16 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
       }
 
       const nextSeq = oldestSeq(page)
-      if (page.length < count || nextSeq === null || nextSeq === seq) {
+      const oldest = page[0]
+      const oldestId = Number(oldest?.message_id ?? oldest?.real_id)
+      const nextId = Number.isSafeInteger(oldestId) && oldestId !== 0 ? oldestId : undefined
+      const stalled = nextId === undefined ? nextSeq === null || nextSeq === seq : nextId === messageId
+      if (page.length < count || stalled) {
         reachedEnd = true
         break
       }
-      seq = nextSeq
+      messageId = nextId
+      seq = nextSeq ?? undefined
     }
 
     // 没命中游标：要么超了上限，要么网关就这么多，两种都要留痕
