@@ -52,10 +52,12 @@ export interface ChatProvider {
   onMessage(handler: (rec: FeedRecord) => void): () => void
   /** 列出机器人所在且可读的会话（群 + 私聊）。 */
   listContacts(): Contact[]
+  /** 按名称或 ID 查找可读会话，网关可补充群名。 */
+  searchContacts?(keyword: string): Promise<Contact[]>
   /** 展开某个群的成员；会话不存在或不是群时返回 null。 */
   listMembers(chatId: string): Contact[] | null | Promise<Contact[] | null>
   /** 读某个会话最近的消息（按时间升序返回最后 limit 条）。 */
-  readMessages(chatId: string, limit?: number): FeedRecord[]
+  readMessages(chatId: string, limit?: number, range?: { fromAt?: number; toAt?: number }): FeedRecord[]
   /** 按消息段顺序取图，失败的段保留空位。 */
-  readImages?(record: FeedRecord, limit: number, maxBytes: number): Promise<(MessageImage | null)[]>
+  readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery'): Promise<(MessageImage | null)[]>
 }

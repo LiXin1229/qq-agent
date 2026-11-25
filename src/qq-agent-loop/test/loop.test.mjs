@@ -500,6 +500,210 @@ test('合并的主人私聊通过真实 QQ 适配层取图，留住正文并降�
   assert.equal(replies.length, 3)
 })
 
+test('主人可按群名和北京时间查询群图，原图进入工具调用后的模型请求', async (t) => {
+  const [{ createLiveChatProvider }, { toFeedRecord }, { createHostLlm }, { runWake }, { createStore }] = await Promise.all([
+    loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'), loadModule('qq-agent-loop/llm'),
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+  ])
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const chatId = 'group:30001'
+  const ownerChat = 'private:8000'
+  const at = Date.parse('2026-11-25T12:33:15+08:00')
+  const now = () => at + 3600_000
+  const rawPhoto = { message_type: 'group', group_id: 30001, user_id: 20001, time: at / 1000, message_id: -53,
+    message: [{ type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/homework' } }] }
+  const photo = toFeedRecord(rawPhoto, chatId, null)
+  const next = { ...photo, mid: '-54', at: at + 45_000 }
+  const ownerRec = toFeedRecord({ message_id: 21, user_id: 8000, time: now() / 1000,
+    message: '看一下测试群 12:33 那张图' }, ownerChat, null)
+  const history = [photo, next, ...Array.from({ length: 55 }, (_, i) =>
+    ({ ...next, mid: String(i + 100), at: next.at + i + 1, text: '后续讨论', segs: ['text'] })), ownerRec]
+  const downloads = []
+  const sent = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    const ok = data => Response.json({ status: 'ok', data })
+    if (url.hostname === 'multimedia.nt.qq.com.cn') {
+      downloads.push(url.pathname)
+      return new Response(Buffer.from([0xff, 0xd8, 0xff, 1]))
+    }
+    assert.equal(url.hostname, 'gateway.test')
+    switch (url.pathname) {
+      case '/get_login_info': return ok({ user_id: 9999 })
+      case '/get_group_list': return ok([{ group_id: 30001, group_name: '测试群' }, { group_id: 30002, group_name: '测试群' }])
+      case '/get_msg':
+        assert.equal(JSON.parse(options.body).message_id, -53)
+        return ok({ ...rawPhoto, group_id: undefined })
+      case '/send_private_msg':
+        sent.push(JSON.parse(options.body).message)
+        return ok({ message_id: 22 })
+      default: assert.fail(url.pathname)
+    }
+  })
+  let groupReadable = true
+  const { provider } = createLiveChatProvider({
+    account: () => account, endpoint: () => ({ httpUrl: 'https://gateway.test' }), active: () => true,
+    runtime: {
+      access: { ownerChatId: () => ownerChat, list: () => [{ chatId, read: groupReadable }],
+        canRead: id => id === ownerChat || (id === chatId && groupReadable), canWrite: id => id === ownerChat },
+      feed: {
+        read(id, { fromAt = 0, toAt = Infinity, limit = Infinity } = {}) {
+          return history.filter(row => row.chatId === id && row.at >= fromAt && row.at <= toAt).slice(-limit)
+        },
+      },
+    },
+  })
+  const calls = [call('queryContacts', { keyword: '测试群' }),
+    call('queryMessages', { chatId, fromTime: '2026-11-25T12:33:00+08:00', beforeTime: '2026-11-25T12:34:00+08:00', imagesOnly: true }),
+    call('readMessageImages', { chatId, mid: '-53' })]
+  const modelRequests = []
+  const llm = createHostLlm({
+    getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+    getLlm: () => ({
+      async resolveModelInfo() { return { inputModalities: ['text', 'image'] } },
+      async *stream(input) {
+        const step = modelRequests.push(input) - 1
+        const request = calls[step]
+        if (request) {
+          yield { type: 'tool-call-delta', index: 0, id: request.id, name: request.name, argumentsDelta: JSON.stringify(request.args) }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        } else yield { type: 'text-delta', text: '图上是作业要求。' }
+      },
+    }),
+    getAttachments: () => ({
+      imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 4, maxMessageImageBytes: 4096 },
+      async saveImage({ data, mediaType }) {
+        return { attachmentId: 'homework', mediaType, bytes: data.length, width: 1, height: 1 }
+      },
+    }),
+  })
+  const options = { provider, llm: () => llm, store: createStore(now), now, alive: () => true, log() {} }
+  const wake = { kind: 'master', rec: ownerRec, subscriptionIds: [] }
+  assert.equal(await runWake(options, wake), true)
+  const result = i => JSON.parse(modelRequests[i].messages.at(-1).content[0].text)
+  assert.deepEqual(result(1).chats.map(row => [row.name, row.chatId]), [['测试群', chatId]])
+  assert.deepEqual(result(2).messages.map(row => [row.mid, row.atLocal, row.imageCount]), [['-53', '2026-11-25 12:33', 1]])
+  assert.equal(result(3).attached, 1)
+  assert.equal(modelRequests[3].messages[0].content[2].attachment.attachmentId, 'homework')
+  assert.deepEqual(downloads, ['/homework'])
+  assert.deepEqual(sent, ['图上是作业要求。'])
+
+  history[0] = { ...photo, src: 'backfill', bf: 'grant' }
+  assert.equal((await provider.readImages(history[0], 1, 1024, 'ownerQuery')).length, 1)
+  history[0] = { ...history[0], recalled: true }
+  assert.deepEqual(await provider.readImages(history[0], 1, 1024, 'ownerQuery'), [])
+  history[0] = photo
+  groupReadable = false
+  assert.deepEqual(await provider.readImages(photo, 1, 1024, 'ownerQuery'), [])
+
+  let forbiddenResult
+  const unsolicited = {
+    async chat({ messages, tools }) {
+      assert.ok(!tools.some(tool => tool.name === 'readMessageImages'))
+      if (messages.length === 1) return { text: '', toolCalls: [calls[2]] }
+      forbiddenResult = JSON.parse(messages.at(-1).content[0].text)
+      return say('')
+    },
+  }
+  groupReadable = true
+  assert.equal(await runWake({ ...options, llm: () => unsolicited }, { kind: 'judge', rec: photo, subscriptionIds: [] }), true)
+  assert.equal(forbiddenResult.ok, false)
+  assert.deepEqual(downloads, ['/homework', '/homework'])
+})
+
+test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片会交给模型', async (t) => {
+  const [{ createLiveChatProvider }, { createAgentLoop }, { createHostLlm }] = await Promise.all([
+    loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/llm'),
+  ])
+  const dir = mkdtempSync(join(tmpdir(), 'offline-images-'))
+  const now = () => 1700000000000
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const stateFile = join(dir, 'agent.json')
+  const chatId = 'group:30001'
+  const base = { message_type: 'group', group_id: 30001, user_id: 20001 }
+  const raw = [
+    '[CQ:image,file=homework.jpg,url=https://multimedia.nt.qq.com.cn/homework]',
+    '[CQ:at,qq=9999]',
+    [{ type: 'at', data: { qq: '9999' } }],
+    [{ type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/other-group' } }],
+  ].map((message, i) => ({ ...base, message, message_id: 51 + i, message_seq: 101 + i, time: now() / 1000 - 10 + i }))
+  const sub = { id: 'sub-1', title: '作业或有人 @ 机器人', jobId: null, scope: [{ kind: 'group', chatId, senders: ['20001'] }],
+    trigger: { type: 'semantic', instruction: '有作业图或有消息 @ 机器人' }, once: false,
+    triggerAction: '记下这条消息', status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }
+  writeFileSync(stateFile, JSON.stringify({ lastOnlineAt: now() - 60_000, jobs: [], subscriptions: [
+    sub, { ...sub, id: 'sub-2', trigger: { type: 'keyword', keywords: ['作业'] } },
+  ], schedulers: [] }))
+  const downloads = []
+  const detailRequests = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    const ok = data => Response.json({ status: 'ok', data })
+    if (url.hostname === 'multimedia.nt.qq.com.cn') {
+      downloads.push(url.pathname)
+      return new Response(Buffer.from([0xff, 0xd8, 0xff, 1]))
+    }
+    assert.equal(url.hostname, 'gateway.test')
+    const payload = JSON.parse(options.body)
+    if (url.pathname === '/get_login_info') return ok({ user_id: 9999 })
+    if (url.pathname === '/get_group_msg_history') {
+      assert.equal(payload.group_id, 30001)
+      return ok({ messages: payload.message_id ? [] : raw })
+    }
+    assert.equal(url.pathname, '/get_msg')
+    detailRequests.push(payload.message_id)
+    const message = raw.find(row => row.message_id === payload.message_id)
+    return ok(payload.message_id === 54 ? { ...message, group_id: 30002 } : message)
+  })
+  const live = createLiveChatProvider({
+    account: () => account, endpoint: () => ({ httpUrl: 'https://gateway.test' }), active: () => true,
+    runtime: {
+      access: { ownerChatId: () => 'private:8000', list: () => [], canRead: () => true },
+      feed: { read: () => [] },
+    },
+  })
+  const prompts = []
+  const llm = createHostLlm({
+    getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+    getLlm: () => ({
+      async resolveModelInfo() { return { inputModalities: ['text', 'image'] } },
+      async *stream({ messages }) {
+        if (messages.length > 1) return
+        const content = messages[0].content
+        prompts.push(content)
+        if (content.some(block => block.type === 'image') || content[0].text.includes('@我：是')) {
+          yield { type: 'tool-call-delta', index: 0, id: 'trigger', name: 'triggerSubscription', argumentsDelta: '{"id":"sub-1"}' }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        }
+      },
+    }),
+    getAttachments: () => ({
+      imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 4, maxMessageImageBytes: 4096 },
+      async saveImage({ data, mediaType }) {
+        return { attachmentId: 'homework', mediaType, bytes: data.length, width: 1, height: 1 }
+      },
+    }),
+  })
+  const loop = createAgentLoop({ ...live, offlinePage: live.historyPage, stateFile, now, llm: () => llm })
+  try {
+    await loop.idle()
+    assert.deepEqual(detailRequests, [51, 54])
+    assert.deepEqual(downloads, ['/homework'])
+    assert.equal(prompts.length, 4)
+    assert.equal(prompts[0][2].attachment.attachmentId, 'homework')
+    for (const content of prompts.slice(1, 3)) {
+      assert.match(content[0].text, /消息段：at/)
+      assert.match(content[0].text, /@我：是/)
+      assert.equal(content.length, 1)
+    }
+    assert.match(prompts[3][1].text, /图片未能读取/)
+    assert.deepEqual(loop.snapshot().subscriptions.map(item => item.triggeredCount), [3, 0])
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).offline, undefined)
+  } finally {
+    loop.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('restart consumes an offline reply before the overdue reminder, once across two restarts', async () => {
   const { createMockQQ } = await loadModule('mock-qq/index')
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')

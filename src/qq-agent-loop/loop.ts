@@ -8,7 +8,7 @@ import type { AgentContentBlock, AgentMessage, ImageSource, LlmClient } from './
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
-import { TOOL_SCHEMAS, runTool, type ToolOutcome } from './tools.js'
+import { TOOL_SCHEMAS, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
 import { dshTool } from './dsh-jobs.js'
 import type { PendingWake } from './persistence.js'
 import type { AgentEventKind, WakeCause } from './types.js'
@@ -51,8 +51,15 @@ const DEFAULT_MAX_ROUNDS = 6
 export async function runWake(options: LoopOptions, wake: WakeCause): Promise<boolean> {
   const { provider, store, now, log } = options
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
-  const system = buildSystemPrompt(Boolean(options.dshTool))
-  const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : [])]
+  const ownerUin = provider.ownerUin
+  const selfUin = provider.selfUin
+  const canReadGroupImages = () => Boolean(provider.readImages && ownerUin &&
+    provider.ownerUin === ownerUin && provider.selfUin === selfUin &&
+    wake.kind === 'master' && wake.rec.src === 'live' && !wake.rec.recalled &&
+    wake.rec.chatId === `private:${ownerUin}` && wake.rec.uid === ownerUin)
+  const system = buildSystemPrompt(Boolean(options.dshTool), canReadGroupImages())
+  const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
+    ...(canReadGroupImages() ? [readMessageImagesTool] : [])]
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = options.resume?.messages.slice() ?? [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
@@ -69,10 +76,11 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 
     /** 本轮模型回复。 */
     let reply
+    let llm: LlmClient
     try {
-      const llm = options.llm()
+      llm = options.llm()
       if (round === 1 && llm.prepareImages) {
-        const sources = ownerImageSources(provider, wake)
+        const sources = wakeImageSources(provider, wake)
         if (sources.length) imageContext = await llm.prepareImages(sources, options.alive)
       }
       if (!options.alive()) return false
@@ -132,6 +140,35 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           })
         } else if (call.name === rangeTool.name && options.chooseRange) {
           outcome = { returns: options.chooseRange(call.args), jobId: null }
+        } else if (call.name === readMessageImagesTool.name) {
+          const { chatId, mid } = call.args
+          let result: Record<string, unknown>
+          if (!canReadGroupImages() || !llm.prepareImages || !provider.readImages) {
+            result = { ok: false, error: '当前会话无法按需读取群图片' }
+          } else if (typeof chatId !== 'string' || !chatId.startsWith('group:') || typeof mid !== 'string' || !mid) {
+            result = { ok: false, error: '请提供群会话 ID 和消息 ID' }
+          } else {
+            const record = provider.readMessages(chatId).find(record => record.mid === mid && !record.recalled)
+            const count = record?.segs.filter(type => type === 'image').length
+            if (!record || !count) {
+              result = { ok: false, error: '找不到可读的含图消息，或消息已撤回' }
+            } else {
+              const current = () => options.alive() && canReadGroupImages()
+              const prepared = await llm.prepareImages([{
+                label: `${chatId} 的 QQ 消息 ${mid}`, count,
+                read: (limit, maxBytes) => provider.readImages!(record, limit, maxBytes, 'ownerQuery'),
+              }], current)
+              const attached = current() ? prepared.filter(block => block.type === 'image').length : 0
+              if (attached) {
+                imageContext = prepared
+                result = { ok: true, chatId, mid, imageCount: count, attached }
+              } else {
+                const details = prepared.flatMap(block => block.type === 'text' ? [block.text] : [])
+                result = { ok: false, error: current() && details.length ? details.join(' ') : '本轮未能读取这条消息的图片' }
+              }
+            }
+          }
+          outcome = { returns: result, jobId: null }
         } else {
           outcome = await runTool(call.name, call.args, {
             provider, store, now, jobId, dshOwner: Boolean(options.dshTool),
@@ -169,12 +206,17 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   return false
 }
 
-/** 只取唤醒本轮的主人私聊图片，合并消息按原来的顺序处理。 */
-function ownerImageSources(provider: ChatProvider, wake: WakeCause): ImageSource[] {
-  if (wake.kind !== 'master' || !provider.readImages) return []
+/** 只取触发本轮的主人实时私聊图片或离线订阅图片。 */
+function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageSource[] {
+  if (!provider.readImages) return []
   const readImages = provider.readImages.bind(provider)
-  return [wake, ...(wake.followups ?? [])].flatMap(({ rec }, index) => {
-    if (rec.recalled || rec.src !== 'live' || rec.chatId !== `private:${provider.ownerUin}` || rec.uid !== provider.ownerUin) return []
+  const records = wake.kind === 'master'
+    ? [wake, ...(wake.followups ?? [])].map(({ rec }) => rec).filter(rec =>
+        rec.src === 'live' && rec.chatId === `private:${provider.ownerUin}` && rec.uid === provider.ownerUin)
+    : (wake.kind === 'judge' || wake.kind === 'subscription') && wake.rec.src === 'backfill' &&
+        (wake.rec.bf === 'restart' || wake.rec.bf === 'reconnect') ? [wake.rec] : []
+  return records.flatMap((rec, index) => {
+    if (rec.recalled) return []
     const count = rec.segs.filter(type => type === 'image').length
     if (!count) return []
     const label = rec.mid === null ? `本轮第 ${index + 1} 条消息` : `QQ 消息 ${rec.mid}`

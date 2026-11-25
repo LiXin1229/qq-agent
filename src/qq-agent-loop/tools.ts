@@ -36,6 +36,20 @@ export interface ToolOutcome {
   jobId: string | null
 }
 
+export const readMessageImagesTool: ToolSchema = {
+  name: 'readMessageImages',
+  description: '按会话 ID 和消息 ID 读取一条群消息的原图。先用 queryMessages 定位，若有多个候选先向主人确认。',
+  parameters: {
+    type: 'object',
+    properties: {
+      chatId: { type: 'string', description: '可读的群会话 ID' },
+      mid: { type: 'string', description: 'queryMessages 返回的消息 ID' },
+    },
+    required: ['chatId', 'mid'],
+    additionalProperties: false,
+  },
+}
+
 /** 给模型看的工具声明列表。 */
 export const TOOL_SCHEMAS: ToolSchema[] = [
   {
@@ -53,13 +67,16 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'queryMessages',
-    description: '读取某个会话最近的消息。可用于确认上下文或核对订阅条件。',
+    description: '查询会话消息，返回消息 ID、北京时间和图片数量。查指定分钟的图片时设置 imagesOnly，并用相邻两分钟作为起止时间。',
     parameters: {
       type: 'object',
       properties: {
         chatId: { type: 'string', description: '会话 id，例如 group:30001 或 private:10000' },
         limit: { type: 'number', description: '取最近多少条，默认 20，最多 50' },
         keyword: { type: 'string', description: '只保留包含该关键词的消息' },
+        fromTime: { type: 'string', description: '起始时间（含），例如 2026-11-25T12:33:00+08:00' },
+        beforeTime: { type: 'string', description: '结束时间（不含），例如 2026-11-25T12:34:00+08:00' },
+        imagesOnly: { type: 'boolean', description: '只返回含有可定位图片的消息' },
       },
       required: ['chatId'],
       additionalProperties: false,
@@ -284,9 +301,10 @@ async function queryContacts(args: Record<string, unknown>, runtime: ToolRuntime
     return ok({ chatId, members: members.map(contactView) })
   }
   const keyword = asText(args.keyword).toLowerCase()
-  const chats = runtime.provider
-    .listContacts()
-    .filter((contact) => !keyword || contact.name.toLowerCase().includes(keyword) || contact.chatId.toLowerCase().includes(keyword))
+  const chats = keyword && runtime.provider.searchContacts
+    ? await runtime.provider.searchContacts(keyword)
+    : runtime.provider.listContacts()
+      .filter((contact) => !keyword || contact.name.toLowerCase().includes(keyword) || contact.chatId.toLowerCase().includes(keyword))
   return ok({ chats: chats.map(contactView) })
 }
 
@@ -301,13 +319,26 @@ function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): Too
   if (!chatId) return fail('chatId 不能为空')
   const limit = clampNumber(args.limit, 20, 1, 50)
   const keyword = asText(args.keyword)
+  const fromAt = queryTime(args.fromTime)
+  const beforeAt = queryTime(args.beforeTime)
+  if (Number.isNaN(fromAt) || Number.isNaN(beforeAt) ||
+      (fromAt !== undefined && beforeAt !== undefined && fromAt >= beforeAt)) {
+    return fail('时间范围无效，请使用带时区的 ISO 日期时间，并保证结束晚于开始')
+  }
+  const imagesOnly = args.imagesOnly === true
+  const filtered = imagesOnly || fromAt !== undefined || beforeAt !== undefined
   const records = runtime.provider
-    .readMessages(chatId, limit)
-    .filter((record) => !keyword || record.text.includes(keyword))
+    .readMessages(chatId, filtered ? undefined : limit, { fromAt, toAt: beforeAt === undefined ? undefined : beforeAt - 1 })
+    .filter(record => (!keyword || record.text.includes(keyword)) &&
+      (!imagesOnly || (!record.recalled && record.mid !== null && record.segs.includes('image'))))
   return ok({
     chatId,
-    messages: records.map((record) => ({
+    ...(records.length > limit ? { truncated: true } : {}),
+    messages: records.slice(-limit).map((record) => ({
       at: record.at,
+      atLocal: formatZoned(record.at),
+      mid: record.mid,
+      imageCount: record.recalled ? 0 : record.segs.filter(type => type === 'image').length,
       uid: record.uid,
       nick: record.nick,
       role: record.role,
@@ -315,6 +346,14 @@ function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): Too
       atBot: record.atBot,
     })),
   })
+}
+
+function queryTime(value: unknown): number | undefined {
+  if (value === undefined) return undefined
+  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
+    return Number.NaN
+  }
+  return Date.parse(value)
 }
 
 /**

@@ -8,7 +8,7 @@
 
 import type { FeedRecord } from './types.js'
 import { callAction, errorDetail, failText } from '../onebot/action.js'
-import { cqImageSegments } from '../onebot/image-segments.js'
+import { cqSegments } from '../onebot/image-segments.js'
 import type { OneBotEndpoint } from '../onebot/types.js'
 
 /** 网关返回的一条历史消息：OneBot v11 消息事件去掉推送外壳后的形状。 */
@@ -81,7 +81,7 @@ function toMillis(time: unknown): number {
 
 /**
  * 把消息段归一化成纯文字、段类型、@机器人、回复目标。
- * CQ 字符串保留图片占位和纯文字。
+ * CQ 字符串保留图片占位、@ 和纯文字。
  * @param raw 消息段数组或原始字符串。
  * @param selfUin 机器人 QQ 号（空串表示不知道，此时任何 @ 都按「@某人」记录）。
  * @returns 归一化结果。
@@ -95,7 +95,7 @@ function normalizeMessage(
   let atBot = false
   let replyTo: string | null = null
 
-  const segments: unknown[] = Array.isArray(raw) ? raw : typeof raw === 'string' ? cqImageSegments(raw) : []
+  const segments: unknown[] = Array.isArray(raw) ? raw : typeof raw === 'string' ? cqSegments(raw) : []
 
   for (const item of segments) {
     if (!item || typeof item !== 'object') continue

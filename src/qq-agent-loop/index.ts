@@ -15,7 +15,7 @@ import type { FeedRecord } from '../qq-msg-store/index.js'
 import type { LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import { createSerialQueue } from './queue.js'
-import { createRouter } from './router.js'
+import { createRouter, hasRoutableContent } from './router.js'
 import { createSchedulerRunner } from './scheduler.js'
 import { runWake, toolMessage } from './loop.js'
 import { createDshJobs } from './dsh-jobs.js'
@@ -463,7 +463,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         await options.waitForOfflineFeed?.()
         if (!current()) return false
         const watches = store.subscriptions().filter(sub => sub.status === 'active' && !store.jobEnded(sub.jobId))
-        const eligible = (rec: FeedRecord) => !hasSeen(rec) && !rec.recalled && rec.text.trim() !== '' &&
+        const eligible = (rec: FeedRecord) => !hasSeen(rec) && !rec.recalled && hasRoutableContent(rec) &&
           rec.uid !== options.provider.selfUin && watches.some(sub => sub.createdAt <= rec.at &&
             sub.scope.some(scope => scope.chatId === rec.chatId && (!scope.senders?.length || scope.senders.includes(rec.uid))))
         // The feed worker can discover older messages after the original offline window closed.

@@ -97,6 +97,24 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
         return { chatId, kind, name: name || chatId, uin, memberCount: null, ownerIn: chatId === owner }
       })
     },
+    async searchContacts(keyword) {
+      const contacts = provider.listContacts()
+      const matches = (name: string, chatId: string) =>
+        name.toLowerCase().includes(keyword) || chatId.includes(keyword)
+      if (!contacts.some(contact => contact.kind === 'group') || /^(?:group:|private:|\d+$)/.test(keyword)) {
+        return contacts.filter(contact => matches(contact.name, contact.chatId))
+      }
+      const { target, isCurrent } = await verifyEndpoint()
+      const groups = await action(target, 'get_group_list', {})
+      if (!isCurrent()) return []
+      if (!Array.isArray(groups)) throw new Error('OneBot 返回的群列表无效')
+      const names = new Map(groups.map(group => [`group:${String(group?.group_id)}`, String(group?.group_name ?? '')]))
+      return contacts.flatMap(contact => {
+        if (!access.canRead(contact.chatId)) return []
+        const name = names.get(contact.chatId) || contact.name
+        return matches(name, contact.chatId) ? [{ ...contact, name }] : []
+      })
+    },
     async listMembers(chatId) {
       const id = targetId(chatId, 'group')
       if (id === null || !access.canRead(chatId)) return null
@@ -112,31 +130,44 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
         return [{ chatId: `private:${uin}`, kind: 'private' as const, name, uin, memberCount: null, ownerIn: uin === provider.ownerUin }]
       })
     },
-    readMessages(chatId, limit) {
-      return readContext(feed, access, chatId, { limit })
+    readMessages(chatId, limit, range) {
+      return readContext(feed, access, chatId, { ...range, limit })
     },
-    async readImages(record, limit, maxBytes) {
-      const { chatId, mid } = record
-      if (!mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) return []
-      /** 只读取仍在当前主人会话中的消息，撤回或清除后即失效。 */
-      const canRead = () => chatId === access.ownerChatId() && record.uid === provider.ownerUin &&
-        access.canRead(chatId) && feed.read(chatId, { fromAt: record.at, toAt: record.at })
-          .some(message => message.mid === mid && !message.recalled)
+    async readImages(record, limit, maxBytes, source) {
+      const { chatId, kind, mid } = record
+      const id = targetId(chatId, kind)
+      if (id === null || !mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) return []
+      const offline = record.src === 'backfill' && (record.bf === 'restart' || record.bf === 'reconnect')
+      const ownerQuery = source === 'ownerQuery' && kind === 'group'
+      const canRead = () => {
+        if (record.recalled || !access.canRead(chatId) || (kind === 'private' && record.uid !== String(id))) return false
+        if (!ownerQuery && !offline &&
+            (record.src !== 'live' || chatId !== access.ownerChatId() || record.uid !== provider.ownerUin)) return false
+        const stored = feed.read(chatId, { fromAt: record.at, toAt: record.at }).find(message => message.mid === mid)
+        // 订阅回补可直接从历史分页取消息，独立于 feed 的落盘进度。
+        return stored ? !stored.recalled : offline && !ownerQuery
+      }
       if (!canRead()) return []
 
       const signal = AbortSignal.timeout(IMAGE_TIMEOUT_MS)
       const { target, isCurrent } = await verifyEndpoint(signal)
       if (!canRead()) return []
       const message = await action(target, 'get_msg', { message_id: Number(mid) }, signal) as {
-        message_id?: unknown; user_id?: unknown; sender?: { user_id?: unknown };
+        message_id?: unknown; group_id?: unknown; time?: number | string; user_id?: unknown; sender?: { user_id?: unknown };
         message_type?: unknown; message?: unknown; raw_message?: unknown
       } | null
-      if (!isCurrent() || message?.message_type !== 'private' || String(message.message_id) !== mid ||
+      if (!isCurrent() || !canRead() || message?.message_type !== kind || String(message.message_id) !== mid ||
           String(message.sender?.user_id ?? message.user_id) !== record.uid) return []
+      if (kind === 'group') {
+        // OneBot 11 的 get_msg 响应不保证包含群号。缺省时，以已定位的会话记录核对发送时间。
+        const time = Number(message.time)
+        if (message.group_id != null ? String(message.group_id) !== String(id) :
+          !(time > 0 && (time === record.at || time === Math.floor(record.at / 1000)))) return []
+      }
 
       const images = await Promise.all(messageImages(message.message ?? message.raw_message).slice(0, limit)
         .map(image => readImage(image, maxBytes, signal, async file => {
-          if (!isCurrent()) return null
+          if (!isCurrent() || !canRead()) return null
           return await action(target, 'get_image', { file }, signal) as { url?: unknown; file?: unknown } | null
         })))
       return isCurrent() && canRead() ? images : []

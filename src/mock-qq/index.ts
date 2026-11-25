@@ -145,8 +145,12 @@ export function createMockQQ(now: () => number = Date.now, stateFile?: string): 
           ownerIn: actor.uin === '10000',
         }))
     },
-    readMessages(chatId: string, limit?: number) {
-      return state.read(chatId, limit) ?? []
+    readMessages(chatId, limit, range) {
+      if (!range || (range.fromAt === undefined && range.toAt === undefined)) return state.read(chatId, limit) ?? []
+      const rows = (state.read(chatId, Infinity) ?? []).filter(record =>
+        (range.fromAt === undefined || record.at >= range.fromAt) &&
+        (range.toAt === undefined || record.at <= range.toAt))
+      return limit === undefined ? rows : rows.slice(-limit)
     },
   }
 

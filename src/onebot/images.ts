@@ -1,5 +1,5 @@
 import type { MessageImage } from '../qq-agent-loop/ports.js'
-import { cqImageSegments } from './image-segments.js'
+import { cqSegments } from './image-segments.js'
 
 const QQ_IMAGE_HOSTS = new Set(['multimedia.nt.qq.com.cn', 'gchat.qpic.cn', 'c2cpicdw.qpic.cn'])
 
@@ -10,7 +10,7 @@ interface ImageFields {
 
 /** 从 OneBot 消息保留有序的图片段，包括缺少下载地址的段。 */
 export function messageImages(raw: unknown): ImageFields[] {
-  const segments: unknown[] = Array.isArray(raw) ? raw : typeof raw === 'string' ? cqImageSegments(raw) : []
+  const segments: unknown[] = Array.isArray(raw) ? raw : typeof raw === 'string' ? cqSegments(raw) : []
   return segments.flatMap(item => {
     const segment = item as { type?: unknown; data?: ImageFields } | null
     return segment?.type === 'image' ? [segment.data ?? {}] : []
