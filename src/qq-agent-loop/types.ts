@@ -57,8 +57,16 @@ export interface DshJob {
   result?: string
   /** 已归档的交付物路径，相对于本地任务目录。 */
   artifacts?: string[]
+  /** 自动回传只处理当前 DSH 轮次明确交付的 Word。 */
+  wordDelivery?: WordDelivery
   notification?: string
   question?: { callId?: string; questions: DshQuestion[]; subscriptionId?: string }
+}
+
+export interface WordDelivery {
+  status: 'pending' | 'sending' | 'sent' | 'missing' | 'failed' | 'unknown'
+  file?: string
+  reason?: string
 }
 
 /** 订阅的监听范围：会话 + 可选的发送者白名单。 */

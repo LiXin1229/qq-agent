@@ -1,3 +1,4 @@
+import { pathToFileURL } from 'node:url'
 import type { ChatProvider } from '../qq-agent-loop/index.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
@@ -13,6 +14,7 @@ interface LiveChatOptions {
 
 const ACTION_TIMEOUT_MS = 5000
 const IMAGE_TIMEOUT_MS = 8000
+const FILE_TIMEOUT_MS = 120000
 
 /** 从规范会话 ID 中取出数字 QQ 号或群号。 */
 function targetId(chatId: string, kind: 'group' | 'private'): number | null {
@@ -22,8 +24,9 @@ function targetId(chatId: string, kind: 'group' | 'private'): number | null {
 }
 
 /** 调用 OneBot 动作并返回成功响应的数据。 */
-async function action(endpoint: OneBotEndpoint, name: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
-  const result = await callAction(endpoint, name, payload, ACTION_TIMEOUT_MS, signal)
+async function action(endpoint: OneBotEndpoint, name: string, payload: Record<string, unknown>, signal?: AbortSignal,
+  timeoutMs = ACTION_TIMEOUT_MS): Promise<unknown> {
+  const result = await callAction(endpoint, name, payload, timeoutMs, signal)
   if (result.retcode !== undefined ? result.retcode !== 0 : result.status !== 'ok') {
     throw new Error(failText(result))
   }
@@ -75,6 +78,17 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
         auto_escape: true,
       }) as { message_id?: string | number } | null | undefined
       return { ok: true, mid: data?.message_id == null ? null : String(data.message_id) }
+    },
+    async sendOwnerFile(ownerUin, file, current) {
+      const chatId = `private:${ownerUin}`
+      const id = targetId(chatId, 'private')
+      const canSend = () => current() && ownerUin === provider.ownerUin && chatId === access.ownerChatId() && access.canWrite(chatId)
+      if (id === null || !canSend()) throw new Error('当前主人私聊不可投递')
+      const { target, isCurrent } = await verifyEndpoint()
+      if (!isCurrent() || !canSend()) throw new Error('当前主人私聊不可投递')
+      await action(target, 'upload_private_file', {
+        user_id: id, file: pathToFileURL(file.path).href, name: file.name,
+      }, undefined, FILE_TIMEOUT_MS)
     },
     async notifyTyping(chatId, isReplyPending) {
       const id = targetId(chatId, 'private')

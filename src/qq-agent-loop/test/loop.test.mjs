@@ -598,8 +598,12 @@ test('主人可按群名和北京时间查询群图，原图进入工具调用�
 
   let forbiddenResult
   const unsolicited = {
-    async chat({ messages, tools }) {
+    async chat({ messages, tools, imageContext }) {
       assert.ok(!tools.some(tool => tool.name === 'readMessageImages'))
+      assert.equal(imageContext, undefined)
+      const prompt = messages[0].content[0].text
+      assert.match(prompt, /这一轮没有尝试读取群原图/)
+      assert.match(prompt, /如果你需要，我可以查看图片内容。/)
       if (messages.length === 1) return { text: '', toolCalls: [calls[2]] }
       forbiddenResult = JSON.parse(messages.at(-1).content[0].text)
       return say('')

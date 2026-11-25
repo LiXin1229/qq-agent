@@ -22,7 +22,8 @@ export interface LoopOptions {
   beforeEffects?: () => void
   afterTools?: (messages: AgentMessage[], jobId: string | null) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
-  dshTool?: (args: Record<string, unknown>, jobId: string | null, suspend: (jobId: string) => void) => Promise<ToolOutcome>
+  dshTool?: (args: Record<string, unknown>, jobId: string | null, suspend: (jobId: string) => void,
+    imageRequirements?: string) => Promise<ToolOutcome>
   suspendDsh?: (messages: AgentMessage[], call: NonNullable<PendingWake['dshCall']>) => void
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
@@ -74,6 +75,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   let sentToOwner = false
   let imageContext: Parameters<LlmClient['chat']>[0]['imageContext']
   let imageContextCurrent = options.alive
+  let imageReadFailed = false
+  const confirmedImages = new Map<string, () => boolean>()
   const imagesUsed = new Map<string, ImageReference>()
 
   /** 仅在本轮已关联任务时记录来源引用。 */
@@ -160,6 +163,17 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       try {
         let outcome: ToolOutcome
         if (call.name === dshTool.name && options.dshTool) {
+          const wordJob = call.args.deliverWord === true && (call.args.action === 'start' || call.args.action === 'continue')
+          const source = call.args.sourceImage as { chatId?: unknown; mid?: unknown } | undefined
+          const sourceCurrent = source ? confirmedImages.get(JSON.stringify([source.chatId, source.mid]))?.() : undefined
+          if (wordJob && (source ? !sourceCurrent : imageReadFailed || (imagesUsed.size && !imageContextCurrent()))) {
+            throw new Error('作业图片未能读取，请向主人确认要求，再提交 Word 任务。')
+          }
+          const selected = [...imagesUsed.values()].filter(ref => source
+            ? source.chatId === ref.chatId && source.mid === ref.mid : imagesUsed.size === 1)
+          const requirements = wordJob && files ? selected.flatMap(ref =>
+            currentImageMessage(provider, { ...ref, recalled: false }) ? files.readImage(ref).map(image =>
+              JSON.stringify({ 消息: ref.mid, 图片: image.index, 文字: image.text, 画面: image.description })) : []) : []
           outcome = await options.dshTool(call.args, jobId, owner => {
             linkImages(owner)
             options.suspendDsh?.(messages.slice(), {
@@ -167,7 +181,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
               deferredCallIds: reply.toolCalls.slice(index + 1).map(call => call.id),
             })
             suspended = true
-          })
+          }, requirements.length ? requirements.join('\n') : undefined)
         } else if (call.name === rangeTool.name && options.chooseRange) {
           outcome = { returns: options.chooseRange(call.args), jobId: null }
         } else if (call.name === readMessageImagesTool.name) {
@@ -196,6 +210,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
               if (attached || cached) {
                 imageContext = prepared.blocks
                 imageContextCurrent = current
+                confirmedImages.set(JSON.stringify([chatId, mid]), current)
                 result = { ok: true, chatId, mid, imageCount: count, attached, ...(cached ? { cached } : {}) }
               } else {
                 const details = prepared.blocks.flatMap(block => block.type === 'text' ? [block.text] : [])
@@ -203,6 +218,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
               }
             }
           }
+          imageReadFailed = result.ok === false
           outcome = { returns: result, jobId: null }
         } else {
           outcome = await runTool(call.name, call.args, {

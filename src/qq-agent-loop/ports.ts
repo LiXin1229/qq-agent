@@ -22,6 +22,12 @@ export interface SendTarget {
   chatId: string
 }
 
+/** 经过任务存储校验、可交给本机 QQ 网关的文件。 */
+export interface OwnerFile {
+  path: string
+  name: string
+}
+
 /** 一个会话（群或私聊）的归一化描述，queryContacts 工具的返回单元。 */
 export interface Contact {
   /** 会话类型。 */
@@ -46,6 +52,8 @@ export interface ChatProvider {
   readonly ownerUin: string
   /** 发一条文字消息；返回投递结果与消息 id。 */
   sendMessage(target: SendTarget, text: string): Promise<{ ok: boolean; mid: string | null }>
+  /** 从宿主文件系统上传附件到当前主人私聊。 */
+  sendOwnerFile?(ownerUin: string, file: OwnerFile, current: () => boolean): Promise<void>
   /** 通知主人私聊正在输入；异步检查后仅在回复仍在处理时发送。 */
   notifyTyping?(chatId: string, isReplyPending: () => boolean): Promise<void>
   /** 订阅新消息事件；返回退订函数。每条消息回调一次，形状与 feed 落盘记录一致。 */

@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, realpath, rename, rm } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { existsSync, readJson, writeJson } from '../core/store.js'
+import { ensureDir, existsSync, readJson, writeJson } from '../core/store.js'
 import type { Job } from './types.js'
 
 export interface ImageReference {
@@ -65,6 +65,27 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
 
   return {
     readImage,
+    /** 纯文档任务可以直接在自己的目录里执行。 */
+    workspace(job: Job): string {
+      return ensureDir(resolve(jobDir(job), 'workspace'))
+    },
+    /** 用已归档的任务内路径查找文件；始终核对目标真实位置。 */
+    async artifact(job: Job, id: string) {
+      if (!job.dsh?.artifacts?.includes(id) || !job.storageId || !/^[\da-f-]{36}$/i.test(job.storageId) ||
+          !/^artifacts\/[\da-f]{16}\/[^/\\:]+$/i.test(id)) return null
+      try {
+        const directory = join(root, 'jobs', job.storageId)
+        const jobsRoot = await realpath(join(root, 'jobs'))
+        const actualDir = await realpath(directory)
+        if (childPath(jobsRoot, actualDir) !== job.storageId) return null
+        const actual = await realpath(resolve(actualDir, id))
+        if (childPath(actualDir, actual)?.split(sep).join('/') !== id) return null
+        const info = await lstat(actual)
+        return info.isFile() ? { id, path: actual, name: basename(actual), bytes: info.size } : null
+      } catch {
+        return null
+      }
+    },
     imageLinks(job: Job): ImageReference[] {
       if (!job.storageId || !/^[\da-f-]{36}$/i.test(job.storageId)) return []
       const refs = readJson<ImageReference[]>(join(root, 'jobs', job.storageId, 'images.json'), [])

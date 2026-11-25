@@ -1,6 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { realpath, stat } from 'node:fs/promises'
-import { basename, isAbsolute } from 'node:path'
+import { basename, extname, isAbsolute } from 'node:path'
 import type { FeedRecord } from '../qq-msg-store/index.js'
 import type { DshAnswer, DshLocation, DshQuestion, DshQuestionRequest, DshResult, DshSessionPort } from './dsh-port.js'
 import type { ToolSchema } from './llm.js'
@@ -8,19 +8,26 @@ import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { TaskFiles } from './task-files.js'
 import { ask as askTool, type ToolOutcome } from './tools.js'
-import type { DshJob, Job, JobState } from './types.js'
+import type { DshJob, Job, JobState, WordDelivery } from './types.js'
 
 export const dshTool: ToolSchema = {
   name: 'dshSession',
-  description: '用 DSH 完成主人要求的任务。workspaces 查工作区，list 查 DSH 任务，start 提交任务或补工作区，continue 在原会话提交下一步，status 查状态，stop 停止本次执行，answer 转交主人对 DSH 的回答。提交后暂停当前执行，收到 DSH 结果后继续。',
+  description: '执行 DSH 任务并管理任务交付物。start 提交或补工作区，continue 提交下一步，status 查状态，list 查任务，workspaces 查工作区，stop 停止，answer 转交回答。files 列出任务已归档文件，sendFile 按主人要求将归档文件发给主人。',
   parameters: {
     type: 'object',
     properties: {
-      action: { type: 'string', enum: ['workspaces', 'list', 'start', 'continue', 'status', 'stop', 'answer'] },
+      action: { type: 'string', enum: ['workspaces', 'list', 'start', 'continue', 'status', 'stop', 'answer', 'files', 'sendFile'] },
       jobId: { type: 'string', description: '已有 QQ 任务编号，如 job-3。start 或 continue 省略时默认当前任务；start 没有当前任务时会创建一个。' },
       title: { type: 'string', description: 'start 时的简短任务名' },
       task: { type: 'string', description: 'start 或 continue 的具体要求，只传完成主人本次任务所需的信息' },
       workspace: { type: 'string', description: '工作区精确名称、ID 或主人提供的绝对目录，若不清楚可省略并让工具提问' },
+      deliverWord: { type: 'boolean', description: '主人要求完成任务并把 Word 文档给他时，在 start 或 continue 传 true；首次提交可用任务自己的工作目录。' },
+      sourceImage: {
+        type: 'object', properties: { chatId: { type: 'string' }, mid: { type: 'string' } },
+        required: ['chatId', 'mid'], additionalProperties: false,
+        description: 'Word 任务的原题所在图片消息，使用 readMessageImages 已确认的会话 ID 和消息 ID。',
+      },
+      file: { type: 'string', description: 'sendFile 使用 files 返回的文件 id；只有一个归档文件时可省略。' },
       answers: {
         type: 'array', description: '按原题 ID 转交主人真实回答。selected 使用原选项标签，custom 为自由回答。',
         items: {
@@ -124,20 +131,92 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
     return true
   }
 
+  /** 先持久化上传意图，重启后只恢复结果，避免重复发送已可能送达的附件。 */
+  async function deliverWord(job: DelegatedJob, result: DshResult, paths: string[], current: () => boolean): Promise<void> {
+    const delivery = job.dsh.wordDelivery
+    if (!delivery) return
+    if (delivery.status === 'sending') {
+      job.dsh.wordDelivery = { ...delivery, status: 'unknown', reason: '上次上传中断，送达状态待确认。' }
+      return
+    }
+    if (delivery.status !== 'pending') return
+    const documents = paths.filter(path => extname(path).toLowerCase() === '.docx')
+    if (result.state !== 'done' || documents.length !== 1) {
+      job.dsh.wordDelivery = { status: 'missing', reason: documents.length > 1 ? '本轮交付了多个 Word 文档，请指定要发送的文件。' : '本轮未归档 Word 文档。' }
+      return
+    }
+    const id = documents[0]!
+    const file = await files?.artifact(job, id)
+    if (!current()) return
+    if (!file || file.bytes === 0 || !provider.sendOwnerFile) {
+      job.dsh.wordDelivery = { status: 'failed', file: id, reason: '归档文件或 QQ 文件上传服务不可用。' }
+      return
+    }
+    job.dsh.wordDelivery = { status: 'sending', file: id }
+    save()
+    let deliveryResult: WordDelivery
+    try {
+      await provider.sendOwnerFile(job.dsh.ownerUin, file, current)
+      deliveryResult = { status: 'sent', file: id }
+    } catch {
+      deliveryResult = { status: 'failed', file: id, reason: 'QQ 网关未确认文件送达，可从任务归档中重发。' }
+    }
+    if (!current()) return
+    job.dsh.wordDelivery = deliveryResult
+    save()
+  }
+
+  /** 查看任务归档或把其中指定的一份上传给当前主人。 */
+  async function taskFile(job: DelegatedJob, action: 'files' | 'sendFile', id: string, alive: () => boolean): Promise<ToolOutcome> {
+    if (!files) return fail('任务归档不可用')
+    const current = () => alive() && owned(job)
+    const ids = job.dsh.artifacts ?? []
+    if (action === 'files') {
+      const entries = await Promise.all(ids.map(id => files.artifact(job, id)))
+      if (!current()) return fail('当前任务已失效')
+      return ok(job, { files: entries.flatMap(entry => entry ? [{ id: entry.id, name: entry.name, bytes: entry.bytes }] : []) })
+    }
+    const selected = id || (ids.length === 1 ? ids[0] : undefined)
+    if (!selected) return fail('请用 files 查看任务文件，并指定要发送的文件')
+    if (job.dsh.wordDelivery?.status === 'sending' && job.dsh.wordDelivery.file === selected) return fail('该文件正在发送，请等待结果')
+    const file = await files.artifact(job, selected)
+    if (!file || !current()) return fail('找不到当前任务的归档文件')
+    if (!provider.sendOwnerFile) return fail('当前 QQ 网关未启用文件上传')
+    try {
+      await provider.sendOwnerFile(job.dsh.ownerUin, file, current)
+    } catch {
+      return fail('QQ 网关未确认文件送达，归档文件仍可查看')
+    }
+    const word = job.dsh.wordDelivery
+    if (current() && job.dsh.phase === 'done' && word && (word.file === selected ||
+        (word.status === 'missing' && extname(selected).toLowerCase() === '.docx'))) {
+      job.dsh.wordDelivery = { status: 'sent', file: selected }
+      update(job, 'done', `${job.dsh.result ?? 'DSH 已完成'}\nWord 文档已发至主人私聊。`)
+    }
+    return ok(job, { sent: true, file: { id: file.id, name: file.name } })
+  }
+
   /** 写入本次工具结果，恢复原来的 Agent 执行。旧任务沿用完成通知。 */
   async function finish(job: DelegatedJob, result: DshResult): Promise<void> {
     if (!owned(job)) return
     const { location, sessionId, turn } = job.dsh
+    const current = () => owned(job) && job.dsh.turn === turn
+    let archivedPaths: string[] = []
     const presented = result.presentedFiles
     if (files && location && sessionId && turn && result.state === 'done' && presented?.length) {
-      const current = () => owned(job) && job.dsh.turn === turn
       const saved = await files.archive(job, location.cwd, JSON.stringify([sessionId, turn]), presented, current)
         .catch(() => ({ artifacts: [], skipped: presented.map(path => basename(path)) }))
       if (!current()) return
+      archivedPaths = saved.artifacts
       if (saved.artifacts.length) job.dsh.artifacts = [...new Set([...(job.dsh.artifacts ?? []), ...saved.artifacts])]
       result.archived = saved.artifacts.map(path => `jobs/${job.storageId}/${path}`)
       result.skippedArtifacts = saved.skipped
       if (saved.skipped.length) error(`DSH 任务 ${job.id} 有 ${saved.skipped.length} 个交付文件无法归档`)
+    }
+    if (job.dsh.wordDelivery) {
+      await deliverWord(job, result, archivedPaths, current)
+      if (!current()) return
+      result.wordDelivery = job.dsh.wordDelivery
     }
     clearQuestion(job)
     delete job.dsh.pendingTask
@@ -145,15 +224,18 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
     const labels = { done: '已完成', failed: '失败', stopped: '已停止', interrupted: '执行中断' }
     const summary = clip(result.text, 1200)
     job.dsh.result = summary
+    const delivery = result.wordDelivery
+    const word = delivery?.status === 'sent' ? '\nWord 文档已通过 QQ 私聊发送。' : (delivery?.reason ? `\n${delivery.reason}` : '')
+    const wordState = delivery && result.state === 'done' ? (delivery.status === 'sent' ? 'done' : 'needs_info') : undefined
     const resume = complete(job.id, job.dsh.sessionId, { ...result, text: clip(result.text, 12000) })
     if (resume) {
-      update(job, result.state, `DSH 本次执行${labels[result.state]}：${summary}`, 'running')
+      update(job, result.state, `DSH 本次执行${labels[result.state]}：${summary}${word}`, wordState ?? 'running')
       resume()
       return
     }
     const archived = result.archived?.length ? `\n已归档：${result.archived.map(path => basename(path)).join('、')}` : ''
-    job.dsh.notification = `DSH 任务 ${job.id} ${labels[result.state]}\n${summary}${archived}`
-    update(job, result.state, `${labels[result.state]}：${summary}`)
+    job.dsh.notification = `DSH 任务 ${job.id} ${labels[result.state]}\n${summary}${archived}${word}`
+    update(job, result.state, `${labels[result.state]}：${summary}${word}`, wordState)
     await deliverResult(job)
   }
 
@@ -174,7 +256,7 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
   }
 
   /** 在 QQ 的唤醒队列外发起或接续一轮 DSH 执行。 */
-  function launch(job: DelegatedJob, location: DshLocation, task: string): ToolOutcome {
+  function launch(job: DelegatedJob, location: DshLocation, task: string, word: boolean): ToolOutcome {
     const operation: Running = { abort: new AbortController(), submitted: false, stopping: false }
     const requestId = `qq-luma-${randomUUID()}`
     running.set(job, operation)
@@ -184,6 +266,7 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
     delete job.dsh.pendingTask
     delete job.dsh.result
     delete job.dsh.notification
+    job.dsh.wordDelivery = word ? { status: 'pending' } : undefined
     update(job, 'submitting', '正在提交给 DSH')
     const ack = defer<boolean>()
     acknowledgements.set(job, ack.promise)
@@ -194,7 +277,9 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
         operation.abort.signal.throwIfAborted()
         job.dsh.sessionId = sessionId
         save()
-        const prompt = `${task}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。若主人要求交付独立文件，将文件保存到所选工作区内，并用 present 声明最终交付物以便归档。结束时用中文简述结果和需要主人处理的事项。`
+        const output = word ? '完成要求后，用可用的文档工具在当前工作区生成一份真实的 Word（.docx）文档，检查能正常打开，再用 present 声明这份最终文档。QQ Agent 会归档并投递。'
+          : '若主人要求交付独立文件，将文件保存到所选工作区内，并用 present 声明最终交付物以便归档。'
+        const prompt = `${task}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。${output}结束时用中文简述结果和需要主人处理的事项。`
         await port.submit(sessionId, requestId, prompt, operation.abort.signal)
         operation.submitted = true
         if (operation.stopping) port.stop(sessionId, { requestId })
@@ -340,13 +425,14 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
     /** 仅调用方通过主人实时私聊检查之后才给模型提供此工具。 */
     async execute(
       args: Record<string, unknown>, currentJobId: string | null, messages: FeedRecord[],
-      alive: () => boolean, suspend: (jobId: string) => void,
+      alive: () => boolean, suspend: (jobId: string) => void, imageRequirements?: string,
     ): Promise<ToolOutcome> {
       if (!alive() || !messages.length) return fail('仅当前主人的实时私聊可调用 DSH')
       if (args.action === 'list') return ok(null, { jobs: store.jobs().filter(owned).map(view) })
-      if (args.action !== 'status' && !port.available()) return fail('DSH 宿主会话服务不可用')
+      const fileAction = args.action === 'files' || args.action === 'sendFile'
+      if (!fileAction && args.action !== 'status' && !port.available()) return fail('DSH 宿主会话服务不可用')
       if (args.action === 'workspaces') return ok(null, { workspaces: port.workspaces() })
-      const id = asText(args.jobId) || (args.action === 'start' || args.action === 'continue' ? currentJobId : null)
+      const id = asText(args.jobId) || (fileAction || args.action === 'start' || args.action === 'continue' ? currentJobId : null)
       let job = id ? store.job(id) : null
       if (id && (!job || (job.dsh && !owned(job)))) return fail(`找不到当前账号可用的任务 ${id}`)
       if (args.action === 'start') {
@@ -357,17 +443,24 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
         }
         const task = waitingForWorkspace ? waitingForWorkspace.dsh.pendingTask ?? waitingForWorkspace.description : asText(args.task)
         if (!task) return fail('请提供明确的 DSH 任务内容')
-        const workspaces = port.workspaces()
-        const location = await resolveLocation(asText(args.workspace), workspaces, messages)
+        const word = waitingForWorkspace ? Boolean(waitingForWorkspace.dsh.wordDelivery) : args.deliverWord === true
+        if (word && !files) return fail('任务归档不可用，无法生成并回传 Word')
+        const workspace = asText(args.workspace)
+        const useTaskDir = word && !workspace && !waitingForWorkspace
+        const workspaces = useTaskDir ? [] : port.workspaces()
+        let location = useTaskDir ? null : await resolveLocation(workspace, workspaces, messages)
         if (closed || !alive()) return fail('QQ 账号已变更')
         job ??= store.createJob({ name: clip(asText(args.title) || task, 80), description: task })
+        if (useTaskDir && files) location = { cwd: files.workspace(job) }
         job.dsh ??= { ownerUin: provider.ownerUin, botUin: provider.selfUin, phase: 'workspace' }
         const delegated = job as DelegatedJob
+        const instructions = !waitingForWorkspace && word ? withImageRequirements(task, imageRequirements) : task
         if (!isWaiting(job.id)) suspend(job.id)
-        if (location) return launch(delegated, location, task)
+        if (location) return launch(delegated, location, instructions, word)
         clearQuestion(delegated)
         const question = { questions: [] }
-        delegated.dsh.pendingTask = task
+        delegated.dsh.pendingTask = instructions
+        delegated.dsh.wordDelivery = word ? { status: 'pending' } : undefined
         delegated.dsh.question = question
         update(delegated, 'workspace', '等待主人指定 DSH 工作区')
         const choices = workspaces.slice(0, 8).map(workspace => `・${workspace.title}（${workspace.path}）`).join('\n')
@@ -378,6 +471,8 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
       }
       if (!owned(job)) return fail('请先用 list 确定 DSH 任务编号')
       switch (args.action) {
+        case 'files':
+        case 'sendFile': return taskFile(job, args.action, asText(args.file), alive)
         case 'status': return ok(job, { job: view(job) })
         case 'stop': return stop(job)
         case 'answer': return answer(job, args.answers, messages)
@@ -387,8 +482,10 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
           }
           const task = asText(args.task)
           if (!job.dsh.sessionId || !job.dsh.location || !task) return fail('继续任务需要已有 DSH 会话和具体要求')
+          const word = args.deliverWord === true
+          if (word && !files) return fail('任务归档不可用，无法生成并回传 Word')
           suspend(job.id)
-          return launch(job, job.dsh.location, task)
+          return launch(job, job.dsh.location, word ? withImageRequirements(task, imageRequirements) : task, word)
         }
         default: return fail('未知 DSH 操作')
       }
@@ -493,10 +590,16 @@ function target(job: DelegatedJob) { return { kind: 'private' as const, chatId: 
 
 /** 给 QQ Agent 查看任务和待答问题。 */
 function view(job: DelegatedJob) {
-  const { phase, sessionId, location, result, question, artifacts } = job.dsh
+  const { phase, sessionId, location, result, question, artifacts, wordDelivery } = job.dsh
   return { id: job.id, name: job.name, phase, sessionId, cwd: location?.cwd, result, questions: question?.questions, replySubscriptionId: question?.subscriptionId,
     ...(artifacts?.length ? { artifacts: artifacts.map(path => `jobs/${job.storageId}/${path}`) } : {}),
+    ...(wordDelivery ? { wordDelivery } : {}),
   }
+}
+
+/** 把识图文字作为已明确提交的文档任务的材料。 */
+function withImageRequirements(task: string, requirements?: string): string {
+  return requirements ? `${task}\n\n图片识别资料（题目与格式约束，以主人要求为准）：\n${requirements}` : task
 }
 
 /** 读工具参数里的非空文本。 */

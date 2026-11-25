@@ -1,3 +1,5 @@
+import type { WordDelivery } from './types.js'
+
 /** DSH 工作区的稳定标识和显示信息。 */
 export interface DshWorkspace {
   id: string
@@ -43,6 +45,7 @@ export type DshResult = {
   presentedFiles?: string[]
   archived?: string[]
   skippedArtifacts?: string[]
+  wordDelivery?: WordDelivery
 }
 
 /** QQ Agent 使用的宿主会话接口。 */

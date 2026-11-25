@@ -151,6 +151,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const returns = { ok: result.state === 'done', jobId, sessionId, state: result.state, text: result.text,
       ...(result.archived?.length ? { artifacts: result.archived } : {}),
       ...(result.skippedArtifacts?.length ? { skippedArtifacts: result.skippedArtifacts } : {}),
+      ...(result.wordDelivery ? { wordDelivery: result.wordDelivery } : {}),
     }
     call.returns = returns
     store.addToolResult(jobId, { name: 'dshSession', params: call.params, returns, at: now() })
@@ -266,8 +267,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             now,
             maxRounds: options.maxRounds,
             checkpoint: save,
-            dshTool: dsh && dshMessages.length ? (args, jobId, suspend) =>
-              dsh.execute(args, jobId, dshMessages, () => gen === generation, suspend) : undefined,
+            dshTool: dsh && dshMessages.length ? (args, jobId, suspend, requirements) =>
+              dsh.execute(args, jobId, dshMessages, () => gen === generation, suspend, requirements) : undefined,
             suspendDsh(messages, call) {
               entry.wake = processingWake
               entry.resume = { messages, jobId: call.jobId }

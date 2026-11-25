@@ -9,12 +9,15 @@ import { buildSync } from 'esbuild'
 
 const bundle = buildSync({
   stdin: {
-    contents: `export { createAgentLoop } from './qq-agent-loop/index.ts'; export { createDshSessions } from './host/dsh-sessions.ts'`,
+    contents: `export { createAgentLoop, createHostLlm } from './qq-agent-loop/index.ts';
+      export { createDshSessions } from './host/dsh-sessions.ts';
+      export { createLiveChatProvider } from './onebot/chat-provider.ts'`,
     resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
   },
   bundle: true, platform: 'node', format: 'esm', write: false,
 })
-const { createAgentLoop, createDshSessions } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
+const { createAgentLoop, createHostLlm, createDshSessions, createLiveChatProvider } =
+  await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
 
 /** Script the model while holding DSH execution open independently. */
 function fixture(options = {}) {
@@ -273,6 +276,157 @@ test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也�
   const result = JSON.parse(f.requests.at(-1).find(message => message.role === 'tool').content[0].text)
   assert.deepEqual(result.artifacts, [`jobs/${job.storageId}/${job.dsh.artifacts[0]}`])
   assert.deepEqual(result.skippedArtifacts, ['范围之外.txt'])
+})
+
+test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上传失败可重发', async t => {
+  // 最小的 Word 文档，包含 [Content_Types].xml、_rels/.rels 和 word/document.xml。
+  const word = Buffer.from('UEsDBBQAAAAIAAAAIVx0JJxTuwAAAD4BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbJWQuQ7CMAyGX6XKiqgRAwNquwArMPACVuq2EbkUuxxvT8o1sDHa//FZrk73SFzcnPVcq0EkrgFYD+SQyxDJZ6ULyaHkMfUQUZ+xJ1guFivQwQt5mcvUoZpqSx2OVordLa/ZBF+rRJZVsXkZJ1atMEZrNErW4eLbH8r8TShz8unhwUSeZYOCpjpcKCXTUnHEJHt0uQ6uIbXQBj26jCgn41+80HVG0zc/tcUUNDEb3ztbfhWHxn/ugOfbmgdQSwMEFAAAAAgAAAAhXGF7L0OJAAAA8gAAAAsAAABfcmVscy8ucmVsc43POw4CIRAG4KsQDrCzWlgYoLLZ1ngBAsMjLo8MGPX2UlisxsJy5p98f0accdU9ltxCrI090pqb5KH3egRoJmDSbSoV80hcoaT7GMlD1eaqPcJ+ng9AW4MrsTXZYiWnxe44uzwr/mMX56LBUzG3hLn/qPi6GLImj13yeyEL9r2eBstBCfh4Ub0AUEsDBBQAAAAIAAAAIVzCgGVReQAAAKEAAAARAAAAd29yZC9kb2N1bWVudC54bWxFzjEOwjAMBdCrVD0ArhgYopCZa4TGtBW1HdlBgduTlIHlWf7Wl+yrSzK/CLkMb9rZXL2OaynZAdi8IkU7SUZut4coxdJWXaCKpqwyo9nGC+1wnqYLUNx4DL66u6RPn7mjnRJuQthqzyGyVVQPPezqYT78FeH/VPgCUEsBAhQAFAAAAAgAAAAhXHQknFO7AAAAPgEAABMAAAAAAAAAAAAAAIABAAAAAFtDb250ZW50X1R5cGVzXS54bWxQSwECFAAUAAAACAAAACFcYXsvQ4kAAADyAAAACwAAAAAAAAAAAAAAgAHsAAAAX3JlbHMvLnJlbHNQSwECFAAUAAAACAAAACFcwoBlUXkAAAChAAAAEQAAAAAAAAAAAAAAgAGeAQAAd29yZC9kb2N1bWVudC54bWxQSwUGAAAAAAMAAwC5AAAARgIAAAAA', 'base64')
+  for (const scenario of ['sent', 'failed', 'unknown']) {
+    const label = { sent: '归档后自动回传', failed: '上传失败后从归档重发', unknown: '上传期间重启时避免自动重复发送' }[scenario]
+    await t.test(label, async t => {
+      const dir = mkdtempSync(join(tmpdir(), 'luma-homework-word-'))
+      const stateFile = join(dir, 'agent.json')
+      const account = { botQQ: '200', userQQ: '100' }
+      const ownerChatId = 'private:100'
+      const chatId = 'group:3001'
+      const image = { kind: 'group', chatId, src: 'live', at: 1795581180000, uid: '800', nick: '老师',
+        mid: '-53', seq: 1, segs: ['image'], text: '[图片]', recalled: false }
+      const uploads = []
+      const requests = []
+      const events = []
+      const script = []
+      let cwd
+      let reviewText
+      let releaseUpload
+      const heldUpload = new Promise(resolve => { releaseUpload = resolve })
+      const wordName = '课堂作业.docx'
+
+      t.mock.method(globalThis, 'fetch', async (input, options) => {
+        const url = new URL(input)
+        if (url.hostname === 'multimedia.nt.qq.com.cn') return new Response(Buffer.from([0xff, 0xd8, 0xff, 1]))
+        assert.equal(url.hostname, 'gateway.test')
+        const params = JSON.parse(options.body)
+        const ok = data => Response.json({ status: 'ok', retcode: 0, data })
+        switch (url.pathname) {
+          case '/get_login_info': return ok({ user_id: 200 })
+          case '/get_msg':
+            assert.equal(params.message_id, -53)
+            return ok({ group_id: 3001, user_id: 800, message_type: 'group', message_id: -53,
+              message: [{ type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/homework' } }] })
+          case '/send_private_msg': return ok({ message_id: 1 })
+          case '/upload_private_file': {
+            uploads.push(params)
+            assert.equal(params.user_id, 100)
+            assert.equal(params.name, wordName)
+            assert.match(new URL(params.file).pathname, /\/jobs\/[^/]+\/artifacts\//)
+            assert.deepEqual(readFileSync(new URL(params.file)), word)
+            if (scenario === 'failed' && uploads.length === 1) return Response.json({ status: 'failed', retcode: 100 })
+            if (scenario === 'unknown' && uploads.length === 1) await heldUpload
+            return ok(null)
+          }
+          default: assert.fail(`意外请求 ${url.pathname}`)
+        }
+      })
+      const { provider } = createLiveChatProvider({
+        account: () => account, active: () => true, endpoint: () => ({ httpUrl: 'https://gateway.test' }),
+        runtime: {
+          access: { ownerChatId: () => ownerChatId, list: () => [{ chatId, read: true }], canRead: () => true,
+            canWrite: target => target === ownerChatId },
+          feed: { read: target => target === chatId ? [image] : [] },
+        },
+      })
+      const controller = {
+        async create(location) { cwd = location.cwd; return { sessionId: 'dsh-word' } },
+        async prompt(request) {
+          reviewText = request.content[0].text
+          const file = join(cwd, wordName)
+          writeFileSync(file, word)
+          events.push({ type: 'turn/start', data: { turn: 1 } },
+            { type: 'user/message', data: { source: { rpcId: request.requestId } } },
+            { type: 'deliverables/presented', data: { turn: 1, files: [{ path: file }] } },
+            { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '作业完成' }] } } },
+            { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+          return { accepted: true }
+        },
+        async inspect() { return { events } },
+      }
+      const llm = createHostLlm({
+        getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+        getAttachments: () => ({ imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 4, maxMessageImageBytes: 4096 },
+          async saveImage({ data, mediaType }) { return { attachmentId: 'photo', mediaType, bytes: data.length, width: 1, height: 1 } } }),
+        getLlm: () => ({
+          async resolveModelInfo() { return { inputModalities: ['text', 'image'] } },
+          async *stream({ system, messages }) {
+            if (system.startsWith('你只提取图片')) {
+              yield { type: 'text-delta', text: '[{"index":1,"text":"计算 17×23，并写出步骤","description":"课堂作业"}]' }
+              return
+            }
+            requests.push(messages)
+            const next = script.shift()
+            if (next) yield { type: 'tool-call-delta', index: 0, id: next.id, name: next.name, argumentsDelta: JSON.stringify(next.args) }
+          },
+        }),
+      })
+      const open = () => createAgentLoop({ provider, llm: () => llm, stateFile, dshSessions: createDshSessions({
+        get: name => name === 'sessionController' ? controller : undefined, on: () => () => {},
+      }) })
+      let agent = open()
+      t.after(() => { agent.close(); rmSync(dir, { recursive: true, force: true }) })
+      let seen = 0
+      async function ownerSays(text) {
+        agent.handle({ kind: 'private', chatId: ownerChatId, src: 'live', uid: '100', nick: '主人',
+          mid: `owner-${++seen}`, at: Date.now(), segs: ['text'], recalled: false, text })
+        await agent.idle()
+      }
+
+      script.push({ id: 'locate', name: 'queryMessages', args: { chatId, imagesOnly: true } },
+        { id: 'image', name: 'readMessageImages', args: { chatId, mid: image.mid } },
+        { id: 'dsh', name: 'dshSession', args: { action: 'start', deliverWord: true,
+          sourceImage: { chatId, mid: image.mid }, task: '完成截图中的课堂作业' } })
+      await ownerSays('看课程群刚才的作业，做成 Word 发我')
+      const deadline = Date.now() + 2000
+      if (scenario === 'unknown') {
+        while (uploads.length === 0 && Date.now() < deadline) await setTimeout(5)
+        assert.equal(uploads.length, 1)
+        assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).jobs[0].dsh.wordDelivery.status, 'sending')
+        agent.close()
+        agent = open()
+        releaseUpload()
+      }
+      while (agent.snapshot().jobs[0]?.dsh.phase !== 'done' && Date.now() < deadline) await setTimeout(5)
+      await agent.idle()
+      const [job] = agent.snapshot().jobs
+      assert.equal(job.dsh.phase, 'done')
+      assert.equal(cwd, join(dir, 'jobs', job.storageId, 'workspace'))
+      assert.match(reviewText, /计算 17×23，并写出步骤/)
+      assert.match(reviewText, /\.docx.*present/)
+      assert.equal(job.dsh.wordDelivery.status, scenario)
+      assert.equal(job.state, scenario === 'sent' ? 'done' : 'needs_info')
+      assert.equal(uploads.length, 1)
+      assert.equal(toolResult(requests.at(-1), 'dsh').wordDelivery.status, job.dsh.wordDelivery.status)
+      assert.match(readFileSync(join(dir, 'jobs', job.storageId, 'images.json'), 'utf8'), /group:3001/)
+      writeFileSync(join(cwd, wordName), '工作区原稿已更改')
+
+      agent.close()
+      agent = open()
+      await agent.idle()
+      assert.equal(uploads.length, 1)
+      script.push({ id: 'files', name: 'dshSession', args: { action: 'files', jobId: job.id } })
+      await ownerSays('查看这个任务的归档')
+      const [file] = toolResult(requests.at(-1), 'files').files
+      assert.deepEqual(file, { id: job.dsh.artifacts[0], name: wordName, bytes: word.length })
+
+      script.push({ id: 'invalid', name: 'dshSession', args: { action: 'sendFile', jobId: job.id, file: '../agent.json' } })
+      await ownerSays('重发作业文档')
+      assert.equal(toolResult(requests.at(-1), 'invalid').ok, false)
+      assert.equal(uploads.length, 1)
+      script.push({ id: 'resend', name: 'dshSession', args: { action: 'sendFile', jobId: job.id, file: file.id } })
+      await ownerSays('把归档的课堂作业发我')
+      assert.equal(toolResult(requests.at(-1), 'resend').sent, true)
+      assert.equal(uploads.length, 2)
+      assert.equal(agent.snapshot().jobs[0].dsh.wordDelivery.status, 'sent')
+    })
+  }
 })
 
 test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被取消或桥接', async () => {
