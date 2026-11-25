@@ -67,5 +67,5 @@ export interface ChatProvider {
   /** 读某个会话最近的消息（按时间升序返回最后 limit 条）。 */
   readMessages(chatId: string, limit?: number, range?: { fromAt?: number; toAt?: number }): FeedRecord[]
   /** 按消息段顺序取图，失败的段保留空位。 */
-  readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery'): Promise<(MessageImage | null)[]>
+  readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery' | 'subscription'): Promise<(MessageImage | null)[]>
 }

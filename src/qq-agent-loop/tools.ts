@@ -189,7 +189,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
             type: 'object',
             properties: {
               kind: { type: 'string', enum: ['group', 'private'] },
-              chatId: { type: 'string' },
+              chatId: { type: 'string', description: '会话 ID，例如 private:123 或 group:456；也可以传裸号码，由 kind 决定会话类型' },
               senders: {
                 type: 'array',
                 items: { type: 'string' },

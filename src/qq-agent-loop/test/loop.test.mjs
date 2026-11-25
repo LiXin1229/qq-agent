@@ -644,7 +644,7 @@ test('主人可按群名和北京时间查询群图，原图进入工具调用�
       assert.ok(!tools.some(tool => tool.name === 'readMessageImages'))
       assert.equal(imageContext, undefined)
       const prompt = messages[0].content[0].text
-      assert.match(prompt, /这一轮没有尝试读取群原图/)
+      assert.match(prompt, /本轮按消息记录执行订阅/)
       assert.match(prompt, /如果你需要，我可以查看图片内容。/)
       if (messages.length === 1) return { text: '', toolCalls: [calls[2]] }
       forbiddenResult = JSON.parse(messages.at(-1).content[0].text)
@@ -657,7 +657,7 @@ test('主人可按群名和北京时间查询群图，原图进入工具调用�
   assert.deepEqual(downloads, ['/homework', '/homework'])
 })
 
-test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片会交给模型', async (t) => {
+test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正确的图片会交给模型', async (t) => {
   const [{ createLiveChatProvider }, { createAgentLoop }, { createHostLlm }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/llm'),
   ])
@@ -673,11 +673,19 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
     [{ type: 'at', data: { qq: '9999' } }],
     [{ type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/other-group' } }],
   ].map((message, i) => ({ ...base, message, message_id: 51 + i, message_seq: 101 + i, time: now() / 1000 - 10 + i }))
+  const realtime = [
+    { ...raw[0], message_id: 55, message_seq: 105, time: now() / 1000, post_type: 'message' },
+    { ...raw[2], message_id: 56, message_seq: 106, time: now() / 1000, post_type: 'message' },
+    { ...raw[2], message: [{ type: 'at', data: { qq: '20002' } }], message_id: 57, message_seq: 107,
+      time: now() / 1000, post_type: 'message' },
+  ]
+  const stored = []
   const sub = { id: 'sub-1', title: '作业或有人 @ 机器人', jobId: null, scope: [{ kind: 'group', chatId, senders: ['20001'] }],
     trigger: { type: 'semantic', instruction: '有作业图或有消息 @ 机器人' }, once: false,
     triggerAction: '记下这条消息', status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }
   writeFileSync(stateFile, JSON.stringify({ lastOnlineAt: now() - 60_000, jobs: [], subscriptions: [
     sub, { ...sub, id: 'sub-2', trigger: { type: 'keyword', keywords: ['作业'] } },
+    { ...sub, id: 'sub-3', createdAt: now(), trigger: { type: 'keyword', keywords: [] } },
   ], schedulers: [] }))
   const downloads = []
   const detailRequests = []
@@ -697,14 +705,14 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
     }
     assert.equal(url.pathname, '/get_msg')
     detailRequests.push(payload.message_id)
-    const message = raw.find(row => row.message_id === payload.message_id)
+    const message = [...raw, ...realtime].find(row => row.message_id === payload.message_id)
     return ok(payload.message_id === 54 ? { ...message, group_id: 30002 } : message)
   })
   const live = createLiveChatProvider({
     account: () => account, endpoint: () => ({ httpUrl: 'https://gateway.test' }), active: () => true,
     runtime: {
       access: { ownerChatId: () => 'private:8000', list: () => [], canRead: () => true },
-      feed: { read: () => [] },
+      feed: { read: () => stored },
     },
   })
   const prompts = []
@@ -735,7 +743,9 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
       },
     }),
   })
-  const loop = createAgentLoop({ ...live, offlinePage: live.historyPage, stateFile, now, llm: () => llm })
+  const windowFile = join(dir, 'windows.json')
+  writeFileSync(windowFile, JSON.stringify({ conversations: { [chatId]: 1 } }))
+  const loop = createAgentLoop({ ...live, offlinePage: live.historyPage, stateFile, windowFile, now, llm: () => llm })
   try {
     await loop.idle()
     assert.deepEqual(detailRequests, [51, 54])
@@ -749,8 +759,31 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
       assert.equal(content.length, 1)
     }
     assert.match(prompts[3][1].text, /图片未能读取/)
-    assert.deepEqual(loop.snapshot().subscriptions.map(item => item.triggeredCount), [3, 0])
+    assert.deepEqual(loop.snapshot().subscriptions.map(item => item.triggeredCount), [3, 0, 0])
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).offline, undefined)
+
+    const { createIngress } = await loadModule('qq-msg-store/ingress')
+    const ingress = createIngress({
+      access: { canRead: () => true },
+      feed: { append(records) { return stored.push(...records) } },
+      dispatch: live.dispatch, selfUin: '9999',
+    })
+    const unsubscribe = live.provider.onMessage(rec => loop.handle(rec))
+    t.mock.timers.enable({ apis: ['setTimeout'] })
+    for (const message of realtime) ingress.onEvent(message)
+    assert.equal(prompts.length, 4)
+    t.mock.timers.tick(1000)
+    await loop.idle()
+    unsubscribe()
+    assert.deepEqual(detailRequests, [51, 54, 55])
+    assert.deepEqual(downloads, ['/homework', '/homework'])
+    assert.equal(prompts.length, 5)
+    const [prompt, label, image] = prompts[4]
+    assert.match(prompt.text, /"mid":"56"[^\n]*"atBot":true/)
+    assert.match(prompt.text, /"mid":"57"[^\n]*@20002/)
+    assert.match(label.text, /QQ 消息 55/)
+    assert.equal(image.attachment.attachmentId, 'homework')
+    assert.deepEqual(loop.snapshot().subscriptions.map(item => item.triggeredCount), [4, 0, 3])
   } finally {
     loop.close()
     rmSync(dir, { recursive: true, force: true })
@@ -1077,6 +1110,58 @@ test('traffic recommendation and editable conversation overrides', async () => {
   }
 })
 
+test('私聊语义订阅支持新建和已保存的裸 QQ 号', async () => {
+  const [{ createAgentLoop }, { createMockQQ }] = await Promise.all([
+    loadModule('qq-agent-loop/index'),
+    loadModule('mock-qq/index'),
+  ])
+  const dir = mkdtempSync(join(tmpdir(), 'agent-watch-scope-'))
+  const stateFile = join(dir, 'agent.json')
+  const chatId = 'private:20001'
+  const mock = createMockQQ(Date.now)
+  const llm = scriptedLlm([
+    { text: '', toolCalls: [call('subscription', {
+      title: '打球通知',
+      scope: [{ kind: 'private', chatId: '20001', senders: ['20001'] }],
+      trigger: { type: 'semantic', instruction: '是否和打球有关' },
+      triggerAction: '通知主人',
+    })] },
+    say(''),
+    { text: '', toolCalls: [call('triggerSubscription', { id: 'sub-1' })] },
+    say(''),
+    { text: '', toolCalls: [call('triggerSubscription', { id: 'sub-1' })] },
+    say(''),
+  ])
+  const open = () => createAgentLoop({ stateFile, provider: mock.provider, llm: () => llm.client })
+  let agent = open()
+  mock.setAgent(rec => agent.handle(rec))
+  try {
+    mock.send('private:10000', '10000', '帮我留意约球消息')
+    await agent.idle()
+    assert.equal(agent.snapshot().subscriptions[0].scope[0].chatId, chatId)
+
+    mock.send(chatId, '20001', '北区排球场6.见')
+    await agent.idle()
+    assert.equal(agent.snapshot().subscriptions[0].triggeredCount, 1)
+
+    agent.close()
+    const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
+    saved.subscriptions[0].scope[0].chatId = '20001'
+    writeFileSync(stateFile, JSON.stringify(saved))
+
+    agent = open()
+    await agent.idle()
+    assert.equal(agent.snapshot().subscriptions[0].scope[0].chatId, chatId)
+    mock.send(chatId, '20001', '北区排球场6.见')
+    await agent.idle()
+    assert.equal(agent.snapshot().subscriptions[0].triggeredCount, 2)
+    assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).subscriptions[0].scope[0].chatId, chatId)
+  } finally {
+    agent.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
 test('keyword and semantic subscriptions share a fixed window and immediate mode runs once per message', async (t) => {
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')
   const { createMockQQ } = await loadModule('mock-qq/index')
@@ -1088,7 +1173,8 @@ test('keyword and semantic subscriptions share a fixed window and immediate mode
     const stateFile = join(dir, 'agent.json')
     const windowFile = join(dir, 'windows.json')
     const subscriptions = [{ type: 'keyword', keywords: ['hit'] }, { type: 'semantic', instruction: 'check' }]
-      .map((trigger, i) => ({ id: 'sub-' + i, title: 'watch', trigger, jobId: null, scope: [{ chatId, senders: null }],
+      .map((trigger, i) => ({ id: 'sub-' + i, title: 'watch', trigger, jobId: null,
+        scope: [{ kind: 'group', chatId: i === 0 ? '30001' : chatId, senders: null }],
         once: false, triggerAction: 'report', status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }))
     writeFileSync(stateFile, JSON.stringify({ subscriptions, jobs: [], schedulers: [] }))
     writeFileSync(windowFile, JSON.stringify({ conversations: { [chatId]: 1 } }))
@@ -1118,7 +1204,7 @@ test('keyword and semantic subscriptions share a fixed window and immediate mode
   }
 })
 
-test('owner messages wait for seven seconds of silence and resume the same window after restart', async (t) => {
+test('owner messages wait for five seconds of silence and resume the same window after restart', async (t) => {
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')
   const { createMockQQ } = await loadModule('mock-qq/index')
   const dir = mkdtempSync(join(tmpdir(), 'owner-window-'))
@@ -1135,7 +1221,7 @@ test('owner messages wait for seven seconds of silence and resume the same windo
     mock.setAgent(rec => agent.handle(rec))
     for (const text of ['第一句', '第二句', '第三句']) {
       mock.send(chatId, mock.provider.ownerUin, text)
-      t.mock.timers.tick(6000)
+      t.mock.timers.tick(4000)
       await agent.idle()
       assert.equal(calls.length, 0)
     }
@@ -1186,7 +1272,7 @@ test('a correction in the same owner window reaches the missed-schedule decision
     mock.setAgent(rec => agent.handle(rec))
     const texts = ['补执行 sch-1', '等等，先别执行', '你在线吗']
     for (const text of texts) mock.send(chatId, mock.provider.ownerUin, text)
-    t.mock.timers.tick(6999)
+    t.mock.timers.tick(4999)
     assert.deepEqual(decisions, [])
     assert.equal(agent.snapshot().schedulers[0].missedRunAt, dueAt)
     t.mock.timers.tick(1)

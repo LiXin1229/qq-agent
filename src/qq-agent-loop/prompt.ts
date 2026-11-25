@@ -26,7 +26,8 @@ export function buildSystemPrompt(dsh = false, groupImages = false): string {
     '- 需要某人确认信息时，用 ask 工具（发问题 + 自动建 reply 订阅），不要只发消息傻等。',
     '- 用户提到的群名或人名不在会话列表时，先用 queryContacts 查名称。若仍找不到唯一完全同名的会话，用 ask 向主人确认。',
     '- 关键信息尚未确认的任务，state 用 needs_info；确认清楚并开始推进后再改成 running。',
-    '- 需要盯住后续消息时，用 subscription 工具：关键词条件用 keyword，语义条件用 semantic，等待某条消息的回复用 reply。',
+    '- 需要盯住后续消息时，用 subscription 工具：任意消息用 keyword 并传空的 keywords，关键词条件用 keyword，语义条件用 semantic，等待某条消息的回复用 reply。',
+    '- 「有作业相关消息就告诉我」这类按内容判断的订阅用 semantic，结合文字和图片判断。只在主人要求匹配指定字词时用非空关键词。',
     '- 不再需要盯某条消息时，用 subscription（id + status=ended）取消它；不要为此停掉整个任务。',
     '- 需要在未来某个时间点或按周期自动唤醒自己（提醒、定时检查）时，用 scheduler 工具：一次性用 once（at 为毫秒时间戳），周期用 cron（5 段表达式，按 Asia/Shanghai）。',
     '- 用 scheduler 后要核对返回的 nextRunAtLocal 是否等于主人要求的时间；不一致就取消后重建。',
@@ -163,7 +164,7 @@ export function buildUserPrompt(input: {
     lines.push(`会话：${rec.chatId}（${rec.kind === 'group' ? '群聊' : '私聊'}）`)
     lines.push(`发送者：${senderName}（${rec.uid}）`)
     lines.push(`内容：${rec.text}`)
-    if (rec.src === 'backfill' && rec.segs.length) lines.push(`消息段：${rec.segs.join('、')}`)
+    if (rec.segs?.length) lines.push(`消息段：${rec.segs.join('、')}`)
     lines.push(`消息 id：${rec.mid}`)
     if (rec.replyTo) lines.push(`回复的消息 id：${rec.replyTo}`)
     lines.push(`@我：${rec.atBot ? '是' : '否'}`)
@@ -201,14 +202,17 @@ export function buildUserPrompt(input: {
     lines.push('请执行触发动作。')
   }
 
-  const subscriptionMessages = wake.kind === 'batch' ? wake.items.map(item => item.rec)
-    : wake.kind === 'judge' || wake.kind === 'subscription' ? [wake.rec] : []
-  if (provider.readImages && subscriptionMessages.some(message => message.kind === 'group' &&
-      message.src === 'live' && message.mid && !message.recalled && message.segs.includes('image'))) {
-    lines.push('', '# 实时订阅的群图片',
-      '实时订阅只提供图片消息记录，这一轮没有尝试读取群原图。',
-      '给主人私聊通知这类含图消息时，保留群名、发送者、北京时间和图片数量等定位线索，并附一句「如果你需要，我可以查看图片内容。」',
-      '只在主人明确要求查看且实际取图失败时报告读取失败。订阅通知里无需让主人转发或请发送者重发。')
+  const subscriptionItems = wake.kind === 'batch' ? wake.items
+    : wake.kind === 'judge' || wake.kind === 'subscription' ? [wake] : []
+  const liveGroupImages = subscriptionItems.filter(({ rec: message }) => message.kind === 'group' &&
+    message.src === 'live' && message.mid && !message.recalled && message.segs?.includes('image'))
+  if (provider.readImages && liveGroupImages.length) {
+    lines.push('', '# 实时订阅的群图片')
+    if (liveGroupImages.some(item => item.kind === 'judge' && item.subscriptionIds.length)) {
+      lines.push('按消息 id 对照提供的原图或识图结果，结合正文判定该条消息的订阅。如果只有图片占位或读取失败提示，不要推测图中内容。')
+    } else {
+      lines.push('本轮按消息记录执行订阅。给主人通知时，保留群名、发送者、时间及图片数量等定位线索，并附一句「如果你需要，我可以查看图片内容。」')
+    }
   }
 
   return lines.join('\n')

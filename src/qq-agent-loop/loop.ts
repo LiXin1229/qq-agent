@@ -284,21 +284,26 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   return false
 }
 
-/** 只取触发本轮的主人实时私聊图片或离线订阅图片。 */
+/** 获取本轮主人私聊和订阅判断所需的图片来源。 */
 function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageInput[] {
   if (!provider.readImages) return []
   const readImages = provider.readImages.bind(provider)
   const records = wake.kind === 'master'
     ? [wake, ...(wake.followups ?? [])].map(({ rec }) => rec).filter(rec =>
         rec.src === 'live' && rec.chatId === `private:${provider.ownerUin}` && rec.uid === provider.ownerUin)
-    : (wake.kind === 'judge' || wake.kind === 'subscription') && wake.rec.src === 'backfill' &&
-        (wake.rec.bf === 'restart' || wake.rec.bf === 'reconnect') ? [wake.rec] : []
+    : (wake.kind === 'batch' ? wake.items : wake.kind === 'judge' || wake.kind === 'subscription' ? [wake] : [])
+        .filter(item => {
+          const { rec } = item
+          if (rec.src === 'backfill') return rec.bf === 'restart' || rec.bf === 'reconnect'
+          return item.kind === 'judge' && item.subscriptionIds.length > 0 && rec.kind === 'group'
+        }).map(({ rec }) => rec)
   return records.flatMap((rec, index) => {
     if (rec.recalled) return []
-    const count = rec.segs.filter(type => type === 'image').length
+    const count = rec.segs?.filter(type => type === 'image').length ?? 0
     if (!count) return []
     const label = rec.mid === null ? `本轮第 ${index + 1} 条消息` : `QQ 消息 ${rec.mid}`
-    return [{ record: rec, label, count, read: (limit, maxBytes) => readImages(rec, limit, maxBytes) }]
+    const source = rec.src === 'live' && rec.kind === 'group' ? 'subscription' : undefined
+    return [{ record: rec, label, count, read: (limit, maxBytes) => readImages(rec, limit, maxBytes, source) }]
   })
 }
 

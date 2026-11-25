@@ -123,11 +123,21 @@ export interface StoredEntities {
   schedulers: Scheduler[]
 }
 
+function normalizeWatchScope(scope: Subscription['scope'][number]): Subscription['scope'][number] {
+  if ((scope.kind === 'private' || scope.kind === 'group') && /^[1-9]\d{0,14}$/.test(scope.chatId)) {
+    return { ...scope, chatId: `${scope.kind}:${scope.chatId}` }
+  }
+  return scope
+}
+
 export function createStore(now: () => number, initial?: StoredEntities): EntityStore {
   /** 全部任务，保持创建顺序。 */
   let jobList: Job[] = initial?.jobs ?? []
   /** 全部订阅，保持创建顺序。 */
-  let subscriptionList: Subscription[] = initial?.subscriptions ?? []
+  let subscriptionList: Subscription[] = initial?.subscriptions?.map((subscription) => ({
+    ...subscription,
+    scope: subscription.scope.map(normalizeWatchScope),
+  })) ?? []
   /** 全部定时，保持创建顺序。 */
   let schedulerList: Scheduler[] = initial?.schedulers ?? []
   /** job 的自增序号。 */
@@ -219,7 +229,7 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
         id: `sub-${++subscriptionSeq}`,
         title: input.title,
         jobId: input.jobId,
-        scope: input.scope,
+        scope: input.scope.map(normalizeWatchScope),
         trigger: input.trigger,
         once: input.once,
         triggerAction: input.triggerAction,

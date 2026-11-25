@@ -74,7 +74,6 @@ export function createRouter(options: RouterOptions): Router {
       // ② keyword 订阅：程序机械命中，直接触发
       for (const subscription of liveWatches) {
         if (subscription.trigger.type !== 'keyword') continue
-        if (!rec.text.trim()) continue
         if (!keywordMatches(subscription, rec.text)) continue
         fire(subscription)
         log('wake', `订阅 ${subscription.id} 机械命中，唤醒 agent 执行：${subscription.triggerAction}`)
@@ -134,7 +133,7 @@ function shouldHandle(provider: ChatProvider, rec: FeedRecord): boolean {
 
 export function hasRoutableContent(rec: FeedRecord): boolean {
   return rec.text.trim() !== '' ||
-    (rec.src === 'backfill' && (rec.atBot || rec.segs.includes('at') || rec.segs.includes('image')))
+    rec.atBot || (rec.segs?.some(type => type === 'at' || type === 'image') ?? false)
 }
 
 /**

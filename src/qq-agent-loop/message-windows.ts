@@ -1,6 +1,6 @@
 import { existsSync, readJson, writeJson } from '../core/store.js'
 
-export const OWNER_QUIET_SECONDS = 7
+export const OWNER_QUIET_SECONDS = 5
 const defaults = { quietSeconds: 7, burstSeconds: 30, busySeconds: 180, burstCount: 5, busyCount: 90, busyPeriods: 6 }
 type Rules = typeof defaults
 type Config = { version?: number; rules: Partial<Rules>; conversations: Record<string, number | 'auto'> }

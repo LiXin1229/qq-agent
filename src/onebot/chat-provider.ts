@@ -153,11 +153,13 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       if (id === null || !mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) return []
       const offline = record.src === 'backfill' && (record.bf === 'restart' || record.bf === 'reconnect')
       const ownerQuery = source === 'ownerQuery' && kind === 'group'
+      const liveSubscription = source === 'subscription' && kind === 'group' && record.src === 'live'
       const canRead = () => {
         if (record.recalled || !access.canRead(chatId) || (kind === 'private' && record.uid !== String(id))) return false
-        if (!ownerQuery && !offline &&
+        if (!ownerQuery && !liveSubscription && !offline &&
             (record.src !== 'live' || chatId !== access.ownerChatId() || record.uid !== provider.ownerUin)) return false
-        const stored = feed.read(chatId, { fromAt: record.at, toAt: record.at }).find(message => message.mid === mid)
+        const stored = feed.read(chatId, { fromAt: record.at, toAt: record.at })
+          .find(message => message.mid === mid && message.uid === record.uid)
         // 订阅回补可直接从历史分页取消息，独立于 feed 的落盘进度。
         return stored ? !stored.recalled : offline && !ownerQuery
       }
