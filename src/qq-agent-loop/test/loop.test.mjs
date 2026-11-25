@@ -441,6 +441,44 @@ test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错
   await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
 })
 
+test('真实 QQ 网关的私聊和群聊都收到转换后的纯文本', async (t) => {
+  const { createLiveChatProvider } = await loadModule('onebot/chat-provider')
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const sent = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const { pathname } = new URL(input)
+    if (pathname === '/get_login_info') return Response.json({ status: 'ok', data: { user_id: 9999 } })
+    sent.push([pathname, JSON.parse(options.body)])
+    return Response.json({ status: 'ok', data: { message_id: 42 } })
+  })
+  const { provider } = createLiveChatProvider({
+    account: () => account,
+    endpoint: () => ({ httpUrl: 'https://gateway.test', httpToken: 'test-token' }),
+    active: () => true,
+    runtime: { access: { canWrite: chatId => chatId !== 'group:30002' } },
+  })
+  const markdown = [
+    '## 任务进展', '', '- **已完成**，请看[详情](https://example.com/report_(v2))',
+    '- `send_private_msg` 已验证', '1. 查看 file_name_v2.md',
+    '> 原文', '```js', '  const value = "**原样**"', '```',
+    '已有排版【提醒】 2 * 3 [CQ:at,qq=123]',
+  ].join('\r\n')
+  const plain = [
+    '【任务进展】', '', '• 「已完成」，请看详情（https://example.com/report_(v2)）',
+    '• send_private_msg 已验证', '1. 查看 file_name_v2.md',
+    '│ 原文', '  const value = "**原样**"',
+    '已有排版【提醒】 2 * 3 [CQ:at,qq=123]',
+  ].join('\n')
+
+  assert.deepEqual(await provider.sendMessage({ kind: 'private', chatId: 'private:8000' }, markdown), { ok: true, mid: '42' })
+  await provider.sendMessage({ kind: 'group', chatId: 'group:30001' }, markdown)
+  await assert.rejects(provider.sendMessage({ kind: 'group', chatId: 'group:30002' }, markdown), /未开启写权限/)
+  assert.deepEqual(sent, [
+    ['/send_private_msg', { user_id: 8000, message: plain, auto_escape: true }],
+    ['/send_group_msg', { group_id: 30001, message: plain, auto_escape: true }],
+  ])
+})
+
 test('合并的主人私聊通过真实 QQ 适配层取图，留住正文并降级失败的图片', async (t) => {
   const [{ createLiveChatProvider }, { toFeedRecord }, { createHostLlm }, { runWake }, { createStore }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'), loadModule('qq-agent-loop/llm'),

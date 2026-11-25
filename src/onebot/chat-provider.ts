@@ -3,6 +3,7 @@ import type { ChatProvider } from '../qq-agent-loop/index.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
 import { messageImages, readImage } from './images.js'
+import { formatQQText } from './qq-text.js'
 import type { OneBotEndpoint } from './types.js'
 
 interface LiveChatOptions {
@@ -74,7 +75,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       const group = kind === 'group'
       const data = await action(target, group ? 'send_group_msg' : 'send_private_msg', {
         [group ? 'group_id' : 'user_id']: id,
-        message: text,
+        message: formatQQText(text),
         auto_escape: true,
       }) as { message_id?: string | number } | null | undefined
       return { ok: true, mid: data?.message_id == null ? null : String(data.message_id) }
