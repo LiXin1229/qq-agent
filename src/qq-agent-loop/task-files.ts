@@ -1,7 +1,7 @@
 import { createHash, randomUUID } from 'node:crypto'
 import { copyFile, lstat, mkdir, realpath, rename, rm } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
-import { ensureDir, existsSync, readJson, writeJson } from '../core/store.js'
+import { existsSync, readJson, writeJson } from '../core/store.js'
 import type { Job } from './types.js'
 
 export interface ImageReference {
@@ -65,10 +65,6 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
 
   return {
     readImage,
-    /** 纯文档任务可以直接在自己的目录里执行。 */
-    workspace(job: Job): string {
-      return ensureDir(resolve(jobDir(job), 'workspace'))
-    },
     /** 用已归档的任务内路径查找文件；始终核对目标真实位置。 */
     async artifact(job: Job, id: string) {
       if (!job.dsh?.artifacts?.includes(id) || !job.storageId || !/^[\da-f-]{36}$/i.test(job.storageId) ||

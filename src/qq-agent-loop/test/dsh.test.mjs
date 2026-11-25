@@ -22,6 +22,7 @@ const { createAgentLoop, createHostLlm, createDshSessions, createLiveChatProvide
 /** Script the model while holding DSH execution open independently. */
 function fixture(options = {}) {
   const sent = []
+  const created = []
   const submitted = []
   const runs = []
   const replies = [...(options.replies ?? [])]
@@ -30,7 +31,10 @@ function fixture(options = {}) {
   let questionHandler
   let approvalHandler
   let ownerTool = false
-  const workspaces = options.workspaces ?? [{ id: 'w1', title: 'QQ Agent', path: process.cwd() }]
+  const workspaces = options.workspaces ?? [
+    { id: 'qq', title: 'QQ Agent', path: tmpdir() },
+    { id: 'w1', title: 'default-workspace', path: process.cwd() },
+  ]
   const provider = {
     ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
     async sendMessage(target, text) {
@@ -42,7 +46,7 @@ function fixture(options = {}) {
   const port = {
     available: () => true,
     workspaces: () => workspaces,
-    create: async () => `dsh-${++serial}`,
+    async create(location) { created.push(location); return `dsh-${++serial}` },
     submit: async (sessionId, requestId, text) => { submitted.push({ sessionId, requestId, text }) },
     result: (sessionId, turn) => new Promise(resolve => runs.push({ sessionId, turn, resolve })),
     stop(sessionId) {
@@ -63,7 +67,7 @@ function fixture(options = {}) {
   const agent = createAgentLoop({ provider, llm: () => model, dshSessions: port, stateFile: options.file })
   let counter = 0
   return {
-    agent, sent, submitted, runs, requests,
+    agent, created, sent, submitted, runs, requests,
     get hasTool() { return ownerTool },
     question: request => questionHandler(request),
     approval: (sessionId, waiting) => approvalHandler(sessionId, waiting),
@@ -103,7 +107,8 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   )
   await f.message('帮我跑一下项目测试，有需要的话再检查类型')
   assert.equal(f.hasTool, true)
-  assert.deepEqual(f.sent.map(({ text }) => text), ['已交给 DSH，正在执行（job-1）。'])
+  assert.deepEqual(f.created, [{ cwd: process.cwd(), workspaceId: 'w1' }])
+  assert.deepEqual(f.sent.map(({ text }) => text), ['任务已开始（job-1）。'])
   assert.equal(f.agent.snapshot().jobs.length, 1)
   assert.equal(f.agent.snapshot().jobs[0].description, '跑测试并复核')
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
@@ -136,24 +141,19 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   assert.equal(f.sent.filter(message => message.text.includes('通过')).length, 1)
 })
 
-test('DSH 工作区消歧和普通追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {
-  const f = fixture({ workspaces: [
-    { id: 'w1', title: 'QQ Agent', path: process.cwd() }, { id: 'w2', title: 'Other', path: tmpdir() },
-  ] })
+test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {
+  const f = fixture()
   t.after(() => f.agent.close())
   await f.message('让 DSH 查一下项目文档', { action: 'start', task: '查一下项目文档' })
-  assert.match(f.sent.at(-1).text, /哪个工作目录/)
-  assert.equal(f.submitted.length, 0)
-  const workspaceQuestion = f.sent.at(-1).mid
-  await f.message('QQ Agent', undefined, { replyTo: workspaceQuestion })
   assert.equal(f.submitted.length, 1)
-  assert.equal(f.agent.snapshot().subscriptions[0].status, 'ended')
+  assert.equal(f.agent.snapshot().subscriptions.length, 0)
   const answers = f.question({ sessionId: 'dsh-1', questions: [{ id: 'scope', question: '看哪份文档？' }] })
   await setImmediate()
   const question = f.sent.at(-1)
   assert.match(question.text, /看哪份文档/)
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'question')
   await f.message('让 DSH 在 QQ Agent 检查另一个目录', { action: 'start', task: '检查另一个目录', workspace: 'QQ Agent' })
+  assert.deepEqual(f.created[1], { cwd: process.cwd(), workspaceId: 'w1' })
   const second = f.question({ sessionId: 'dsh-2', questions: [{ id: 'folder', question: '检查哪个目录？' }] })
   await setImmediate()
   const answer = { id: 'scope', selected: [], custom: '开发指南' }
@@ -185,47 +185,44 @@ test('DSH 工作区消歧和普通追问复用 QQ 回复订阅，授权只通知
     message.content[0].text.includes('已查看开发指南'))))
 })
 
-test('默认工作区回复续接原任务，普通待答订阅不参与工作区消歧', async t => {
-  const f = fixture({ workspaces: [
-    { id: 'w1', title: 'QQ Agent', path: process.cwd() }, { id: 'w2', title: 'default-workspace', path: tmpdir() },
-  ] })
+test('默认工作区缺失时返回明确错误，且不会改用唯一的其他工作区', async t => {
+  const f = fixture({ workspaces: [{ id: 'qq', title: 'QQ Agent', path: tmpdir() }] })
   t.after(() => f.agent.close())
-  f.calls(
-    { id: 'new', name: 'job', args: { name: '另一件事' } },
-    { id: 'ask', name: 'ask', args: { jobId: 'job-1', target: { kind: 'private', chatId: 'private:100' }, text: '另一件事还要继续吗？' } },
-  )
-  await f.message('另一件事需要确认')
-  await f.message('汇总天气并生成 md', { action: 'start', task: '汇总原来的天气任务并生成 md' })
-  const promptCount = f.requests.length
-  await f.message('默认工作区')
-  assert.equal(f.submitted.length, 1)
-  assert.match(f.submitted[0].text, /汇总原来的天气任务/)
-  assert.equal(f.requests.length, promptCount)
-  const jobs = f.agent.snapshot().jobs
-  assert.equal(jobs.length, 2)
-  assert.equal(jobs[1].dsh.location.workspaceId, 'w2')
-  assert.deepEqual(f.agent.snapshot().subscriptions.map(sub => sub.status), ['active', 'ended'])
+  await f.message('汇总天气并生成 md', { action: 'start', task: '汇总天气并生成 md' })
+  assert.match(toolResult(f.requests.at(-1), 'call-0').error, /默认工作区 default-workspace 不可用/)
+  assert.equal(f.created.length, 0)
+  assert.equal(f.sent.length, 0)
+  assert.equal(f.agent.snapshot().jobs.length, 0)
 })
 
-test('多个任务等待选目录时只追问，重述同一任务时可补默认工作区', async t => {
-  const f = fixture({ workspaces: [
-    { id: 'w1', title: 'QQ Agent', path: process.cwd() }, { id: 'w2', title: 'default-workspace', path: tmpdir() },
-  ] })
-  t.after(() => f.agent.close())
-  await f.message('做天气汇总', { action: 'start', task: '天气汇总' })
-  await f.message('做项目报告', { action: 'start', task: '项目报告' })
+test('历史待选目录任务可用原任务号在默认工作区继续', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-old-workspace-'))
+  const file = join(dir, 'agent.json')
+  const oldTasks = ['天气汇总', '项目报告']
+  writeFileSync(file, JSON.stringify({ lastOnlineAt: Date.now(), schedulers: [],
+    jobs: oldTasks.map((name, index) => ({ id: `job-${index + 1}`, name, description: name, abstract: '',
+      state: 'needs_info', toolExecutionResults: [], createdAt: 1, updatedAt: 1,
+      dsh: { phase: 'workspace', ownerUin: '100', botUin: '200', pendingTask: name,
+        question: { questions: [], subscriptionId: `sub-${index + 1}` } } })),
+    subscriptions: oldTasks.map((title, index) => ({ id: `sub-${index + 1}`, title, jobId: `job-${index + 1}`,
+      scope: [{ kind: 'private', chatId: 'private:100', senders: ['100'] }], trigger: { type: 'reply', mid: `old-${index}` },
+      triggerAction: '', once: true, status: 'active', triggeredCount: 0, createdAt: 1, lastTriggeredAt: null })),
+  }))
+  const f = fixture({ file })
+  t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  await f.agent.idle()
+  assert.equal(f.created.length, 0)
   await f.message('默认工作区')
   assert.match(f.sent.at(-1).text, /job-1.*job-2/)
   assert.equal(f.submitted.length, 0)
-  await f.message('汇总一下最近的天气情况，写一个md文档给我，默认工作区',
-    { action: 'start', jobId: 'job-1', workspace: 'default-workspace' })
+  await f.message('继续 job-1')
   assert.match(f.submitted[0].text, /天气汇总/)
   assert.equal(f.agent.snapshot().jobs[1].dsh.phase, 'workspace')
-  await f.message('job-2 用默认工作区')
+  await f.message('继续之前的项目报告 job-2', { action: 'continue', jobId: 'job-2' })
   assert.match(f.submitted[1].text, /项目报告/)
+  assert.deepEqual(f.created.map(location => location.workspaceId), ['w1', 'w1'])
   assert.equal(f.agent.snapshot().jobs.length, 2)
-  await f.message('请在默认工作区创建独立的文档', { action: 'start', task: '另一个文档' })
-  assert.match(f.submitted[2].text, /另一个文档/)
+  assert.deepEqual(f.agent.snapshot().subscriptions.map(sub => sub.status), ['ended', 'ended'])
 })
 
 test('重启后用原请求等 DSH 结果，失败也返回原工具调用', async t => {
@@ -301,7 +298,7 @@ test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也�
   writeFileSync(source, '本轮已完成的报告')
   writeFileSync(outside, '其他文件')
   const file = join(dir, 'agent.json')
-  const f = fixture({ file, workspaces: [{ id: 'w1', title: 'QQ Agent', path: cwd }] })
+  const f = fixture({ file, workspaces: [{ id: 'w1', title: 'default-workspace', path: cwd }] })
   t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
 
   await f.message('用 DSH 在 QQ Agent 工作区生成报告', { action: 'start', task: '生成可交付的报告', workspace: 'w1' })
@@ -378,8 +375,18 @@ test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上�
           feed: { read: target => target === chatId ? [image] : [] },
         },
       })
+      const defaultWorkspace = join(dir, 'default-workspace')
+      mkdirSync(defaultWorkspace)
+      const registry = { list: () => [
+        { id: 'qq', title: 'QQ Agent', path: dir },
+        { id: 'default', title: 'default-workspace', path: defaultWorkspace },
+      ] }
       const controller = {
-        async create(location) { cwd = location.cwd; return { sessionId: 'dsh-word' } },
+        async create(location) {
+          assert.deepEqual(location, { workspaceId: 'default' })
+          cwd = defaultWorkspace
+          return { sessionId: 'dsh-word' }
+        },
         async prompt(request) {
           reviewText = request.content[0].text
           const file = join(cwd, wordName)
@@ -411,7 +418,7 @@ test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上�
         }),
       })
       const open = () => createAgentLoop({ provider, llm: () => llm, stateFile, dshSessions: createDshSessions({
-        get: name => name === 'sessionController' ? controller : undefined, on: () => () => {},
+        get: name => ({ sessionController: controller, workspaceRegistry: registry })[name], on: () => () => {},
       }) })
       let agent = open()
       t.after(() => { agent.close(); rmSync(dir, { recursive: true, force: true }) })
@@ -440,7 +447,7 @@ test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上�
       await agent.idle()
       const [job] = agent.snapshot().jobs
       assert.equal(job.dsh.phase, 'done')
-      assert.equal(cwd, join(dir, 'jobs', job.storageId, 'workspace'))
+      assert.equal(job.dsh.location.cwd, defaultWorkspace)
       assert.match(reviewText, /计算 17×23，并写出步骤/)
       assert.match(reviewText, /\.docx.*present/)
       assert.equal(job.dsh.wordDelivery.status, scenario)
