@@ -27,7 +27,7 @@ import {
   createHostLlm,
   registerAgentRoutes,
 } from './qq-agent-loop/index.js'
-import type { AgentLoop, AgentLoopOptions, HostDefaultModel, HostLlmService } from './qq-agent-loop/index.js'
+import type { AgentLoop, AgentLoopOptions, HostAttachments, HostDefaultModel, HostLlmService } from './qq-agent-loop/index.js'
 import { createFeedRuntime, fetchGroupHistory, type FeedRecord } from './qq-msg-store/index.js'
 import type { HostContext } from './types/host-context.js'
 
@@ -107,6 +107,7 @@ export function apply(ctx: HostContext): void {
         createHostLlm({
           getLlm: () => ctx.get('llm') as HostLlmService | undefined,
           getModel: () => ctx.get('agentDefaultModel') as HostDefaultModel | undefined,
+          getAttachments: () => ctx.get('attachments') as HostAttachments | undefined,
         }),
       log: (line) => log.info(line),
     })

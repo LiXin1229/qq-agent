@@ -208,9 +208,9 @@ test('toFeedRecord：消息段归一化表驱动', () => {
       },
     },
     {
-      name: 'CQ 码字符串：只留纯文字',
+      name: 'CQ 码字符串：保留图片占位和纯文字',
       message: '[CQ:image,file=x.jpg]你好',
-      expect: { text: '你好', segs: ['text'], atBot: false, replyTo: null },
+      expect: { text: '[图片]你好', segs: ['image', 'text'], atBot: false, replyTo: null },
     },
     {
       name: '缺 sender：uid 兜底、昵称用号',

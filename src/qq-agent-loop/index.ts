@@ -28,7 +28,7 @@ export { createMessageWindows } from './message-windows.js'
 export { registerAgentRoutes } from './routes.js'
 export type { RegisterAgentRoutesOptions } from './routes.js'
 export { createHostLlm } from './llm.js'
-export type { HostLlmService, HostDefaultModel, LlmClient } from './llm.js'
+export type { HostAttachments, HostLlmService, HostDefaultModel, LlmClient } from './llm.js'
 export type { ChatProvider } from './ports.js'
 export type { DshAnswer, DshLocation, DshQuestionRequest, DshResult, DshSessionPort, DshTurn, DshWorkspace } from './dsh-port.js'
 export type {

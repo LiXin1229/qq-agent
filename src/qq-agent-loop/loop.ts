@@ -4,7 +4,7 @@
 // 直到模型不再调用工具（或达到最大轮数）。
 // 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
 
-import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
+import type { AgentContentBlock, AgentMessage, ImageSource, LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
@@ -61,6 +61,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   let jobId = options.resume ? options.resume.jobId : initialJobId(store, wake)
   /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
   let sentToOwner = false
+  let imageContext: Parameters<LlmClient['chat']>[0]['imageContext']
 
   for (let round = 1; round <= maxRounds; round += 1) {
     if (!options.alive()) return false
@@ -69,7 +70,20 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     /** 本轮模型回复。 */
     let reply
     try {
-      reply = await options.llm().chat({ system, messages, tools })
+      const llm = options.llm()
+      if (round === 1 && llm.prepareImages) {
+        const sources = ownerImageSources(provider, wake)
+        if (sources.length) imageContext = await llm.prepareImages(sources, options.alive)
+      }
+      if (!options.alive()) return false
+      try {
+        reply = await llm.chat({ system, messages, tools, imageContext })
+      } catch (error) {
+        if (!imageContext?.some(block => block.type === 'image') || !options.alive() ||
+            (error as { code?: string } | null)?.code !== 'UNSUPPORTED_CONTENT') throw error
+        imageContext = [{ type: 'text', text: '当前模型拒绝接收图片附件，本轮仅处理文字。' }]
+        reply = await llm.chat({ system, messages, tools, imageContext })
+      }
     } catch (error) {
       log('error', `模型请求失败：${messageOf(error)}`)
       return false
@@ -153,6 +167,19 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 
   log('stop', `达到最大轮数 ${maxRounds}，停止`)
   return false
+}
+
+/** 只取唤醒本轮的主人私聊图片，合并消息按原来的顺序处理。 */
+function ownerImageSources(provider: ChatProvider, wake: WakeCause): ImageSource[] {
+  if (wake.kind !== 'master' || !provider.readImages) return []
+  const readImages = provider.readImages.bind(provider)
+  return [wake, ...(wake.followups ?? [])].flatMap(({ rec }, index) => {
+    if (rec.recalled || rec.src !== 'live' || rec.chatId !== `private:${provider.ownerUin}` || rec.uid !== provider.ownerUin) return []
+    const count = rec.segs.filter(type => type === 'image').length
+    if (!count) return []
+    const label = rec.mid === null ? `本轮第 ${index + 1} 条消息` : `QQ 消息 ${rec.mid}`
+    return [{ label, count, read: (limit, maxBytes) => readImages(rec, limit, maxBytes) }]
+  })
 }
 
 export function toolMessage(id: string, returns: Record<string, unknown>): AgentMessage {

@@ -11,6 +11,7 @@ import type { OneBotEndpoint } from './types.js'
  * @param action 动作名，例如 send_private_msg。
  * @param payload 动作参数。
  * @param timeoutMs 超时（毫秒）。
+ * @param signal 调用方的取消信号。
  * @returns 网关返回的 JSON；连不上 / 不是 JSON 时抛错。
  */
 export async function callAction(
@@ -18,14 +19,16 @@ export async function callAction(
   action: string,
   payload: Record<string, unknown>,
   timeoutMs: number,
+  signal?: AbortSignal,
 ): Promise<Record<string, unknown>> {
   const headers: Record<string, string> = { 'content-type': 'application/json' }
   if (endpoint.httpToken) headers.authorization = `Bearer ${endpoint.httpToken}`
+  const timeout = AbortSignal.timeout(timeoutMs)
   const response = await fetch(`${endpoint.httpUrl.replace(/\/+$/, '')}/${action}`, {
     method: 'POST',
     headers,
     body: JSON.stringify(payload),
-    signal: AbortSignal.timeout(timeoutMs),
+    signal: signal ? AbortSignal.any([timeout, signal]) : timeout,
   })
   const text = await response.text()
   try {

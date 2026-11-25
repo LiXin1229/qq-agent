@@ -399,6 +399,107 @@ test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错
   await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
 })
 
+test('合并的主人私聊通过真实 QQ 适配层取图，留住正文并降级失败的图片', async (t) => {
+  const [{ createLiveChatProvider }, { toFeedRecord }, { createHostLlm }, { runWake }, { createStore }] = await Promise.all([
+    loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'), loadModule('qq-agent-loop/llm'),
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+  ])
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const chatId = `private:${account.userQQ}`
+  const base = { message_type: 'private', user_id: 8000, time: 1700000000 }
+  const photoMessage = { ...base, message_id: -53, message: [
+    { type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/expired', file: 'a.jpg' } },
+    { type: 'image', data: { url: 'https://127.0.0.1/private' } },
+  ] }
+  const records = [photoMessage, { ...base, message_id: -52, message: '图上写了什么？' }]
+    .map(message => toFeedRecord(message, chatId, null))
+  const fetches = []
+  const replies = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    fetches.push(`${url.hostname}${url.pathname}`)
+    const reply = data => Response.json({ status: 'ok', data })
+    if (url.hostname === 'gateway.test') {
+      assert.equal(options.headers.authorization, 'Bearer test-token')
+      switch (url.pathname) {
+        case '/get_login_info': return reply({ user_id: 9999 })
+        case '/get_msg':
+          assert.equal(JSON.parse(options.body).message_id, -53)
+          return reply(photoMessage)
+        case '/get_image':
+          assert.equal(JSON.parse(options.body).file, 'a.jpg')
+          return reply({ url: 'https://multimedia.nt.qq.com.cn/fresh' })
+        case '/send_private_msg':
+          replies.push(JSON.parse(options.body).message)
+          return reply({ message_id: -51 })
+      }
+    }
+    assert.equal(url.hostname, 'multimedia.nt.qq.com.cn')
+    assert.equal(options.headers.authorization, undefined)
+    assert.equal(options.redirect, 'error')
+    if (url.pathname === '/expired') return new Response('', { status: 403 })
+    return new Response(Buffer.from([0xff, 0xd8, 0xff, 1]))
+  })
+  const { provider } = createLiveChatProvider({
+    account: () => account,
+    endpoint: () => ({ httpUrl: 'https://gateway.test', httpToken: 'test-token' }),
+    active: () => true,
+    runtime: {
+      access: { ownerChatId: () => chatId, list: () => [], canRead: () => true, canWrite: () => true },
+      feed: { read: () => records },
+    },
+  })
+  const prompts = []
+  let supportsImages = true
+  let rejectsImages = false
+  let saves = 0
+  const llm = createHostLlm({
+    getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+    getLlm: () => ({
+      async resolveModelInfo() { return { inputModalities: supportsImages ? ['text', 'image'] : ['text'] } },
+      async *stream({ messages }) {
+        prompts.push(messages[0].content)
+        if (rejectsImages && messages[0].content.some(block => block.type === 'image')) {
+          yield { type: 'finish', reason: { kind: 'error', failure: { code: 'UNSUPPORTED_CONTENT' } } }
+        } else {
+          yield { type: 'text-delta', text: '识图答复' }
+        }
+      },
+    }),
+    getAttachments: () => ({
+      imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 4, maxMessageImageBytes: 4096 },
+      async saveImage({ data, mediaType }) {
+        saves++
+        assert.equal(mediaType, 'image/jpeg')
+        return { attachmentId: 'test-attachment', mediaType, bytes: data.length, width: 1, height: 1 }
+      },
+    }),
+  })
+  const options = { provider, llm: () => llm, store: createStore(Date.now), now: Date.now, alive: () => true, log() {} }
+  const wake = { kind: 'master', rec: records[0], subscriptionIds: [], followups: [{ rec: records[1], subscriptionIds: [] }] }
+  assert.equal(await runWake(options, wake), true)
+  assert.match(prompts[0][0].text, /图上写了什么/)
+  assert.match(prompts[0][1].text, /QQ 消息 -53的第 1 张图片/)
+  assert.equal(prompts[0][2].attachment.attachmentId, 'test-attachment')
+  assert.match(prompts[0][3].text, /第 2 张图片未能读取/)
+  assert.ok(fetches.includes('gateway.test/get_image'))
+  assert.ok(!fetches.some(url => url.startsWith('127.0.0.1')))
+
+  supportsImages = false
+  fetches.length = 0
+  assert.equal(await runWake(options, wake), true)
+  assert.match(prompts[1][1].text, /未启用图片输入/)
+  assert.ok(!fetches.includes('gateway.test/get_msg'))
+  assert.equal(saves, 1)
+
+  supportsImages = true
+  rejectsImages = true
+  assert.equal(await runWake(options, wake), true)
+  assert.equal(prompts[2][2].type, 'image')
+  assert.match(prompts[3][1].text, /拒绝接收图片附件/)
+  assert.equal(replies.length, 3)
+})
+
 test('restart consumes an offline reply before the overdue reminder, once across two restarts', async () => {
   const { createMockQQ } = await loadModule('mock-qq/index')
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')

@@ -1,6 +1,7 @@
 import type { ChatProvider } from '../qq-agent-loop/index.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
+import { messageImages, readImage } from './images.js'
 import type { OneBotEndpoint } from './types.js'
 
 interface LiveChatOptions {
@@ -11,6 +12,7 @@ interface LiveChatOptions {
 }
 
 const ACTION_TIMEOUT_MS = 5000
+const IMAGE_TIMEOUT_MS = 8000
 
 /** 从规范会话 ID 中取出数字 QQ 号或群号。 */
 function targetId(chatId: string, kind: 'group' | 'private'): number | null {
@@ -20,8 +22,8 @@ function targetId(chatId: string, kind: 'group' | 'private'): number | null {
 }
 
 /** 调用 OneBot 动作并返回成功响应的数据。 */
-async function action(endpoint: OneBotEndpoint, name: string, payload: Record<string, unknown>): Promise<unknown> {
-  const result = await callAction(endpoint, name, payload, ACTION_TIMEOUT_MS)
+async function action(endpoint: OneBotEndpoint, name: string, payload: Record<string, unknown>, signal?: AbortSignal): Promise<unknown> {
+  const result = await callAction(endpoint, name, payload, ACTION_TIMEOUT_MS, signal)
   if (result.retcode !== undefined ? result.retcode !== 0 : result.status !== 'ok') {
     throw new Error(failText(result))
   }
@@ -34,7 +36,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
   const listeners = new Set<Parameters<ChatProvider['onMessage']>[0]>()
 
   /** 核对 HTTP 动作连接的登录号，并提供一个检查连接配置是否仍有效的函数。 */
-  async function verifyEndpoint() {
+  async function verifyEndpoint(signal?: AbortSignal) {
     const currentAccount = account()
     const target = endpoint()
     /** 在异步校验后重新确认账号和网关配置，防止旧请求使用已更换的连接。 */
@@ -46,7 +48,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
     if (!active() || !target.httpUrl || !currentAccount.botQQ || !currentAccount.userQQ) {
       throw new Error('QQ 网关或账号尚未配置')
     }
-    const login = await action(target, 'get_login_info', {}) as { user_id?: unknown } | null | undefined
+    const login = await action(target, 'get_login_info', {}, signal) as { user_id?: unknown } | null | undefined
     if (String(login?.user_id ?? '') !== currentAccount.botQQ) throw new Error('OneBot HTTP 登录号与机器人 QQ 不一致')
     if (!isCurrent()) throw new Error('QQ 连接配置已变更')
     return { target, isCurrent }
@@ -112,6 +114,32 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
     },
     readMessages(chatId, limit) {
       return readContext(feed, access, chatId, { limit })
+    },
+    async readImages(record, limit, maxBytes) {
+      const { chatId, mid } = record
+      if (!mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) return []
+      /** 只读取仍在当前主人会话中的消息，撤回或清除后即失效。 */
+      const canRead = () => chatId === access.ownerChatId() && record.uid === provider.ownerUin &&
+        access.canRead(chatId) && feed.read(chatId, { fromAt: record.at, toAt: record.at })
+          .some(message => message.mid === mid && !message.recalled)
+      if (!canRead()) return []
+
+      const signal = AbortSignal.timeout(IMAGE_TIMEOUT_MS)
+      const { target, isCurrent } = await verifyEndpoint(signal)
+      if (!canRead()) return []
+      const message = await action(target, 'get_msg', { message_id: Number(mid) }, signal) as {
+        message_id?: unknown; user_id?: unknown; sender?: { user_id?: unknown };
+        message_type?: unknown; message?: unknown; raw_message?: unknown
+      } | null
+      if (!isCurrent() || message?.message_type !== 'private' || String(message.message_id) !== mid ||
+          String(message.sender?.user_id ?? message.user_id) !== record.uid) return []
+
+      const images = await Promise.all(messageImages(message.message ?? message.raw_message).slice(0, limit)
+        .map(image => readImage(image, maxBytes, signal, async file => {
+          if (!isCurrent()) return null
+          return await action(target, 'get_image', { file }, signal) as { url?: unknown; file?: unknown } | null
+        })))
+      return isCurrent() && canRead() ? images : []
     },
   }
 

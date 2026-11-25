@@ -10,6 +10,12 @@
 
 import type { FeedRecord } from '../qq-msg-store/index.js'
 
+/** 从 QQ 网关取出的有界图片数据。 */
+export interface MessageImage {
+  data: Uint8Array
+  mediaType: 'image/png' | 'image/jpeg' | 'image/webp' | 'image/gif'
+}
+
 /** 投递目标：发到某个群，或私聊某人。 */
 export interface SendTarget {
   kind: 'group' | 'private'
@@ -50,4 +56,6 @@ export interface ChatProvider {
   listMembers(chatId: string): Contact[] | null | Promise<Contact[] | null>
   /** 读某个会话最近的消息（按时间升序返回最后 limit 条）。 */
   readMessages(chatId: string, limit?: number): FeedRecord[]
+  /** 按消息段顺序取图，失败的段保留空位。 */
+  readImages?(record: FeedRecord, limit: number, maxBytes: number): Promise<(MessageImage | null)[]>
 }
