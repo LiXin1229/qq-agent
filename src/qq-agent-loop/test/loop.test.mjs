@@ -662,11 +662,17 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
     },
   })
   const prompts = []
+  let offlineExtractions = 0
   const llm = createHostLlm({
     getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
     getLlm: () => ({
       async resolveModelInfo() { return { inputModalities: ['text', 'image'] } },
-      async *stream({ messages }) {
+      async *stream({ system, messages }) {
+        if (system.startsWith('你只提取图片')) {
+          offlineExtractions++
+          yield { type: 'text-delta', text: '[{"index":1,"text":"作业","description":"作业通知"}]' }
+          return
+        }
         if (messages.length > 1) return
         const content = messages[0].content
         prompts.push(content)
@@ -688,6 +694,7 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
     await loop.idle()
     assert.deepEqual(detailRequests, [51, 54])
     assert.deepEqual(downloads, ['/homework'])
+    assert.equal(offlineExtractions, 1)
     assert.equal(prompts.length, 4)
     assert.equal(prompts[0][2].attachment.attachmentId, 'homework')
     for (const content of prompts.slice(1, 3)) {
@@ -700,6 +707,91 @@ test('离线纯图片和纯 @ 进入语义订阅，只有归属正确的图片�
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).offline, undefined)
   } finally {
     loop.close()
+    rmSync(dir, { recursive: true, force: true })
+  }
+})
+
+test('识图文字跨重启复用，任务记录来源，撤销读权限后停止复用', async () => {
+  const { createAgentLoop, createHostLlm } = await loadModule('qq-agent-loop/index')
+  const dir = mkdtempSync(join(tmpdir(), 'luma-image-results-'))
+  const stateFile = join(dir, 'agent.json')
+  const photo = {
+    chatId: 'group:3001', kind: 'group', src: 'live', mid: '53', uid: '999', at: 1700000000000,
+    nick: '同学', segs: ['image'], text: '[图片]', recalled: false,
+  }
+  let readable = true
+  let downloads = 0
+  let extractions = 0
+  const provider = {
+    ownerUin: '100', selfUin: '200', listContacts: () => [],
+    readMessages: chatId => readable && chatId === photo.chatId ? [photo] : [],
+    async readImages() {
+      downloads++
+      return [{ mediaType: 'image/png', data: new Uint8Array([1]) }]
+    },
+    async sendMessage() { return { ok: true, mid: 'sent' } },
+  }
+  const requests = []
+  const script = []
+  const service = {
+    async resolveModelInfo() { return { inputModalities: ['text', 'image'] } },
+    async *stream({ system, messages }) {
+      if (system.startsWith('你只提取图片')) {
+        extractions++
+        yield { type: 'text-delta', text: '[{"index":1,"text":"下周三交作业","description":"课程群公告截图"}]' }
+        return
+      }
+      requests.push(messages)
+      const calls = script.shift() ?? []
+      for (const [index, tool] of calls.entries()) yield {
+        type: 'tool-call-delta', index, id: `${requests.length}-${index}`, name: tool.name, argumentsDelta: JSON.stringify(tool.args),
+      }
+    },
+  }
+  const llm = createHostLlm({
+    getLlm: () => service,
+    getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+    getAttachments: () => ({
+      imageLimits: { maxImageBytes: 100, maxImagesPerMessage: 4, maxMessageImageBytes: 400 },
+      async saveImage({ mediaType }) { return { attachmentId: 'test', mediaType, bytes: 1, width: 1, height: 1 } },
+    }),
+  })
+  const open = () => createAgentLoop({ provider, llm: () => llm, stateFile })
+  const readImage = call('readMessageImages', { chatId: photo.chatId, mid: photo.mid })
+  let agent = open()
+  async function send(mid, text) {
+    agent.handle({ kind: 'private', chatId: 'private:100', src: 'live', uid: '100', nick: '主人', mid,
+      at: Date.now(), recalled: false, text, segs: ['text'] })
+    await agent.idle()
+  }
+  try {
+    script.push([call('job', { name: '课程作业', state: 'running' }), readImage])
+    await send('first', '看一下课程群这张截图，建立任务')
+    assert.equal(downloads, 1)
+    assert.equal(extractions, 1)
+    assert.ok(requests.at(-1)[0].content.some(block => block.type === 'image'))
+    const [job] = JSON.parse(readFileSync(stateFile, 'utf8')).jobs
+    const [ref] = JSON.parse(readFileSync(join(dir, 'jobs', job.storageId, 'images.json'), 'utf8'))
+    const cached = JSON.parse(readFileSync(join(dir, 'image-results', ref.key.slice(0, 2), `${ref.key}.json`), 'utf8'))
+    assert.deepEqual(cached.images, [{ index: 1, text: '下周三交作业', description: '课程群公告截图' }])
+
+    agent.close()
+    agent = open()
+    script.push([call('queryJobs', { id: job.id })], [readImage])
+    await send('second', '课程作业任务那张图写的什么')
+    assert.equal(downloads, 1)
+    assert.equal(extractions, 1)
+    assert.match(requests.at(-2).find(item => item.role === 'tool').content[0].text, /imageSources/)
+    assert.match(requests.at(-1)[0].content.at(-1).text, /下周三交作业/)
+    assert.ok(requests.at(-1)[0].content.every(block => block.type === 'text'))
+
+    readable = false
+    script.push([call('queryJobs', { id: job.id }), readImage])
+    await send('third', '再看看群里的截图')
+    assert.doesNotMatch(JSON.stringify(requests.at(-1)), /下周三交作业|imageSources/)
+    assert.equal(downloads, 1)
+  } finally {
+    agent.close()
     rmSync(dir, { recursive: true, force: true })
   }
 })

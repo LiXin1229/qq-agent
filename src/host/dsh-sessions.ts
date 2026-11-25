@@ -10,6 +10,7 @@ interface SessionEvent {
     turn?: number
     source?: SessionSource
     message?: { content?: { type: string; text?: string }[] }
+    files?: { path?: unknown }[]
     reason?: { kind: string; error?: { message?: string } } | null
   }
 }
@@ -181,7 +182,13 @@ function turnResult(events: SessionEvent[], turn: number | undefined): DshResult
   const final = lastEvent(events, event => event.type === 'assistant/message' && event.data.turn === turn)
   const text = final?.data.message?.content?.filter(part => part.type === 'text').map(part => part.text).join('\n').trim() ?? ''
   if (!reason) return { state: 'interrupted', text: '本轮未记录结束状态。请到 DSH 确认进度。' }
-  if (reason.kind === 'completed') return { state: 'done', text: text || '本轮已完成，详细记录可在 DSH 会话查看。' }
+  if (reason.kind === 'completed') {
+    const presentedFiles = events.flatMap(event => event.type === 'deliverables/presented' && event.data.turn === turn &&
+      Array.isArray(event.data.files) ? event.data.files.flatMap(file => typeof file?.path === 'string' && file.path ? [file.path] : []) : [])
+    return { state: 'done', text: text || '本轮已完成，详细记录可在 DSH 会话查看。',
+      ...(presentedFiles.length ? { presentedFiles: [...new Set(presentedFiles)] } : {}),
+    }
+  }
   if (reason.kind === 'aborted') return { state: 'stopped', text: 'DSH 已停止本轮执行。' }
   return { state: 'failed', text: reason.error?.message || text || 'DSH 未完成本轮执行，请在桌面端查看详情。' }
 }

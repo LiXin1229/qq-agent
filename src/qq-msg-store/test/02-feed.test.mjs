@@ -274,10 +274,10 @@ test('F-06 归一化：@别人写「@昵称」、图片写「[图片]」、atBot
       replyTo: null,
     },
     {
-      name: 'CQ 码字符串（取纯文字）',
+      name: 'CQ 码字符串保留 @ 和文字',
       message: '[CQ:at,qq=123]晚上吃饭',
-      text: '晚上吃饭',
-      segs: ['text'],
+      text: '@123 晚上吃饭',
+      segs: ['at', 'text'],
       atBot: false,
       replyTo: null,
     },

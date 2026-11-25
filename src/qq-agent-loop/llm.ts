@@ -33,7 +33,9 @@ interface ImageAttachment {
 }
 
 /** 图片只附在实际模型请求上，QQ 待执行队列仍保存文字对话和消息 ID。 */
-type ImageContextBlock = AgentTextBlock | { type: 'image'; attachment: ImageAttachment }
+export type ImageContextBlock = AgentTextBlock | {
+  type: 'image'; attachment: ImageAttachment; sourceIndex: number; imageIndex: number
+}
 
 /** 同一条 QQ 消息里的图片，按原始段顺序加载。 */
 export interface ImageSource {
@@ -120,7 +122,7 @@ export interface HostLlmOptions {
   maxTokens?: number
 }
 
-const MAX_IMAGES = 4
+export const MAX_IMAGES = 4
 const MAX_IMAGE_BYTES = 5 * 1024 * 1024
 
 /** 生成图片状态说明，让模型能区分附件、缺失图片与超出上限的图片。 */
@@ -154,13 +156,13 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
       let remaining = Math.min(MAX_IMAGES, attachments.imageLimits.maxImagesPerMessage)
       let remainingBytes = attachments.imageLimits.maxMessageImageBytes
       const maxBytes = Math.min(MAX_IMAGE_BYTES, attachments.imageLimits.maxImageBytes, remainingBytes)
-      const requests = sources.map(source => {
+      const requests = sources.map((source, sourceIndex) => {
         const limit = Math.min(remaining, source.count)
         remaining -= limit
-        return { source, limit, images: limit && alive() ? source.read(limit, maxBytes).catch(() => []) : [] }
+        return { source, sourceIndex, limit, images: limit && alive() ? source.read(limit, maxBytes).catch(() => []) : [] }
       })
       const context: ImageContextBlock[] = []
-      for (const { source, limit, images } of requests) {
+      for (const { source, sourceIndex, limit, images } of requests) {
         const loaded = await images
         for (let index = 0; index < limit; index += 1) {
           if (!alive()) return []
@@ -170,7 +172,7 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
             const attachment = await attachments.saveImage(image).catch(() => null)
             if (attachment) {
               remainingBytes -= image.data.byteLength
-              context.push(imageNote(`${label}如下。`), { type: 'image', attachment })
+              context.push(imageNote(`${label}如下。`), { type: 'image', attachment, sourceIndex, imageIndex: index + 1 })
               continue
             }
           }
@@ -203,7 +205,9 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
         if (message.role === 'tool') {
           return { ...base, source: { kind: 'tool', callId: message.toolCallId } }
         }
-        const content = index === 0 && imageContext ? [...message.content, ...imageContext] : message.content
+        const content = index === 0 && imageContext
+          ? [...message.content, ...imageContext.map(block => block.type === 'image' ? { type: 'image', attachment: block.attachment } : block)]
+          : message.content
         return { ...base, content, source: { kind: 'user' } }
       }
 

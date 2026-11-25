@@ -28,6 +28,8 @@ export interface ToolExecutionResult {
 export interface Job {
   /** 任务 id，形如 job-1。 */
   id: string
+  /** 本地任务目录的稳定标识，旧任务在第一次保存文件时补齐。 */
+  storageId?: string
   /** 一句话名字，给人看的。 */
   name: string
   /** 完整需求描述（master 原话 + 必要解释）。 */
@@ -53,6 +55,8 @@ export interface DshJob {
   turn?: DshTurn
   pendingTask?: string
   result?: string
+  /** 已归档的交付物路径，相对于本地任务目录。 */
+  artifacts?: string[]
   notification?: string
   question?: { callId?: string; questions: DshQuestion[]; subscriptionId?: string }
 }

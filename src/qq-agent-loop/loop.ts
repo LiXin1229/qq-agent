@@ -4,7 +4,9 @@
 // 直到模型不再调用工具（或达到最大轮数）。
 // 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
 
-import type { AgentContentBlock, AgentMessage, ImageSource, LlmClient } from './llm.js'
+import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
+import { currentImageMessage, prepareImageResults, type ImageInput } from './image-results.js'
+import { imageReference, type ImageReference, type TaskFiles } from './task-files.js'
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
@@ -26,6 +28,8 @@ export interface LoopOptions {
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
   store: EntityStore
+  files?: TaskFiles
+  canRead?: (chatId: string) => boolean
   /** 取模型客户端（每次现取，宿主服务可能后注册）。 */
   llm: () => LlmClient
   /** 时钟。 */
@@ -49,17 +53,17 @@ const DEFAULT_MAX_ROUNDS = 6
  * @returns 循环结束时 resolve；模型或工具异常只记录日志，不抛出。
  */
 export async function runWake(options: LoopOptions, wake: WakeCause): Promise<boolean> {
-  const { provider, store, now, log } = options
+  const { provider, store, now, log, files } = options
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
   const ownerUin = provider.ownerUin
   const selfUin = provider.selfUin
-  const canReadGroupImages = () => Boolean(provider.readImages && ownerUin &&
+  const canQueryImages = () => Boolean(provider.readImages && ownerUin &&
     provider.ownerUin === ownerUin && provider.selfUin === selfUin &&
     wake.kind === 'master' && wake.rec.src === 'live' && !wake.rec.recalled &&
     wake.rec.chatId === `private:${ownerUin}` && wake.rec.uid === ownerUin)
-  const system = buildSystemPrompt(Boolean(options.dshTool), canReadGroupImages())
+  const system = buildSystemPrompt(Boolean(options.dshTool), canQueryImages())
   const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
-    ...(canReadGroupImages() ? [readMessageImagesTool] : [])]
+    ...(canQueryImages() ? [readMessageImagesTool] : [])]
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = options.resume?.messages.slice() ?? [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
@@ -69,6 +73,25 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
   let sentToOwner = false
   let imageContext: Parameters<LlmClient['chat']>[0]['imageContext']
+  let imageContextCurrent = options.alive
+  const imagesUsed = new Map<string, ImageReference>()
+
+  /** 仅在本轮已关联任务时记录来源引用。 */
+  function linkImages(id: string | null): void {
+    const job = id ? store.job(id) : null
+    if (!job || !files || !imagesUsed.size || !options.alive()) return
+    try { files.linkImages(job, [...imagesUsed.values()]) }
+    catch { log('error', `任务 ${job.id} 的图片来源保存失败`) }
+  }
+
+  /** 本轮取图和缓存复用走同一条入口。 */
+  async function prepare(sources: ImageInput[], llm: LlmClient, current: () => boolean, refresh = false) {
+    const result = await prepareImageResults(sources, { provider, llm, files, alive: current, canRead: options.canRead, refresh,
+      log: message => log('error', message) })
+    for (const ref of result.refs) imagesUsed.set(ref.key, ref)
+    linkImages(jobId)
+    return result
+  }
 
   for (let round = 1; round <= maxRounds; round += 1) {
     if (!options.alive()) return false
@@ -81,9 +104,15 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       llm = options.llm()
       if (round === 1 && llm.prepareImages) {
         const sources = wakeImageSources(provider, wake)
-        if (sources.length) imageContext = await llm.prepareImages(sources, options.alive)
+        if (sources.length) {
+          imageContext = (await prepare(sources, llm, options.alive)).blocks
+          if (files) imageContextCurrent = () => sources.every(({ record }) =>
+            options.canRead?.(record.chatId) !== false &&
+            (record.src === 'backfill' || currentImageMessage(provider, record)))
+        }
       }
       if (!options.alive()) return false
+      if (imageContext && !imageContextCurrent()) imageContext = undefined
       try {
         reply = await llm.chat({ system, messages, tools, imageContext })
       } catch (error) {
@@ -132,6 +161,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         let outcome: ToolOutcome
         if (call.name === dshTool.name && options.dshTool) {
           outcome = await options.dshTool(call.args, jobId, owner => {
+            linkImages(owner)
             options.suspendDsh?.(messages.slice(), {
               jobId: owner, callId: call.id, params: call.args,
               deferredCallIds: reply.toolCalls.slice(index + 1).map(call => call.id),
@@ -141,29 +171,34 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         } else if (call.name === rangeTool.name && options.chooseRange) {
           outcome = { returns: options.chooseRange(call.args), jobId: null }
         } else if (call.name === readMessageImagesTool.name) {
-          const { chatId, mid } = call.args
+          const { chatId, mid, refresh } = call.args
+          const readImages = provider.readImages?.bind(provider)
           let result: Record<string, unknown>
-          if (!canReadGroupImages() || !llm.prepareImages || !provider.readImages) {
-            result = { ok: false, error: '当前会话无法按需读取群图片' }
-          } else if (typeof chatId !== 'string' || !chatId.startsWith('group:') || typeof mid !== 'string' || !mid) {
-            result = { ok: false, error: '请提供群会话 ID 和消息 ID' }
+          if (!canQueryImages() || !llm.prepareImages || !readImages) {
+            result = { ok: false, error: '当前会话无法按需读取 QQ 图片' }
+          } else if (typeof chatId !== 'string' || (!chatId.startsWith('group:') && chatId !== `private:${ownerUin}`) ||
+                     typeof mid !== 'string' || !mid) {
+            result = { ok: false, error: '请提供可读群或主人私聊的会话 ID 和消息 ID' }
           } else {
-            const record = provider.readMessages(chatId).find(record => record.mid === mid && !record.recalled)
+            const group = chatId.startsWith('group:')
+            const record = provider.readMessages(chatId).find(record => record.mid === mid && !record.recalled && (group || record.uid === ownerUin))
             const count = record?.segs.filter(type => type === 'image').length
             if (!record || !count) {
               result = { ok: false, error: '找不到可读的含图消息，或消息已撤回' }
             } else {
-              const current = () => options.alive() && canReadGroupImages()
-              const prepared = await llm.prepareImages([{
-                label: `${chatId} 的 QQ 消息 ${mid}`, count,
-                read: (limit, maxBytes) => provider.readImages!(record, limit, maxBytes, 'ownerQuery'),
-              }], current)
-              const attached = current() ? prepared.filter(block => block.type === 'image').length : 0
-              if (attached) {
-                imageContext = prepared
-                result = { ok: true, chatId, mid, imageCount: count, attached }
+              const current = () => options.alive() && canQueryImages() && currentImageMessage(provider, record)
+              const prepared = await prepare([{
+                record, label: `${chatId} 的 QQ 消息 ${mid}`, count,
+                read: (limit, maxBytes) => readImages(record, limit, maxBytes, group ? 'ownerQuery' : undefined),
+              }], llm, current, refresh === true)
+              const attached = current() ? prepared.blocks.filter(block => block.type === 'image').length : 0
+              const cached = current() ? prepared.cached : 0
+              if (attached || cached) {
+                imageContext = prepared.blocks
+                imageContextCurrent = current
+                result = { ok: true, chatId, mid, imageCount: count, attached, ...(cached ? { cached } : {}) }
               } else {
-                const details = prepared.flatMap(block => block.type === 'text' ? [block.text] : [])
+                const details = prepared.blocks.flatMap(block => block.type === 'text' ? [block.text] : [])
                 result = { ok: false, error: current() && details.length ? details.join(' ') : '本轮未能读取这条消息的图片' }
               }
             }
@@ -172,6 +207,9 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         } else {
           outcome = await runTool(call.name, call.args, {
             provider, store, now, jobId, dshOwner: Boolean(options.dshTool),
+            jobImages: files && canQueryImages() ? job => files.imageLinks(job).flatMap(ref =>
+              imageReference(ownerUin, selfUin, ref).key === ref.key && currentImageMessage(provider, { ...ref, recalled: false })
+                ? [{ chatId: ref.chatId, mid: ref.mid, at: ref.at }] : []) : undefined,
             // 定时唤醒没有来源会话，默认目标回落到主人私聊。
             chatId: wake.kind === 'scheduler' ? `private:${provider.ownerUin}` : wake.rec.chatId,
           })
@@ -189,6 +227,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 
       if (owner && call.name !== dshTool.name) {
         jobId = owner
+        linkImages(jobId)
         store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
       }
       if (!options.alive()) return false
@@ -207,7 +246,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 }
 
 /** 只取触发本轮的主人实时私聊图片或离线订阅图片。 */
-function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageSource[] {
+function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageInput[] {
   if (!provider.readImages) return []
   const readImages = provider.readImages.bind(provider)
   const records = wake.kind === 'master'
@@ -220,7 +259,7 @@ function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageSource[
     const count = rec.segs.filter(type => type === 'image').length
     if (!count) return []
     const label = rec.mid === null ? `本轮第 ${index + 1} 条消息` : `QQ 消息 ${rec.mid}`
-    return [{ label, count, read: (limit, maxBytes) => readImages(rec, limit, maxBytes) }]
+    return [{ record: rec, label, count, read: (limit, maxBytes) => readImages(rec, limit, maxBytes) }]
   })
 }
 

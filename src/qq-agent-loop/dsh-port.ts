@@ -39,6 +39,10 @@ export type DshTurn = { requestId: string } | { callId: string }
 export type DshResult = {
   state: 'done' | 'failed' | 'stopped' | 'interrupted'
   text: string
+  /** 本轮通过 DSH present 明确交付的文件。 */
+  presentedFiles?: string[]
+  archived?: string[]
+  skippedArtifacts?: string[]
 }
 
 /** QQ Agent 使用的宿主会话接口。 */

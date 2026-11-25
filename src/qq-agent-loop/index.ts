@@ -21,6 +21,7 @@ import { runWake, toolMessage } from './loop.js'
 import { createDshJobs } from './dsh-jobs.js'
 import type { DshResult, DshSessionPort } from './dsh-port.js'
 import { isJobTerminal } from './store.js'
+import { createTaskFiles } from './task-files.js'
 import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
 
 // 目录外部只从这里导入：运行时工厂 + HTTP 路由 + 关键类型。
@@ -98,6 +99,7 @@ export interface AgentLoop {
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? Date.now
   const { lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
+  const files = options.stateFile ? createTaskFiles(options.stateFile, save, now) : undefined
   const windows = options.messageWindows ?? (options.windowFile ? createMessageWindows(options.windowFile, now) : undefined)
   const buffers = new Map<string, { entry: PendingWake; timer: ReturnType<typeof setTimeout> }>()
   const ownerChatId = () => `private:${options.provider.ownerUin}`
@@ -136,6 +138,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
   const dsh = options.dshSessions && createDshJobs({
     port: options.dshSessions, provider: options.provider, store, now, save, error: text => log('error', text),
+    files,
     isWaiting: jobId => pending.some(entry => !entry.started && entry.dshCall?.jobId === jobId),
     complete: completeDsh,
   })
@@ -145,7 +148,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const entry = pending.find(entry => entry.dshCall?.jobId === jobId && !entry.dshCall.returns)
     const call = entry?.dshCall
     if (!entry || !call) return
-    const returns = { ok: result.state === 'done', jobId, sessionId, state: result.state, text: result.text }
+    const returns = { ok: result.state === 'done', jobId, sessionId, state: result.state, text: result.text,
+      ...(result.archived?.length ? { artifacts: result.archived } : {}),
+      ...(result.skippedArtifacts?.length ? { skippedArtifacts: result.skippedArtifacts } : {}),
+    }
     call.returns = returns
     store.addToolResult(jobId, { name: 'dshSession', params: call.params, returns, at: now() })
     return () => enqueue(entry)
@@ -254,6 +260,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           {
             provider: options.provider,
             store,
+            files,
+            canRead: options.canRead,
             llm: options.llm,
             now,
             maxRounds: options.maxRounds,

@@ -1,8 +1,8 @@
 import assert from 'node:assert/strict'
-import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
-import { setImmediate } from 'node:timers/promises'
+import { setImmediate, setTimeout } from 'node:timers/promises'
 import { test } from 'node:test'
 import { fileURLToPath } from 'node:url'
 import { buildSync } from 'esbuild'
@@ -246,6 +246,35 @@ test('重启后查原 DSH 会话结果，未提交的旧 QQ 唤醒不会启动 D
   assert.match(f.sent.at(-1).text, /恢复原结果/)
 })
 
+test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也能读到归档版本', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-job-files-'))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const source = join(cwd, '报告.md')
+  const outside = join(dir, '范围之外.txt')
+  writeFileSync(source, '本轮已完成的报告')
+  writeFileSync(outside, '其他文件')
+  const file = join(dir, 'agent.json')
+  const f = fixture({ file, workspaces: [{ id: 'w1', title: 'QQ Agent', path: cwd }] })
+  t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+
+  await f.message('用 DSH 在 QQ Agent 工作区生成报告', { action: 'start', task: '生成可交付的报告', workspace: 'w1' })
+  assert.match(f.submitted[0].text, /present/)
+  f.runs[0].resolve({ state: 'done', text: '报告已完成', presentedFiles: [source, source, outside] })
+  const deadline = Date.now() + 2000
+  while (f.agent.snapshot().jobs[0]?.dsh.phase !== 'done' && Date.now() < deadline) await setTimeout(5)
+  await f.agent.idle()
+
+  const [job] = JSON.parse(readFileSync(file, 'utf8')).jobs
+  assert.equal(job.dsh.phase, 'done')
+  assert.equal(job.dsh.artifacts.length, 1)
+  writeFileSync(source, '原文件的后续修改')
+  assert.equal(readFileSync(join(dir, 'jobs', job.storageId, job.dsh.artifacts[0]), 'utf8'), '本轮已完成的报告')
+  const result = JSON.parse(f.requests.at(-1).find(message => message.role === 'tool').content[0].text)
+  assert.deepEqual(result.artifacts, [`jobs/${job.storageId}/${job.dsh.artifacts[0]}`])
+  assert.deepEqual(result.skippedArtifacts, ['范围之外.txt'])
+})
+
 test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被取消或桥接', async () => {
   const listeners = new Map()
   const events = []
@@ -278,15 +307,17 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   assert.deepEqual(await listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), { answers: [{ id: 'x', selected: [] }] })
   assert.equal(port.stop(agent.id, req), true)
   events.push({ type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '已完成委派任务' }] } } })
+  events.push({ type: 'deliverables/presented', data: { turn: 1, files: [{ path: 'this-turn.md' }] } })
   events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
   events.push({ type: 'turn/start', data: { turn: 2 } })
   const desktop = { kind: 'user', rpcId: 'desktop' }
   listeners.get('agent/inbox/claimed')({ agent, message: { source: desktop }, turn: 2 })
   events.push({ type: 'user/message', data: { source: desktop } })
+  events.push({ type: 'deliverables/presented', data: { turn: 2, files: [{ path: 'desktop.md' }] } })
   assert.equal(port.stop(agent.id, req), false)
   assert.equal(stops, 1)
   assert.equal(listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), 'desktop')
-  assert.deepEqual(await port.result(agent.id, req), { state: 'done', text: '已完成委派任务' })
+  assert.deepEqual(await port.result(agent.id, req), { state: 'done', text: '已完成委派任务', presentedFiles: ['this-turn.md'] })
   offQuestion()
   offEvent()
   assert.equal(listeners.size, 0)

@@ -26,6 +26,8 @@ export interface ToolRuntime {
   alive?: () => boolean
   /** 来自当前主人实时私聊，可查看和更新绑定的 DSH 任务。 */
   dshOwner?: boolean
+  /** 主人查任务详情时可见的、当前仍可读的 QQ 图片来源。 */
+  jobImages?: (job: Job) => { chatId: string; mid: string; at: number }[]
 }
 
 /** 一次工具执行的结果。 */
@@ -38,12 +40,13 @@ export interface ToolOutcome {
 
 export const readMessageImagesTool: ToolSchema = {
   name: 'readMessageImages',
-  description: '按会话 ID 和消息 ID 读取一条群消息的原图。先用 queryMessages 定位，若有多个候选先向主人确认。',
+  description: '读取一条群消息或主人发来的图片的已保存识图结果或原图。可从 queryMessages 或任务详情取得消息 ID，若有多个候选先向主人确认。',
   parameters: {
     type: 'object',
     properties: {
-      chatId: { type: 'string', description: '可读的群会话 ID' },
-      mid: { type: 'string', description: 'queryMessages 返回的消息 ID' },
+      chatId: { type: 'string', description: '可读的群会话或主人私聊 ID' },
+      mid: { type: 'string', description: '消息 ID' },
+      refresh: { type: 'boolean', description: '需要重新看原图或核对缓存里没有的细节时传 true' },
     },
     required: ['chatId', 'mid'],
     additionalProperties: false,
@@ -366,7 +369,9 @@ function queryJobs(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
   const id = asText(args.id)
   if (id) {
     const job = runtime.store.job(id)
-    return job && canSeeJob(runtime, job) ? ok({ job }) : fail(`任务不存在：${id}`)
+    if (!job || !canSeeJob(runtime, job)) return fail(`任务不存在：${id}`)
+    const imageSources = runtime.jobImages?.(job)
+    return ok({ job, ...(imageSources?.length ? { imageSources } : {}) })
   }
   return ok({ jobs: runtime.store.jobs().filter(job => canSeeJob(runtime, job)) })
 }

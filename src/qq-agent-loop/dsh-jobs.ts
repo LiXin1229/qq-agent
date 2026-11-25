@@ -6,6 +6,7 @@ import type { DshAnswer, DshLocation, DshQuestion, DshQuestionRequest, DshResult
 import type { ToolSchema } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
+import type { TaskFiles } from './task-files.js'
 import { ask as askTool, type ToolOutcome } from './tools.js'
 import type { DshJob, Job, JobState } from './types.js'
 
@@ -39,6 +40,7 @@ interface DshJobsOptions {
   store: EntityStore
   now: () => number
   save: () => void
+  files?: TaskFiles
   error: (message: string) => void
   isWaiting: (jobId: string) => boolean
   complete: (jobId: string, sessionId: string | undefined, result: DshResult) => (() => void) | undefined
@@ -52,7 +54,7 @@ const DSH_MENTION = /\bdsh\b|deep\s*seek\s*harness/i
 const ACTIVE_PHASES = new Set<DshJob['phase']>(['submitting', 'running', 'approval', 'question'])
 
 /** QQ Job 管理 DSH 提交、并发、提问和结果投递。 */
-export function createDshJobs({ port, provider, store, now, save, error, isWaiting, complete }: DshJobsOptions) {
+export function createDshJobs({ port, provider, store, now, save, files, error, isWaiting, complete }: DshJobsOptions) {
   const running = new Map<DelegatedJob, Running>()
   const foreground = new Map<DelegatedJob, ForegroundQuestion>()
   const acknowledgements = new Map<DelegatedJob, Promise<boolean>>()
@@ -125,6 +127,18 @@ export function createDshJobs({ port, provider, store, now, save, error, isWaiti
   /** 写入本次工具结果，恢复原来的 Agent 执行。旧任务沿用完成通知。 */
   async function finish(job: DelegatedJob, result: DshResult): Promise<void> {
     if (!owned(job)) return
+    const { location, sessionId, turn } = job.dsh
+    const presented = result.presentedFiles
+    if (files && location && sessionId && turn && result.state === 'done' && presented?.length) {
+      const current = () => owned(job) && job.dsh.turn === turn
+      const saved = await files.archive(job, location.cwd, JSON.stringify([sessionId, turn]), presented, current)
+        .catch(() => ({ artifacts: [], skipped: presented.map(path => basename(path)) }))
+      if (!current()) return
+      if (saved.artifacts.length) job.dsh.artifacts = [...new Set([...(job.dsh.artifacts ?? []), ...saved.artifacts])]
+      result.archived = saved.artifacts.map(path => `jobs/${job.storageId}/${path}`)
+      result.skippedArtifacts = saved.skipped
+      if (saved.skipped.length) error(`DSH 任务 ${job.id} 有 ${saved.skipped.length} 个交付文件无法归档`)
+    }
     clearQuestion(job)
     delete job.dsh.pendingTask
     running.delete(job)
@@ -137,7 +151,8 @@ export function createDshJobs({ port, provider, store, now, save, error, isWaiti
       resume()
       return
     }
-    job.dsh.notification = `DSH 任务 ${job.id} ${labels[result.state]}\n${summary}`
+    const archived = result.archived?.length ? `\n已归档：${result.archived.map(path => basename(path)).join('、')}` : ''
+    job.dsh.notification = `DSH 任务 ${job.id} ${labels[result.state]}\n${summary}${archived}`
     update(job, result.state, `${labels[result.state]}：${summary}`)
     await deliverResult(job)
   }
@@ -179,7 +194,7 @@ export function createDshJobs({ port, provider, store, now, save, error, isWaiti
         operation.abort.signal.throwIfAborted()
         job.dsh.sessionId = sessionId
         save()
-        const prompt = `${task}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。结束时用中文简述结果和需要主人处理的事项。`
+        const prompt = `${task}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。若主人要求交付独立文件，将文件保存到所选工作区内，并用 present 声明最终交付物以便归档。结束时用中文简述结果和需要主人处理的事项。`
         await port.submit(sessionId, requestId, prompt, operation.abort.signal)
         operation.submitted = true
         if (operation.stopping) port.stop(sessionId, { requestId })
@@ -478,8 +493,10 @@ function target(job: DelegatedJob) { return { kind: 'private' as const, chatId: 
 
 /** 给 QQ Agent 查看任务和待答问题。 */
 function view(job: DelegatedJob) {
-  const { phase, sessionId, location, result, question } = job.dsh
-  return { id: job.id, name: job.name, phase, sessionId, cwd: location?.cwd, result, questions: question?.questions, replySubscriptionId: question?.subscriptionId }
+  const { phase, sessionId, location, result, question, artifacts } = job.dsh
+  return { id: job.id, name: job.name, phase, sessionId, cwd: location?.cwd, result, questions: question?.questions, replySubscriptionId: question?.subscriptionId,
+    ...(artifacts?.length ? { artifacts: artifacts.map(path => `jobs/${job.storageId}/${path}`) } : {}),
+  }
 }
 
 /** 读工具参数里的非空文本。 */
