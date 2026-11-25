@@ -7,6 +7,7 @@
 //   - 唤醒来源（WakeCause）：每次跑 loop 都能回答「为什么被叫醒」。
 
 import type { FeedRecord } from '../qq-msg-store/index.js'
+import type { DshLocation, DshQuestion, DshTurn } from './dsh-port.js'
 
 /** 任务状态：缺信息 / 推进中 / 完成 / 停下。 */
 export type JobState = 'needs_info' | 'running' | 'done' | 'stopped'
@@ -39,6 +40,21 @@ export interface Job {
   toolExecutionResults: ToolExecutionResult[]
   createdAt: number
   updatedAt: number
+  /** 仅 QQ 发起的 DSH 任务有此字段。 */
+  dsh?: DshJob
+}
+
+export interface DshJob {
+  ownerUin: string
+  botUin: string
+  phase: 'workspace' | 'submitting' | 'running' | 'question' | 'approval' | 'done' | 'failed' | 'stopped' | 'interrupted'
+  location?: DshLocation
+  sessionId?: string
+  turn?: DshTurn
+  pendingTask?: string
+  result?: string
+  notification?: string
+  question?: { callId?: string; questions: DshQuestion[]; subscriptionId?: string }
 }
 
 /** 订阅的监听范围：会话 + 可选的发送者白名单。 */

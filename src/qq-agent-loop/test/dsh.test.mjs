@@ -1,0 +1,293 @@
+import assert from 'node:assert/strict'
+import { mkdtempSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
+import { setImmediate } from 'node:timers/promises'
+import { test } from 'node:test'
+import { fileURLToPath } from 'node:url'
+import { buildSync } from 'esbuild'
+
+const bundle = buildSync({
+  stdin: {
+    contents: `export { createAgentLoop } from './qq-agent-loop/index.ts'; export { createDshSessions } from './host/dsh-sessions.ts'`,
+    resolveDir: fileURLToPath(new URL('../..', import.meta.url)),
+  },
+  bundle: true, platform: 'node', format: 'esm', write: false,
+})
+const { createAgentLoop, createDshSessions } = await import(`data:text/javascript;base64,${Buffer.from(bundle.outputFiles[0].text).toString('base64')}`)
+
+/** Script the model while holding DSH execution open independently. */
+function fixture(options = {}) {
+  const sent = []
+  const submitted = []
+  const runs = []
+  const replies = [...(options.replies ?? [])]
+  const requests = []
+  let serial = 0
+  let questionHandler
+  let approvalHandler
+  let ownerTool = false
+  const workspaces = options.workspaces ?? [{ id: 'w1', title: 'QQ Agent', path: process.cwd() }]
+  const provider = {
+    ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    async sendMessage(target, text) {
+      const mid = `sent-${sent.length + 1}`
+      sent.push({ target, text, mid })
+      return { ok: true, mid }
+    },
+  }
+  const port = {
+    available: () => true,
+    workspaces: () => workspaces,
+    create: async () => `dsh-${++serial}`,
+    submit: async (sessionId, requestId, text) => { submitted.push({ sessionId, requestId, text }) },
+    result: (sessionId, turn) => new Promise(resolve => runs.push({ sessionId, turn, resolve })),
+    stop(sessionId) {
+      runs.findLast(run => run.sessionId === sessionId)?.resolve({ state: 'stopped', text: '已停止' })
+      return true
+    },
+    answer: async () => false,
+    onQuestion(handler) { questionHandler = handler; return () => { questionHandler = undefined } },
+    onApproval(handler) { approvalHandler = handler; return () => { approvalHandler = undefined } },
+  }
+  const model = {
+    async chat({ tools, messages }) {
+      requests.push(structuredClone(messages))
+      ownerTool = tools.some(tool => tool.name === 'dshSession')
+      return replies.shift() ?? { text: '', toolCalls: [] }
+    },
+  }
+  const agent = createAgentLoop({ provider, llm: () => model, dshSessions: port, stateFile: options.file })
+  let counter = 0
+  return {
+    agent, sent, submitted, runs, requests,
+    get hasTool() { return ownerTool },
+    question: request => questionHandler(request),
+    approval: (sessionId, waiting) => approvalHandler(sessionId, waiting),
+    async message(text, args, context = {}) {
+      if (args) replies.push({ text: '', toolCalls: [{ id: `call-${counter}`, name: 'dshSession', args }] })
+      agent.handle({ kind: 'private', chatId: 'private:100', uid: '100', src: 'live', nick: 'master',
+        mid: `msg-${++counter}`, at: Date.now(), seq: counter, recalled: false, replyTo: null, text, ...context })
+      await agent.idle()
+      await setImmediate()
+    },
+    say: text => replies.push({ text, toolCalls: [] }),
+    calls: (...toolCalls) => replies.push({ text: '', toolCalls }),
+    holdReply() {
+      let release
+      replies.push(new Promise(resolve => { release = () => resolve({ text: '', toolCalls: [] }) }))
+      return release
+    },
+  }
+}
+
+function toolResult(messages, callId) {
+  const message = messages.find(message => message.role === 'tool' && message.toolCallId === callId)
+  return JSON.parse(message.content[0].text)
+}
+
+test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job 和会话接着跑', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  // 即便伪造了主人私聊地址，非主人也不能拿到该工具或提交任务。
+  await f.message('用 DSH 跑测试', { action: 'start', task: '运行项目测试' }, { uid: '101' })
+  assert.equal(f.hasTool, false)
+  assert.equal(f.submitted.length, 0)
+  f.calls(
+    { id: 'new-job', name: 'job', args: { name: '检查项目', description: '跑测试并复核', state: 'running' } },
+    { id: 'first-dsh', name: 'dshSession', args: { action: 'start', task: '运行项目测试' } },
+    { id: 'too-early', name: 'sendMessage', args: { target: { kind: 'private', chatId: 'private:100' }, text: '提前汇报' } },
+  )
+  await f.message('帮我跑一下项目测试，有需要的话再检查类型')
+  assert.equal(f.hasTool, true)
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已交给 DSH，正在执行（job-1）。'])
+  assert.equal(f.agent.snapshot().jobs.length, 1)
+  assert.equal(f.agent.snapshot().jobs[0].description, '跑测试并复核')
+  assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
+  f.say('我还在。')
+  await f.message('在吗？')
+  assert.equal(f.sent.at(-1).text, '我还在。')
+
+  f.calls({ id: 'second-dsh', name: 'dshSession', args: { action: 'continue', task: '运行类型检查' } })
+  f.runs[0].resolve({ state: 'done', text: '测试全部通过' })
+  await setImmediate()
+  await f.agent.idle()
+  const resumed = f.requests.at(-1)
+  assert.equal(toolResult(resumed, 'new-job').id, 'job-1')
+  assert.deepEqual(toolResult(resumed, 'first-dsh'), {
+    ok: true, jobId: 'job-1', sessionId: 'dsh-1', state: 'done', text: '测试全部通过',
+  })
+  assert.equal(toolResult(resumed, 'too-early').deferred, true)
+  assert.equal(f.agent.snapshot().jobs[0].state, 'running')
+  assert.equal(f.submitted[0].sessionId, f.submitted[1].sessionId)
+  assert.notEqual(f.submitted[0].requestId, f.submitted[1].requestId)
+
+  f.calls({ id: 'finish-job', name: 'job', args: { id: 'job-1', state: 'done' } })
+  f.say('项目测试和类型检查均通过。')
+  f.runs[1].resolve({ state: 'done', text: '类型检查通过' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(toolResult(f.requests.at(-1), 'second-dsh').text, '类型检查通过')
+  assert.equal(f.agent.snapshot().jobs[0].state, 'done')
+  assert.equal(f.sent.at(-1).text, '项目测试和类型检查均通过。')
+  assert.equal(f.sent.filter(message => message.text.includes('通过')).length, 1)
+})
+
+test('DSH 工作区消歧和普通追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {
+  const f = fixture({ workspaces: [
+    { id: 'w1', title: 'QQ Agent', path: process.cwd() }, { id: 'w2', title: 'Other', path: tmpdir() },
+  ] })
+  t.after(() => f.agent.close())
+  await f.message('让 DSH 查一下项目文档', { action: 'start', task: '查一下项目文档' })
+  assert.match(f.sent.at(-1).text, /哪个工作目录/)
+  assert.equal(f.submitted.length, 0)
+  const workspaceQuestion = f.sent.at(-1).mid
+  await f.message('QQ Agent', { action: 'start', jobId: 'job-1', workspace: 'QQ Agent' }, { replyTo: workspaceQuestion })
+  assert.equal(f.submitted.length, 1)
+  assert.equal(f.agent.snapshot().subscriptions[0].status, 'ended')
+  const answers = f.question({ sessionId: 'dsh-1', questions: [{ id: 'scope', question: '看哪份文档？' }] })
+  await setImmediate()
+  const question = f.sent.at(-1)
+  assert.match(question.text, /看哪份文档/)
+  assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'question')
+  await f.message('让 DSH 在 QQ Agent 检查另一个目录', { action: 'start', task: '检查另一个目录', workspace: 'QQ Agent' })
+  const second = f.question({ sessionId: 'dsh-2', questions: [{ id: 'folder', question: '检查哪个目录？' }] })
+  await setImmediate()
+  const answer = { id: 'scope', selected: [], custom: '开发指南' }
+  const args = { action: 'answer', jobId: 'job-1', answers: [answer] }
+  await f.message('开发指南', args)
+  assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'question')
+  await f.message('开发指南', args, { replyTo: 'another-message' })
+  assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'question')
+  await f.message('开发指南', args, { replyTo: question.mid })
+  assert.deepEqual(await answers, [answer])
+  const folder = { id: 'folder', selected: [], custom: 'src' }
+  await f.message('job-2 检查 src', { action: 'answer', jobId: 'job-2', answers: [folder] })
+  assert.deepEqual(await second, [folder])
+  assert.equal(f.submitted.length, 2)
+  f.approval('dsh-1', true)
+  await setImmediate()
+  assert.match(f.sent.at(-1).text, /桌面端确认/)
+  assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'approval')
+  f.approval('dsh-1', false)
+  assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
+  f.say('开发指南已核对。')
+  f.say('另一个目录已核对。')
+  f.runs[0].resolve({ state: 'done', text: '已查看开发指南' })
+  f.runs[1].resolve({ state: 'done', text: '已检查目录' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.ok(f.sent.some(message => message.text === '开发指南已核对。'))
+  assert.ok(f.requests.some(messages => messages.some(message => message.role === 'tool' &&
+    message.content[0].text.includes('已查看开发指南'))))
+})
+
+test('重启后用原请求等 DSH 结果，失败也返回原工具调用', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-resume-'))
+  const file = join(dir, 'agent.json')
+  const first = fixture({ file })
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  await first.message('帮我审核项目文档', { action: 'start', task: '审核项目文档' })
+  const requestId = first.submitted[0].requestId
+  first.agent.close()
+
+  const restored = fixture({ file })
+  try {
+    await restored.agent.idle()
+    assert.equal(restored.requests.length, 0)
+    assert.equal(restored.submitted.length, 0)
+    assert.deepEqual(restored.runs[0].turn, { requestId })
+    const release = restored.holdReply()
+    restored.runs[0].resolve({ state: 'failed', text: '找不到文档' })
+    await setImmediate()
+    const result = toolResult(restored.requests[0], 'call-0')
+    assert.equal(result.state, 'failed')
+    assert.equal(result.text, '找不到文档')
+    assert.equal(restored.agent.snapshot().jobs[0].state, 'running')
+    restored.agent.close()
+    release()
+    await restored.agent.idle()
+
+    const next = fixture({ file, replies: [{ text: '文档审核中断了。', toolCalls: [] }] })
+    try {
+      await next.agent.idle()
+      assert.equal(next.runs.length, 0)
+      assert.equal(next.submitted.length, 0)
+      assert.deepEqual(toolResult(next.requests[0], 'call-0'), result)
+      assert.equal(next.sent.at(-1).text, '文档审核中断了。')
+      assert.equal(next.agent.snapshot().jobs[0].toolExecutionResults.length, 1)
+    } finally {
+      next.agent.close()
+    }
+  } finally {
+    restored.agent.close()
+  }
+})
+
+test('重启后查原 DSH 会话结果，未提交的旧 QQ 唤醒不会启动 DSH', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-restart-'))
+  const file = join(dir, 'agent.json')
+  writeFileSync(file, JSON.stringify({
+    jobs: [{ id: 'job-1', name: '审核项目文档', state: 'running', toolExecutionResults: [], createdAt: 1, updatedAt: 1,
+      dsh: { ownerUin: '100', botUin: '200', phase: 'running', sessionId: 'persisted', turn: { requestId: 'qq-luma-original' } } }],
+    subscriptions: [], schedulers: [], pending: [{ started: false, wake: { kind: 'master', subscriptionIds: [], rec: {
+      kind: 'private', chatId: 'private:100', src: 'live', uid: '100', text: '让 DSH 跑测试', at: 1, mid: 'old',
+    } } }], seen: [],
+  }))
+  const f = fixture({ file })
+  t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  await f.agent.idle()
+  assert.equal(f.hasTool, false)
+  assert.equal(f.submitted.length, 0)
+  assert.equal(f.runs[0].sessionId, 'persisted')
+  assert.deepEqual(f.runs[0].turn, { requestId: 'qq-luma-original' })
+  f.runs[0].resolve({ state: 'done', text: '恢复原结果' })
+  await setImmediate()
+  assert.match(f.sent.at(-1).text, /恢复原结果/)
+})
+
+test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被取消或桥接', async () => {
+  const listeners = new Map()
+  const events = []
+  let stops = 0
+  const agent = {
+    id: 'session-1', status: 'running', inbox: { nextStep: [], nextTurn: [] },
+    session: { snapshotEvents: () => events }, whenIdle: async () => {}, cancel: () => { stops += 1 },
+  }
+  const req = { requestId: 'qq-luma-test' }
+  const services = { agents: { get: () => agent }, sessionController: {
+    inspect: async () => ({ events }), prompt: async () => ({ accepted: true }),
+  } }
+  const port = createDshSessions({ get: key => services[key], on(name, callback) {
+    listeners.set(name, callback)
+    return () => listeners.delete(name)
+  } })
+  let approvals = 0
+  const offEvent = port.onApproval(() => { approvals += 1 })
+  const offQuestion = port.onQuestion(async () => [{ id: 'x', selected: [] }])
+  agent.status = 'idle'
+  await port.submit(agent.id, req.requestId, 'task', new AbortController().signal)
+  agent.status = 'running'
+  events.push({ type: 'turn/start', data: { turn: 1 } })
+  const source = { kind: 'user', rpcId: req.requestId }
+  listeners.get('agent/inbox/claimed')({ agent, message: { source }, turn: 1 })
+  events.push({ type: 'user/message', data: { source } })
+  listeners.get('session/event')({ id: agent.id, ...agent.session }, { type: 'approval/asked', data: {} })
+  assert.equal(approvals, 1)
+  const nativeQuestion = { agent, questions: [{ id: 'x', question: 'hello' }] }
+  assert.deepEqual(await listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), { answers: [{ id: 'x', selected: [] }] })
+  assert.equal(port.stop(agent.id, req), true)
+  events.push({ type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '已完成委派任务' }] } } })
+  events.push({ type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } })
+  events.push({ type: 'turn/start', data: { turn: 2 } })
+  const desktop = { kind: 'user', rpcId: 'desktop' }
+  listeners.get('agent/inbox/claimed')({ agent, message: { source: desktop }, turn: 2 })
+  events.push({ type: 'user/message', data: { source: desktop } })
+  assert.equal(port.stop(agent.id, req), false)
+  assert.equal(stops, 1)
+  assert.equal(listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), 'desktop')
+  assert.deepEqual(await port.result(agent.id, req), { state: 'done', text: '已完成委派任务' })
+  offQuestion()
+  offEvent()
+  assert.equal(listeners.size, 0)
+})

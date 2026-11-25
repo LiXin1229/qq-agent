@@ -60,7 +60,7 @@ export interface HostContext {
   /** 注册一个副作用，返回时自动接上插件生命周期。 */
   effect(install: () => Disposable | void, label?: string): void
   /** 订阅宿主事件（例如 session/event），返回退订函数。 */
-  on(event: string, listener: (...args: unknown[]) => unknown): Disposable
+  on(event: string, listener: (...args: unknown[]) => unknown, options?: { global?: boolean; prepend?: boolean }): Disposable
   /** 按名字取一个服务；没有该服务时返回 undefined。 */
   get(name: string): unknown
   /** 宿主日志器。 */

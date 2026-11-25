@@ -17,7 +17,9 @@ import type { ChatProvider } from './ports.js'
 import { createSerialQueue } from './queue.js'
 import { createRouter } from './router.js'
 import { createSchedulerRunner } from './scheduler.js'
-import { runWake } from './loop.js'
+import { runWake, toolMessage } from './loop.js'
+import { createDshJobs } from './dsh-jobs.js'
+import type { DshResult, DshSessionPort } from './dsh-port.js'
 import { isJobTerminal } from './store.js'
 import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
 
@@ -28,6 +30,7 @@ export type { RegisterAgentRoutesOptions } from './routes.js'
 export { createHostLlm } from './llm.js'
 export type { HostLlmService, HostDefaultModel, LlmClient } from './llm.js'
 export type { ChatProvider } from './ports.js'
+export type { DshAnswer, DshLocation, DshQuestionRequest, DshResult, DshSessionPort, DshTurn, DshWorkspace } from './dsh-port.js'
 export type {
   AgentEvent,
   AgentEventKind,
@@ -66,6 +69,8 @@ export interface AgentLoopOptions {
   recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
   /** 开始执行前确认该唤醒的消息仍可读。 */
   canRead?: (chatId: string) => boolean
+  /** 只有真实 QQ 入口接入宿主 DSH 会话。 */
+  dshSessions?: DshSessionPort
   maxRounds?: number
 }
 
@@ -129,6 +134,23 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     options.log?.(`[${kind}] ${text}`)
   }
 
+  const dsh = options.dshSessions && createDshJobs({
+    port: options.dshSessions, provider: options.provider, store, now, save, error: text => log('error', text),
+    isWaiting: jobId => pending.some(entry => !entry.started && entry.dshCall?.jobId === jobId),
+    complete: completeDsh,
+  })
+
+  /** DSH 的状态、工具结果和可恢复的唤醒由同一次 save 提交。 */
+  function completeDsh(jobId: string, sessionId: string | undefined, result: DshResult): (() => void) | undefined {
+    const entry = pending.find(entry => entry.dshCall?.jobId === jobId && !entry.dshCall.returns)
+    const call = entry?.dshCall
+    if (!entry || !call) return
+    const returns = { ok: result.state === 'done', jobId, sessionId, state: result.state, text: result.text }
+    call.returns = returns
+    store.addToolResult(jobId, { name: 'dshSession', params: call.params, returns, at: now() })
+    return () => enqueue(entry)
+  }
+
   /**
    * 把一次唤醒排进串行队列；reset 之后排队的旧唤醒直接丢弃。
    * @param wake 唤醒来源。
@@ -152,12 +174,31 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const gen = generation
     queue.push(async () => {
       if (gen !== generation) return
-      entry.started = !entry.offline
+      const dshCall = entry.dshCall
+      if (dshCall && !dshCall.returns) return
+      entry.started = !entry.offline && !dshCall
       save()
       let completed = false
       let replyPending = true
       let processingWake = wake
+      let resume = entry.resume
       try {
+        if (dshCall?.returns) {
+          const binding = store.job(dshCall.jobId)?.dsh
+          if (!resume || binding?.ownerUin !== options.provider.ownerUin || binding.botUin !== options.provider.selfUin ||
+              wake.kind !== 'master' || wake.rec.chatId !== ownerChatId() || wake.rec.uid !== options.provider.ownerUin) {
+            completed = true
+            return
+          }
+          resume = { jobId: dshCall.jobId, messages: [
+            ...resume.messages,
+            toolMessage(dshCall.callId, dshCall.returns),
+            ...dshCall.deferredCallIds.map(id => toolMessage(id, {
+              ok: false, deferred: true, error: '等待 DSH 期间未执行，请按结果决定是否重新调用。',
+            })),
+          ] }
+          log('tool', `dshSession：${dshCall.jobId} 本次执行结果已返回`)
+        }
         if (wake.kind !== 'scheduler' && options.canRead && !options.canRead(wake.rec.chatId)) {
           completed = true
           return
@@ -184,14 +225,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         if (liveOwnerMessage && fromIncomingMessage && !entry.offline) {
           void options.provider.notifyTyping?.(wake.rec.chatId, () => replyPending && gen === generation).catch(() => {})
         }
-        const ownerReply = liveOwnerMessage && latestOwnerRecord && request?.since === null && request.askedAt !== undefined
+        const ownerReply = !dshCall && liveOwnerMessage && latestOwnerRecord && request?.since === null && request.askedAt !== undefined
           && latestOwnerRecord.at >= Math.floor(request.askedAt / 1000) * 1000
-        if (liveOwnerMessage && !entry.offline && !wake.rec.recalled &&
+        if (!dshCall && liveOwnerMessage && !entry.offline && !wake.rec.recalled &&
             wake.rec.chatId === ownerChatId()) {
           const messages = [wake, ...(wake.followups ?? [])]
           const otherPromptPending = ownerReply || messages.some(message =>
             message.subscriptionIds.some(id => store.subscription(id)?.trigger.type === 'reply'))
-          const reply = await handleMissedScheduleReply(messages.map(message => message.rec.text), otherPromptPending, () => gen === generation)
+          const reply = messages.every(message => dsh?.quotesQuestion(message.rec)) ? undefined
+            : await handleMissedScheduleReply(messages.map(message => message.rec.text), otherPromptPending, () => gen === generation)
           if (gen !== generation) return
           if (reply) {
             await notifyOwner(reply.text)
@@ -204,6 +246,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             processingWake = { ...first, kind: 'master', followups }
           }
         }
+        const dshMessages = processingWake.kind === 'master' && (fromIncomingMessage || dshCall) && !entry.offline
+          ? [processingWake, ...(processingWake.followups ?? [])].map(item => item.rec).filter(rec =>
+            !rec.recalled && rec.src === 'live' && rec.uid === options.provider.ownerUin && rec.chatId === ownerChatId())
+          : []
         completed = await runWake(
           {
             provider: options.provider,
@@ -212,8 +258,21 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             now,
             maxRounds: options.maxRounds,
             checkpoint: save,
-            resume: entry.resume,
-            beforeTools: entry.offline ? () => { entry.started = true; save() } : undefined,
+            dshTool: dsh && dshMessages.length ? (args, jobId, suspend) =>
+              dsh.execute(args, jobId, dshMessages, () => gen === generation, suspend) : undefined,
+            suspendDsh(messages, call) {
+              entry.wake = processingWake
+              entry.resume = { messages, jobId: call.jobId }
+              entry.dshCall = call
+              entry.started = false
+            },
+            resume,
+            beforeEffects: entry.offline || dshCall ? () => {
+              if (!entry.started) {
+                entry.started = true
+                save()
+              }
+            } : undefined,
             afterTools: entry.offline ? (messages, jobId) => {
               entry.resume = { messages, jobId }
               entry.started = false
@@ -250,8 +309,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         replyPending = false
         // 唤醒里的工具可能新建 / 取消 / 改了定时，唤醒结束后重新上弦（否则新定时永远等不到 tick）
         if (gen === generation) {
-          if (completed || !entry.offline) pending.splice(pending.indexOf(entry), 1)
-          else log('error', '离线消费未完成，已保留该条执行记录')
+          if (!entry.dshCall || entry.dshCall === dshCall) {
+            if (completed || !entry.offline) pending.splice(pending.indexOf(entry), 1)
+            else log('error', '离线消费未完成，已保留该条执行记录')
+          }
           save()
           schedulerRunner.refresh()
         }
@@ -486,6 +547,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       recovering = false
       resumeOffline()
       schedulerRunner.start()
+      dsh?.restore()
     },
   }).catch((error) => {
     log('error', `恢复未完成，定时保持暂停：${String(error)}`)
@@ -498,10 +560,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       else handle(rec)
     },
     close() {
+      if (closed) return
       clearWindows()
       save()
       closed = true
       generation += 1
+      dsh?.close()
       schedulerRunner.stop()
     },
 
@@ -521,6 +585,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       clearWindows()
       generation += 1
       recovering = false
+      dsh?.cancelAll()
       const discardedRequest = recoveryState.offline
       recoveryState.offline = undefined
       recoveryState.missedScheduleClarification = undefined
@@ -540,6 +605,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       clearWindows()
       generation += 1
       schedulerRunner.stop()
+      dsh?.cancelAll()
       recovering = false
       const discardedRequest = recoveryState.offline
       recoveryState.offline = undefined

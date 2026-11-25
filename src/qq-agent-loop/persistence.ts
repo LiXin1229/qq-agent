@@ -11,6 +11,13 @@ import type { OfflineRequest } from './offline.js'
 export interface PendingWake {
   wake: WakeCause
   resume?: { messages: AgentMessage[]; jobId: string | null }
+  dshCall?: {
+    jobId: string
+    callId: string
+    params: Record<string, unknown>
+    deferredCallIds: string[]
+    returns?: Record<string, unknown>
+  }
   offline?: boolean
   readyAt?: number
   started: boolean

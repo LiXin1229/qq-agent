@@ -7,7 +7,7 @@
 import type { ChatProvider, Contact, SendTarget } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { ToolSchema } from './llm.js'
-import type { JobState, Scheduler, SchedulerTrigger, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
+import type { Job, JobState, Scheduler, SchedulerTrigger, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
 import { DEFAULT_TIMEZONE, formatZoned, isValidTimeZone, nextCronRun, parseCron } from './cron.js'
 
 /** 一次工具执行的环境。 */
@@ -22,6 +22,10 @@ export interface ToolRuntime {
   jobId: string | null
   /** 当前唤醒所在会话；工具参数缺省时兜底。 */
   chatId: string
+  /** 异步提问完成时，确认调用方和任务仍有效。 */
+  alive?: () => boolean
+  /** 来自当前主人实时私聊，可查看和更新绑定的 DSH 任务。 */
+  dshOwner?: boolean
 }
 
 /** 一次工具执行的结果。 */
@@ -323,9 +327,9 @@ function queryJobs(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
   const id = asText(args.id)
   if (id) {
     const job = runtime.store.job(id)
-    return job ? ok({ job }) : fail(`任务不存在：${id}`)
+    return job && canSeeJob(runtime, job) ? ok({ job }) : fail(`任务不存在：${id}`)
   }
-  return ok({ jobs: runtime.store.jobs() })
+  return ok({ jobs: runtime.store.jobs().filter(job => canSeeJob(runtime, job)) })
 }
 
 /**
@@ -340,6 +344,12 @@ function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
   if (args.state !== undefined && !state) return fail(`state 只能是 needs_info / running / done / stopped`)
 
   if (id) {
+    const job = runtime.store.job(id)
+    if (!job || !canSeeJob(runtime, job)) return fail(`任务不存在：${id}`)
+    if ((state === 'done' || state === 'stopped') && job.dsh &&
+        ['workspace', 'submitting', 'running', 'question', 'approval'].includes(job.dsh.phase)) {
+      return fail('DSH 本次执行尚未结束，可用 dshSession 停止')
+    }
     const updated = runtime.store.updateJob(id, {
       name: asText(args.name) || undefined,
       description: args.description === undefined ? undefined : asText(args.description),
@@ -392,7 +402,7 @@ async function sendMessage(args: Record<string, unknown>, runtime: ToolRuntime):
  * @param runtime 执行环境。
  * @returns 订阅 id 与 mid。
  */
-async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
+export async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise<ToolOutcome> {
   const jobId = asText(args.jobId) || runtime.jobId
   const target = asTarget(args.target)
   const question = asText(args.text)
@@ -404,7 +414,7 @@ async function ask(args: Record<string, unknown>, runtime: ToolRuntime): Promise
   const sent = await runtime.provider.sendMessage(target, question)
   if (!sent.ok || !sent.mid) return fail(`提问发送失败：${target.chatId}`)
 
-  if (runtime.store.jobEnded(jobId)) return fail('任务已结束')
+  if (runtime.alive?.() === false || runtime.store.jobEnded(jobId)) return fail('任务已结束')
   const replyScope = asScope(args.replyScope) ?? { kind: target.kind, chatId: target.chatId, senders: null }
   const subscription = runtime.store.createSubscription({
     title: `等待 ${replyScope.chatId} 回复：${question}`,
@@ -434,6 +444,7 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
   const id = asText(args.id)
   if (id) {
     const subscription = runtime.store.subscription(id)
+    if (isDshQuestion(runtime, subscription)) return fail('DSH 的提问由 dshSession 管理')
     if (!subscription) return fail(`订阅不存在：${id}`)
     // 取消：只允许转向 ended（与定时一致）
     if (args.status !== undefined) {
@@ -479,6 +490,7 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
   if (!id) return fail('id 不能为空')
   const subscription = runtime.store.subscription(id)
   if (!subscription) return fail(`订阅不存在：${id}`)
+  if (isDshQuestion(runtime, subscription)) return fail('DSH 的提问由 dshSession 管理')
   if (subscription.status !== 'active') return fail(`订阅已结束：${id}`)
 
   runtime.store.updateSubscription(id, {
@@ -597,6 +609,15 @@ function contactView(contact: Contact): Record<string, unknown> {
  */
 function fail(error: string): ToolOutcome {
   return { returns: { ok: false, error }, jobId: null }
+}
+
+function canSeeJob(runtime: ToolRuntime, job: Job): boolean {
+  return !job.dsh || Boolean(runtime.dshOwner && job.dsh.ownerUin === runtime.provider.ownerUin &&
+    job.dsh.botUin === runtime.provider.selfUin)
+}
+
+function isDshQuestion(runtime: ToolRuntime, subscription: Subscription | null): boolean {
+  return Boolean(subscription?.jobId && runtime.store.job(subscription.jobId)?.dsh?.question?.subscriptionId === subscription.id)
 }
 
 /**

@@ -1,0 +1,508 @@
+import { randomUUID } from 'node:crypto'
+import { realpath, stat } from 'node:fs/promises'
+import { basename, isAbsolute } from 'node:path'
+import type { FeedRecord } from '../qq-msg-store/index.js'
+import type { DshAnswer, DshLocation, DshQuestion, DshQuestionRequest, DshResult, DshSessionPort } from './dsh-port.js'
+import type { ToolSchema } from './llm.js'
+import type { ChatProvider } from './ports.js'
+import type { EntityStore } from './store.js'
+import { ask as askTool, type ToolOutcome } from './tools.js'
+import type { DshJob, Job, JobState } from './types.js'
+
+export const dshTool: ToolSchema = {
+  name: 'dshSession',
+  description: '用 DSH 完成主人要求的任务。workspaces 查工作区，list 查 DSH 任务，start 提交任务或补工作区，continue 在原会话提交下一步，status 查状态，stop 停止本次执行，answer 转交主人对 DSH 的回答。提交后暂停当前执行，收到 DSH 结果后继续。',
+  parameters: {
+    type: 'object',
+    properties: {
+      action: { type: 'string', enum: ['workspaces', 'list', 'start', 'continue', 'status', 'stop', 'answer'] },
+      jobId: { type: 'string', description: '已有 QQ 任务编号，如 job-3。start 或 continue 省略时默认当前任务；start 没有当前任务时会创建一个。' },
+      title: { type: 'string', description: 'start 时的简短任务名' },
+      task: { type: 'string', description: 'start 或 continue 的具体要求，只传完成主人本次任务所需的信息' },
+      workspace: { type: 'string', description: '工作区精确名称、ID 或主人提供的绝对目录，若不清楚可省略并让工具提问' },
+      answers: {
+        type: 'array', description: '按原题 ID 转交主人真实回答。selected 使用原选项标签，custom 为自由回答。',
+        items: {
+          type: 'object', properties: {
+            id: { type: 'string' }, selected: { type: 'array', items: { type: 'string' } }, custom: { type: 'string' },
+          }, required: ['id', 'selected'], additionalProperties: false,
+        },
+      },
+    },
+    required: ['action'], additionalProperties: false,
+  },
+}
+
+interface DshJobsOptions {
+  port: DshSessionPort
+  provider: ChatProvider
+  store: EntityStore
+  now: () => number
+  save: () => void
+  error: (message: string) => void
+  isWaiting: (jobId: string) => boolean
+  complete: (jobId: string, sessionId: string | undefined, result: DshResult) => (() => void) | undefined
+}
+
+type DelegatedJob = Job & { dsh: DshJob }
+type Running = { abort: AbortController; submitted: boolean; stopping: boolean }
+type ForegroundQuestion = { signal?: AbortSignal; resolve(answers: DshAnswer[]): void; reject(reason: unknown): void }
+
+const DSH_MENTION = /\bdsh\b|deep\s*seek\s*harness/i
+const ACTIVE_PHASES = new Set<DshJob['phase']>(['submitting', 'running', 'approval', 'question'])
+
+/** QQ Job 管理 DSH 提交、并发、提问和结果投递。 */
+export function createDshJobs({ port, provider, store, now, save, error, isWaiting, complete }: DshJobsOptions) {
+  const running = new Map<DelegatedJob, Running>()
+  const foreground = new Map<DelegatedJob, ForegroundQuestion>()
+  const acknowledgements = new Map<DelegatedJob, Promise<boolean>>()
+  let closed = false
+
+  /** 校验 Job 实例、QQ 账号和当前生命周期。 */
+  const owned = (job: Job | null): job is DelegatedJob => Boolean(!closed && job?.dsh &&
+    job.dsh.ownerUin === provider.ownerUin && job.dsh.botUin === provider.selfUin && store.job(job.id) === job)
+
+  /** 只允许当前账号收到自己的任务消息，并经由现有 QQ 写权限出口。 */
+  async function notify(job: DelegatedJob, text: string): Promise<boolean> {
+    if (!owned(job)) return false
+    try {
+      const sent = await provider.sendMessage(target(job), text)
+      if (!sent.ok) throw new Error('网关未确认发送成功')
+      return true
+    } catch {
+      error(`DSH 任务 ${job.id} 的 QQ 通知未送达`)
+      return false
+    }
+  }
+
+  /** 更新 Job 的状态和摘要并立即落盘。 */
+  function update(job: DelegatedJob, phase: DshJob['phase'], summary: string, state?: JobState): void {
+    job.dsh.phase = phase
+    store.updateJob(job.id, {
+      abstract: summary,
+      state: state ?? (phase === 'workspace' || phase === 'question' || phase === 'approval' ? 'needs_info'
+        : phase === 'done' ? 'done' : ACTIVE_PHASES.has(phase) ? 'running' : 'stopped'),
+    })
+    save()
+  }
+
+  /** 重发尚未确认送达的最终通知。 */
+  async function deliverResult(job: DelegatedJob): Promise<void> {
+    const text = job.dsh.notification
+    if (text && await notify(job, text) && owned(job) && job.dsh.notification === text) {
+      delete job.dsh.notification
+      save()
+    }
+  }
+
+  /** 关闭本任务当前的 QQ 提问订阅。 */
+  function clearQuestion(job: DelegatedJob, answered = false): void {
+    const id = job.dsh.question?.subscriptionId
+    const subscription = id ? store.subscription(id) : null
+    if (subscription?.status === 'active') store.updateSubscription(subscription.id, {
+      status: 'ended', ...(answered ? { triggeredCount: subscription.triggeredCount + 1, lastTriggeredAt: now() } : {}),
+    })
+    delete job.dsh.question
+  }
+
+  /** 关联 QQ ask 的一次性订阅，用于范围检查和后续回复匹配。 */
+  async function ask(job: DelegatedJob, question: NonNullable<DshJob['question']>, text: string): Promise<boolean> {
+    const result = await askTool({
+      jobId: job.id, target: target(job), text,
+      replyScope: { ...target(job), senders: [job.dsh.ownerUin] },
+    }, { provider, store, now, jobId: job.id, chatId: target(job).chatId, alive: () => owned(job) && job.dsh.question === question })
+    const subscriptionId = result.returns.subscriptionId
+    if (typeof subscriptionId !== 'string') return false
+    if (!owned(job) || job.dsh.question !== question) {
+      store.updateSubscription(subscriptionId, { status: 'ended' })
+      return false
+    }
+    question.subscriptionId = subscriptionId
+    save()
+    return true
+  }
+
+  /** 写入本次工具结果，恢复原来的 Agent 执行。旧任务沿用完成通知。 */
+  async function finish(job: DelegatedJob, result: DshResult): Promise<void> {
+    if (!owned(job)) return
+    clearQuestion(job)
+    delete job.dsh.pendingTask
+    running.delete(job)
+    const labels = { done: '已完成', failed: '失败', stopped: '已停止', interrupted: '执行中断' }
+    const summary = clip(result.text, 1200)
+    job.dsh.result = summary
+    const resume = complete(job.id, job.dsh.sessionId, { ...result, text: clip(result.text, 12000) })
+    if (resume) {
+      update(job, result.state, `DSH 本次执行${labels[result.state]}：${summary}`, 'running')
+      resume()
+      return
+    }
+    job.dsh.notification = `DSH 任务 ${job.id} ${labels[result.state]}\n${summary}`
+    update(job, result.state, `${labels[result.state]}：${summary}`)
+    await deliverResult(job)
+  }
+
+  /** 等候本轮宿主执行结束。宿主原生追问超时后可继续等待 QQ 回复。 */
+  async function observe(job: DelegatedJob, operation: Running): Promise<void> {
+    const { sessionId, turn } = job.dsh
+    if (!sessionId || !turn) return
+    try {
+      const result = await port.result(sessionId, turn).catch((): DshResult => ({
+        state: 'interrupted', text: '暂时无法读取 DSH 执行结果，可在桌面会话查看。',
+      }))
+      if (!owned(job) || running.get(job) !== operation || job.dsh.turn !== turn) return
+      if (job.dsh.question?.callId && result.state === 'done' && !operation.stopping) return
+      await finish(job, result)
+    } finally {
+      if (running.get(job) === operation) running.delete(job)
+    }
+  }
+
+  /** 在 QQ 的唤醒队列外发起或接续一轮 DSH 执行。 */
+  function launch(job: DelegatedJob, location: DshLocation, task: string): ToolOutcome {
+    const operation: Running = { abort: new AbortController(), submitted: false, stopping: false }
+    const requestId = `qq-luma-${randomUUID()}`
+    running.set(job, operation)
+    clearQuestion(job, true)
+    job.dsh.location = location
+    job.dsh.turn = { requestId }
+    delete job.dsh.pendingTask
+    delete job.dsh.result
+    delete job.dsh.notification
+    update(job, 'submitting', '正在提交给 DSH')
+    const ack = defer<boolean>()
+    acknowledgements.set(job, ack.promise)
+    void (async () => {
+      try {
+        const sessionId = job.dsh.sessionId ?? await port.create(location)
+        if (!owned(job) || running.get(job) !== operation) return
+        operation.abort.signal.throwIfAborted()
+        job.dsh.sessionId = sessionId
+        save()
+        const prompt = `${task}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。结束时用中文简述结果和需要主人处理的事项。`
+        await port.submit(sessionId, requestId, prompt, operation.abort.signal)
+        operation.submitted = true
+        if (operation.stopping) port.stop(sessionId, { requestId })
+        if (!owned(job) || running.get(job) !== operation) return
+        if (job.dsh.phase === 'submitting') update(job, 'running', 'DSH 已接收，正在执行')
+        ack.resolve(!operation.stopping && await notify(job, `已交给 DSH，正在执行（${job.id}）。`))
+        await observe(job, operation)
+      } catch (cause) {
+        if (owned(job) && running.get(job) === operation) await finish(job, operation.stopping
+          ? { state: 'stopped', text: '已撤销本次提交。' } : { state: 'failed', text: briefError(cause) })
+      } finally {
+        ack.resolve(false)
+        if (acknowledgements.get(job) === ack.promise) acknowledgements.delete(job)
+        if (running.get(job) === operation) running.delete(job)
+      }
+    })().catch(() => error(`DSH 任务 ${job.id} 状态写入失败`))
+    return ok(job, { sentByDsh: true, phase: 'submitting' })
+  }
+
+  /** 接收 DSH 普通追问。涉及审阅或授权的宿主请求交回桌面端。 */
+  function onQuestion(request: DshQuestionRequest): Promise<DshAnswer[]> | undefined {
+    const job = store.jobs().find(item => owned(item) && item.dsh.sessionId === request.sessionId)
+    if (!job || !owned(job) || !running.has(job) || request.signal?.aborted) return
+    if (request.questions.some(question => question.intent !== undefined) || job.dsh.question) {
+      onApproval(request.sessionId, true)
+      return
+    }
+    const question = { callId: request.callId, questions: request.questions }
+    const deferred = defer<DshAnswer[]>()
+    const wait = { signal: request.signal, resolve: deferred.resolve, reject: deferred.reject }
+    foreground.set(job, wait)
+    job.dsh.question = question
+    update(job, 'question', '等待主人回答 DSH 的问题')
+    const abort = () => deferred.reject(request.signal?.reason)
+    request.signal?.addEventListener('abort', abort, { once: true })
+    void Promise.resolve(acknowledgements.get(job)).then(() => {
+      if (!owned(job) || job.dsh.question !== question) return false
+      return ask(job, question, renderQuestion(job, request.questions))
+    }).then(sent => {
+      if (!sent) deferred.reject(new Error('QQ 提问未送达'))
+    }, deferred.reject)
+    return deferred.promise.finally(() => {
+      request.signal?.removeEventListener('abort', abort)
+      if (foreground.get(job) === wait) foreground.delete(job)
+      const timedOut = question.callId && request.signal?.reason?.code === 'ASK_TIMED_OUT'
+      if (owned(job) && job.dsh.question === question && !timedOut) {
+        clearQuestion(job)
+        update(job, 'running', 'DSH 正在执行')
+      }
+    })
+  }
+
+  /** 只转发授权提示，不处理宿主的授权请求。 */
+  function onApproval(sessionId: string, waiting: boolean): void {
+    const job = store.jobs().find(item => owned(item) && item.dsh.sessionId === sessionId)
+    if (!job || !owned(job) || !running.has(job)) return
+    if (!waiting) {
+      if (job.dsh.phase === 'approval') update(job, 'running', '桌面端已处理确认，DSH 继续执行')
+      return
+    }
+    if (job.dsh.phase === 'approval') return
+    if (!job.dsh.question) update(job, 'approval', 'DSH 等待桌面端确认')
+    void Promise.resolve(acknowledgements.get(job)).then(() => {
+      if (running.has(job)) return notify(job, `DSH 任务 ${job.id} 需要在 DSH 桌面端确认，请打开对应会话处理。`)
+    })
+  }
+
+  const offQuestion = port.onQuestion(onQuestion)
+  const offApproval = port.onApproval(onApproval)
+
+  /** 二次确认时按回复引用或明确的任务号匹配。裸回复只在唯一待答时可用。 */
+  function matchesReply(job: DelegatedJob, messages: FeedRecord[]): boolean {
+    const id = job.dsh.question?.subscriptionId
+    const sub = id ? store.subscription(id) : null
+    if (sub?.status !== 'active' || sub.trigger.type !== 'reply') return false
+    const mid = sub.trigger.mid
+    const pending = store.subscriptions().filter(item => item.status === 'active' && item.trigger.type === 'reply' &&
+      item.scope.some(scope => scope.chatId === target(job).chatId))
+    return messages.some(message => {
+      if (message.at < Math.floor(sub.createdAt / 1000) * 1000) return false
+      if (message.replyTo) return message.replyTo === mid
+      const ids = message.text.toLowerCase().match(/\bjob-\d+\b/g) ?? []
+      return ids.length ? ids.every(value => value === job.id) : pending.length === 1 && !DSH_MENTION.test(message.text)
+    })
+  }
+
+  /** 用合法选项或主人原话回答原生 DSH 问题。 */
+  async function answer(job: DelegatedJob, value: unknown, messages: FeedRecord[]): Promise<ToolOutcome> {
+    const question = job.dsh.question
+    const sessionId = job.dsh.sessionId
+    if (!question?.questions.length || !sessionId || !matchesReply(job, messages)) return fail('请让主人引用 DSH 的问题或指定任务编号')
+    const answers = readAnswers(value, question.questions)
+    if (!answers) return fail('请转交每个问题对应的真实答案，选项用原标签')
+    const wait = foreground.get(job)
+    if (wait && !wait.signal?.aborted) {
+      clearQuestion(job, true)
+      update(job, 'running', '已回答 DSH 的问题，继续执行')
+      wait.resolve(answers)
+      return ok(job)
+    }
+    const callId = question.callId
+    if (!callId || !await port.answer(sessionId, callId, answers)) {
+      return fail('这道问题当前无法在 QQ 中提交，请在 DSH 桌面端查看')
+    }
+    if (!owned(job) || job.dsh.question !== question) return fail('任务已变更')
+    const operation: Running = { abort: new AbortController(), submitted: true, stopping: false }
+    running.set(job, operation)
+    clearQuestion(job, true)
+    job.dsh.turn = { callId }
+    update(job, 'running', '已回答 DSH 的问题，继续执行')
+    void observe(job, operation).catch(() => error(`DSH 任务 ${job.id} 状态写入失败`))
+    return ok(job)
+  }
+
+  /** 先撤销提交或请求中止，等宿主结果回报实际停止状态。 */
+  function stop(job: DelegatedJob): ToolOutcome {
+    const operation = running.get(job)
+    const { sessionId, turn } = job.dsh
+    if (operation?.submitted && sessionId && turn && !port.stop(sessionId, turn)) return fail('DSH 当前无法确认停止，可能本轮已经结束')
+    if (operation) {
+      operation.stopping = true
+      if (!operation.submitted) operation.abort.abort()
+      return ok(job, { stopping: true })
+    }
+    if (job.dsh.phase === 'approval' || job.dsh.phase === 'question' || job.dsh.phase === 'workspace' || job.dsh.phase === 'submitting') {
+      void finish(job, { state: 'stopped', text: '已停止等待，本次任务已关闭。' }).catch(() => error(`DSH 任务 ${job.id} 状态写入失败`))
+      return ok(job, { sentByDsh: true })
+    }
+    return ok(job, { phase: job.dsh.phase })
+  }
+
+  return {
+    /** 明确引用 DSH 提问时，回复交给该任务而非离线定时消歧。 */
+    quotesQuestion(message: FeedRecord): boolean {
+      if (!message.replyTo) return false
+      return store.jobs().filter(owned).some(job => {
+        const id = job.dsh.question?.subscriptionId
+        const sub = id ? store.subscription(id) : null
+        return sub?.status === 'active' && sub.trigger.type === 'reply' && sub.trigger.mid === message.replyTo
+      })
+    },
+
+    /** 仅调用方通过主人实时私聊检查之后才给模型提供此工具。 */
+    async execute(
+      args: Record<string, unknown>, currentJobId: string | null, messages: FeedRecord[],
+      alive: () => boolean, suspend: (jobId: string) => void,
+    ): Promise<ToolOutcome> {
+      if (!alive() || !messages.length) return fail('仅当前主人的实时私聊可调用 DSH')
+      if (args.action === 'list') return ok(null, { jobs: store.jobs().filter(owned).map(view) })
+      if (args.action !== 'status' && !port.available()) return fail('DSH 宿主会话服务不可用')
+      if (args.action === 'workspaces') return ok(null, { workspaces: port.workspaces() })
+      const id = asText(args.jobId) || (args.action === 'start' || args.action === 'continue' ? currentJobId : null)
+      let job = id ? store.job(id) : null
+      if (id && (!job || (job.dsh && !owned(job)))) return fail(`找不到当前账号可用的任务 ${id}`)
+      if (args.action === 'start') {
+        const waitingForWorkspace = owned(job) && job.dsh.phase === 'workspace' ? job : null
+        if (waitingForWorkspace && !matchesReply(waitingForWorkspace, messages)) return fail('请引用对应的工作区问题或指定任务编号')
+        if (owned(job) && !waitingForWorkspace && (job.dsh.sessionId || isWaiting(job.id) || running.has(job) || ACTIVE_PHASES.has(job.dsh.phase))) {
+          return fail('此任务已有 DSH 会话或正在运行，后续执行请用 continue')
+        }
+        const task = waitingForWorkspace ? waitingForWorkspace.dsh.pendingTask ?? waitingForWorkspace.description : asText(args.task)
+        if (!task) return fail('请提供明确的 DSH 任务内容')
+        const workspaces = port.workspaces()
+        const location = await resolveLocation(asText(args.workspace), workspaces, messages)
+        if (closed || !alive()) return fail('QQ 账号已变更')
+        job ??= store.createJob({ name: clip(asText(args.title) || task, 80), description: task })
+        job.dsh ??= { ownerUin: provider.ownerUin, botUin: provider.selfUin, phase: 'workspace' }
+        const delegated = job as DelegatedJob
+        if (!isWaiting(job.id)) suspend(job.id)
+        if (location) return launch(delegated, location, task)
+        clearQuestion(delegated)
+        const question = { questions: [] }
+        delegated.dsh.pendingTask = task
+        delegated.dsh.question = question
+        update(delegated, 'workspace', '等待主人指定 DSH 工作区')
+        const choices = workspaces.slice(0, 8).map(workspace => `・${workspace.title}（${workspace.path}）`).join('\n')
+        const sent = await ask(delegated, question, `DSH 任务 ${delegated.id} 要在哪个工作目录执行？请回复工作区名称或完整路径。${choices ? '\n' + choices : ''}`)
+        if (sent) return ok(delegated, { sentByDsh: true, phase: 'workspace' })
+        if (owned(delegated)) await finish(delegated, { state: 'failed', text: '工作目录尚未确定，QQ 提问没有发出。' })
+        return fail('工作目录尚未确定，QQ 提问没有发出')
+      }
+      if (!owned(job)) return fail('请先用 list 确定 DSH 任务编号')
+      switch (args.action) {
+        case 'status': return ok(job, { job: view(job) })
+        case 'stop': return stop(job)
+        case 'answer': return answer(job, args.answers, messages)
+        case 'continue': {
+          if (isWaiting(job.id) || running.has(job) || ACTIVE_PHASES.has(job.dsh.phase) || job.dsh.phase === 'workspace') {
+            return fail('任务正在执行、等待回复或处理结果，请先处理该轮')
+          }
+          const task = asText(args.task)
+          if (!job.dsh.sessionId || !job.dsh.location || !task) return fail('继续任务需要已有 DSH 会话和具体要求')
+          suspend(job.id)
+          return launch(job, job.dsh.location, task)
+        }
+        default: return fail('未知 DSH 操作')
+      }
+    },
+
+    /** 恢复时只检查原会话，已提交的请求不重发。 */
+    restore(): void {
+      for (const job of store.jobs().filter(owned)) {
+        if (running.has(job)) continue
+        if (job.dsh.notification) void deliverResult(job).catch(() => error(`DSH 任务 ${job.id} 通知记录写入失败`))
+        if (!ACTIVE_PHASES.has(job.dsh.phase)) continue
+        if (!job.dsh.sessionId || !job.dsh.turn) {
+          void finish(job, { state: 'interrupted', text: '上次提交没有完成，请在 QQ 重新明确委派。' })
+            .catch(() => error(`DSH 任务 ${job.id} 状态写入失败`))
+          continue
+        }
+        const operation = { abort: new AbortController(), submitted: true, stopping: false }
+        running.set(job, operation)
+        void observe(job, operation).catch(() => error(`DSH 任务 ${job.id} 状态写入失败`))
+      }
+    },
+
+    /** 账号变更或重置时隔离旧任务并尝试中止其宿主执行。 */
+    cancelAll(): void {
+      for (const [job, operation] of running) {
+        operation.stopping = true
+        operation.abort.abort()
+        if (job.dsh.sessionId && job.dsh.turn) {
+          try { port.stop(job.dsh.sessionId, job.dsh.turn) }
+          catch { error(`DSH 任务 ${job.id} 中止请求未送达`) }
+        }
+      }
+      for (const job of store.jobs()) {
+        if (!job.dsh) continue
+        delete job.dsh.notification
+        if (!ACTIVE_PHASES.has(job.dsh.phase) && job.dsh.phase !== 'workspace') continue
+        job.dsh.phase = 'stopped'
+        clearQuestion(job as DelegatedJob)
+      }
+      for (const wait of foreground.values()) wait.reject(new Error('QQ 任务已取消'))
+      running.clear()
+    },
+
+    /** 关闭桥接监听，保留磁盘上的会话关联供下次启动检查。 */
+    close(): void {
+      closed = true
+      offQuestion()
+      offApproval()
+      for (const wait of foreground.values()) wait.reject(new Error('QQ Agent 已关闭'))
+      for (const operation of running.values()) if (!operation.submitted) operation.abort.abort()
+      running.clear()
+    },
+  }
+}
+
+/** 明确目录优先，其次使用精确匹配的 DSH 工作区。 */
+async function resolveLocation(workspace: string, workspaces: ReturnType<DshSessionPort['workspaces']>, messages: FeedRecord[]): Promise<DshLocation | null> {
+  const selected = workspace ? workspaces.filter(item => [item.id, item.title, item.path].some(value => value === workspace)) : workspaces
+  const [first] = selected
+  const mentioned = (value: string) => messages.some(message => message.text.toLowerCase().includes(value.toLowerCase()))
+  if (first && selected.length === 1 && (!workspace || [first.id, first.title, first.path, basename(first.path)].some(mentioned))) {
+    return { cwd: first.path, workspaceId: first.id }
+  }
+  if (!workspace || !isAbsolute(workspace) || (process.platform === 'win32' && !/^(?:[a-z]:[\\/]|\\\\)/i.test(workspace))) return null
+  if (!mentioned(workspace)) return null
+  try {
+    const cwd = await realpath(workspace)
+    return (await stat(cwd)).isDirectory() ? { cwd } : null
+  } catch {
+    return null
+  }
+}
+
+/** 校验完整答案、去重并保留 DSH 定义的选项标签。 */
+function readAnswers(value: unknown, questions: DshQuestion[]): DshAnswer[] | null {
+  if (!Array.isArray(value) || value.length !== questions.length) return null
+  const result: DshAnswer[] = []
+  for (const question of questions) {
+    const candidates = value.filter(item => item?.id === question.id)
+    const answer = candidates[0] as Partial<DshAnswer> | undefined
+    if (candidates.length !== 1 || !Array.isArray(answer?.selected)) return null
+    const selected = [...new Set(answer.selected)]
+    if (selected.some(label => !question.options?.some(option => option.label === label))) return null
+    const custom = asText(answer.custom)
+    if (!question.multiSelect && selected.length + Number(Boolean(custom)) > 1) return null
+    result.push({ id: question.id, selected, ...(custom ? { custom } : {}) })
+  }
+  return result
+}
+
+/** 为 QQ 用户呈现原生问题和选项。 */
+function renderQuestion(job: DelegatedJob, questions: DshQuestion[]): string {
+  const items = questions.map((question, index) => {
+    const options = question.options?.map((option, number) => `  ${number + 1}. ${option.label}${option.description ? `（${option.description}）` : ''}`) ?? []
+    return [`${index + 1}. ${question.question}`, ...options].join('\n')
+  })
+  return `DSH 任务 ${job.id} 有问题需要你回答\n${items.join('\n')}\n可以直接回答，有多个待答任务时请引用本条消息或带上任务编号。`
+}
+
+/** 返回已绑定的主人私聊地址。 */
+function target(job: DelegatedJob) { return { kind: 'private' as const, chatId: `private:${job.dsh.ownerUin}` } }
+
+/** 给 QQ Agent 查看任务和待答问题。 */
+function view(job: DelegatedJob) {
+  const { phase, sessionId, location, result, question } = job.dsh
+  return { id: job.id, name: job.name, phase, sessionId, cwd: location?.cwd, result, questions: question?.questions, replySubscriptionId: question?.subscriptionId }
+}
+
+/** 读工具参数里的非空文本。 */
+function asText(value: unknown) { return typeof value === 'string' ? value.trim() : '' }
+
+/** 保留 QQ 通知中能读完的长度。 */
+function clip(text: string, length: number) { return text.length > length ? `${text.slice(0, length)}…` : text }
+
+/** 压缩宿主错误，完整堆栈留在 DSH。 */
+function briefError(cause: unknown) { return clip(cause instanceof Error ? cause.message : 'DSH 无法提交本轮任务。', 350) }
+
+/** 给宿主追问和通知顺序保留独立的结算句柄。 */
+function defer<T>() {
+  let resolve!: (value: T) => void
+  let reject!: (reason: unknown) => void
+  const promise = new Promise<T>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
+}
+
+/** 构造归属当前 Job 的工具结果。 */
+function ok(job: DelegatedJob | null, fields: Record<string, unknown> = {}): ToolOutcome {
+  return { jobId: job?.id ?? null, returns: { ok: true, jobId: job?.id, ...fields } }
+}
+
+/** 构造交给 QQ Agent 的工具错误。 */
+function fail(error: string): ToolOutcome { return { jobId: null, returns: { ok: false, error } } }

@@ -16,6 +16,7 @@ import { createMessageWindows } from './qq-agent-loop/index.js'
 import { dataDir } from './core/store.js'
 import { createLogger } from './core/logger.js'
 import { createControl } from './host/control.js'
+import { createDshSessions } from './host/dsh-sessions.js'
 import { registerRoutes } from './host/routes.js'
 import { createMockQQ, registerMockRoutes } from './mock-qq/index.js'
 import { createLiveChatProvider } from './onebot/chat-provider.js'
@@ -178,6 +179,7 @@ export function apply(ctx: HostContext): void {
             messageWindows: liveWindows,
             stateFile: dataDir('agent.json'),
             canRead: (chatId) => runtime.access.canRead(chatId),
+            dshSessions: createDshSessions(ctx),
           })
           liveAgent = loop
           if (accountChanged) loop.cancelForAccountChange()

@@ -38,6 +38,7 @@ export async function recoverAgent(options: RecoveryOptions): Promise<void> {
   }
   const due: PendingWake[] = []
   for (const entry of [...pending]) {
+    if (entry.dshCall && !entry.dshCall.returns) continue
     if (entry.started) {
       log('error', `上次执行被中断，结果待确认（${entry.wake.kind}）`)
     } else if (entry.wake.kind === 'scheduler') {

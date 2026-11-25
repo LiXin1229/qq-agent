@@ -8,16 +8,20 @@ import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
-import { TOOL_SCHEMAS, runTool } from './tools.js'
+import { TOOL_SCHEMAS, runTool, type ToolOutcome } from './tools.js'
+import { dshTool } from './dsh-jobs.js'
+import type { PendingWake } from './persistence.js'
 import type { AgentEventKind, WakeCause } from './types.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
   resume?: { messages: AgentMessage[]; jobId: string | null }
-  beforeTools?: () => void
+  beforeEffects?: () => void
   afterTools?: (messages: AgentMessage[], jobId: string | null) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
+  dshTool?: (args: Record<string, unknown>, jobId: string | null, suspend: (jobId: string) => void) => Promise<ToolOutcome>
+  suspendDsh?: (messages: AgentMessage[], call: NonNullable<PendingWake['dshCall']>) => void
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
@@ -47,10 +51,11 @@ const DEFAULT_MAX_ROUNDS = 6
 export async function runWake(options: LoopOptions, wake: WakeCause): Promise<boolean> {
   const { provider, store, now, log } = options
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
-  const system = buildSystemPrompt()
+  const system = buildSystemPrompt(Boolean(options.dshTool))
+  const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : [])]
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = options.resume?.messages.slice() ?? [
-    { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now() }) }] },
+    { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
   ]
   /** 当前归属任务：工具没指定 jobId 时用它记账。 */
   let jobId = options.resume ? options.resume.jobId : initialJobId(store, wake)
@@ -64,7 +69,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     /** 本轮模型回复。 */
     let reply
     try {
-      reply = await options.llm().chat({ system, messages, tools: options.chooseRange ? [...TOOL_SCHEMAS, rangeTool] : TOOL_SCHEMAS })
+      reply = await options.llm().chat({ system, messages, tools })
     } catch (error) {
       log('error', `模型请求失败：${messageOf(error)}`)
       return false
@@ -75,7 +80,10 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     if (reply.toolCalls.length === 0) {
       const text = reply.text.trim()
       // 本次唤醒已经通过 ask / sendMessage 给主人发过同样内容时，不再重复发送
-      if (text !== '' && !(wake.kind === 'master' && sentToOwner)) await handleFinalText(text, wake, provider)
+      if (text !== '' && wake.kind === 'master' && !sentToOwner) {
+        options.beforeEffects?.()
+        await provider.sendMessage({ kind: 'private', chatId: `private:${provider.ownerUin}` }, text)
+      }
       log('stop', '没有更多工具调用，本轮结束')
       return true
     }
@@ -90,44 +98,55 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     messages.push({ role: 'assistant', content: blocks })
 
     // 逐个执行工具
-    options.beforeTools?.()
-    for (const call of reply.toolCalls) {
+    options.beforeEffects?.()
+    for (const [index, call] of reply.toolCalls.entries()) {
       if (!options.alive()) return false
       /** 工具返回。 */
       let returns: Record<string, unknown>
       /** 工具归属的任务。 */
       let owner: string | null = null
+      let suspended = false
       try {
-        const outcome = call.name === rangeTool.name && options.chooseRange
-          ? { returns: options.chooseRange(call.args), jobId: null }
-          : await runTool(call.name, call.args, {
-          provider,
-          store,
-          now,
-          jobId,
-          // 定时唤醒没有来源会话，默认目标回落到主人私聊（提醒类动作最常用）
-          chatId: wake.kind === 'scheduler' ? `private:${provider.ownerUin}` : wake.rec.chatId,
-        })
+        let outcome: ToolOutcome
+        if (call.name === dshTool.name && options.dshTool) {
+          outcome = await options.dshTool(call.args, jobId, owner => {
+            options.suspendDsh?.(messages.slice(), {
+              jobId: owner, callId: call.id, params: call.args,
+              deferredCallIds: reply.toolCalls.slice(index + 1).map(call => call.id),
+            })
+            suspended = true
+          })
+        } else if (call.name === rangeTool.name && options.chooseRange) {
+          outcome = { returns: options.chooseRange(call.args), jobId: null }
+        } else {
+          outcome = await runTool(call.name, call.args, {
+            provider, store, now, jobId, dshOwner: Boolean(options.dshTool),
+            // 定时唤醒没有来源会话，默认目标回落到主人私聊。
+            chatId: wake.kind === 'scheduler' ? `private:${provider.ownerUin}` : wake.rec.chatId,
+          })
+        }
         returns = outcome.returns
         owner = outcome.jobId
       } catch (error) {
         returns = { ok: false, error: messageOf(error) }
       }
 
-      if (owner) {
+      if (suspended) {
+        log('stop', '当前执行已挂起，等待 DSH 返回结果')
+        return true
+      }
+
+      if (owner && call.name !== dshTool.name) {
         jobId = owner
         store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
       }
       if (!options.alive()) return false
       options.checkpoint?.()
-      log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${summarize(call.args, returns)}`)
+      const description = call.name === dshTool.name ? `${String(call.args.action)} ${owner ?? ''}` : summarize(call.args, returns)
+      log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
-      if (returns.ok !== false && sendsToOwner(call.name, call.args, provider)) sentToOwner = true
-      messages.push({
-        role: 'tool',
-        toolCallId: call.id,
-        content: [{ type: 'text', text: JSON.stringify(returns) }],
-      })
+      if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
+      messages.push(toolMessage(call.id, returns))
     }
     options.afterTools?.(messages.slice(), jobId)
   }
@@ -136,17 +155,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   return false
 }
 
-/**
- * 处理模型最后一轮的文字：主人私聊里直接回给主人，其他场景不擅自发言。
- * @param text 模型输出的文字。
- * @param wake 唤醒来源。
- * @param provider QQ 抽象（发消息用）。
- * @returns 无。
- */
-async function handleFinalText(text: string, wake: WakeCause, provider: ChatProvider): Promise<void> {
-  // 本轮没有后续工具时，只有主人私聊的纯文字才当作回复发出去
-  if (wake.kind !== 'master') return
-  await provider.sendMessage({ kind: 'private', chatId: `private:${provider.ownerUin}` }, text)
+export function toolMessage(id: string, returns: Record<string, unknown>): AgentMessage {
+  return { role: 'tool', toolCallId: id, content: [{ type: 'text', text: JSON.stringify(returns) }] }
 }
 
 /**
