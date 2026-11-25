@@ -68,6 +68,48 @@ function scriptedLlm(script) {
   }
 }
 
+test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1700000000000
+  const store = createStore(now)
+  const job = store.createJob({ name: '天气汇总' })
+  const sent = []
+  const logs = []
+  const target = { kind: 'private', chatId: 'private:100' }
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    async sendMessage(address, text) {
+      sent.push({ address, text })
+      return { ok: true, mid: 'ok' }
+    },
+  }
+  const llm = scriptedLlm([
+    { text: '', toolCalls: [call('dshSession', { action: 'start', jobId: job.id })] },
+    { text: '', toolCalls: [call('dshSession', { action: 'list' })] },
+  ])
+  const options = { provider, store, now, maxRounds: 2, llm: () => llm.client, alive: () => true,
+    log: (kind, message) => logs.push({ kind, message }),
+    async dshTool({ action }) {
+      const returns = action === 'start'
+        ? { ok: false, error: '请引用对应的工作区问题或指定任务编号 token=secret-value' }
+        : { ok: true, jobs: [] }
+      return { returns, jobId: null }
+    },
+  }
+  const owner = { ...target, src: 'live', at: now(), nick: '主人', uid: '100', mid: '1', segs: ['text'], recalled: false,
+    text: '默认工作区' }
+  assert.equal(await runWake(options, { kind: 'master', rec: owner, subscriptionIds: [] }), false)
+  assert.equal(llm.remaining(), 0)
+  assert.deepEqual(sent, [{ address: target,
+    text: '这次处理已达到 2 轮上限，后续步骤已暂停。\n关联任务 job-1。\n最近一次工具失败：请引用对应的工作区问题或指定任务编号 token=***' }])
+  assert.ok(logs.some(({ kind, message }) => kind === 'tool' &&
+    message.includes('dshSession 失败：start job-1 请引用对应的工作区问题或指定任务编号 token=***')))
+
+  const backgroundLlm = scriptedLlm([{ text: '', toolCalls: [call('queryJobs', {})] }])
+  assert.equal(await runWake({ ...options, maxRounds: 1, llm: () => backgroundLlm.client },
+    { kind: 'scheduler', schedulerId: 'sch-1', triggerAction: '后台检查', jobId: job.id }), false)
+  assert.equal(sent.length, 1)
+})
+
 test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里新消息通知主人', async () => {
   const { createMockQQ } = await loadModule('mock-qq/index')
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')

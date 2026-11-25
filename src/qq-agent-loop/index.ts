@@ -236,6 +236,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           && latestOwnerRecord.at >= Math.floor(request.askedAt / 1000) * 1000
         if (!dshCall && liveOwnerMessage && !entry.offline && !wake.rec.recalled &&
             wake.rec.chatId === ownerChatId()) {
+          if (fromIncomingMessage && !wake.followups?.length && await dsh?.acceptWorkspaceReply(wake.rec)) {
+            completed = true
+            return
+          }
+          if (gen !== generation) return
           const messages = [wake, ...(wake.followups ?? [])]
           const otherPromptPending = ownerReply || messages.some(message =>
             message.subscriptionIds.some(id => store.subscription(id)?.trigger.type === 'reply'))

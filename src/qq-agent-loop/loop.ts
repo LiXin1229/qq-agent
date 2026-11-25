@@ -5,6 +5,7 @@
 // 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
 
 import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
+import { redact } from '../core/redact.js'
 import { currentImageMessage, prepareImageResults, type ImageInput } from './image-results.js'
 import { imageReference, type ImageReference, type TaskFiles } from './task-files.js'
 import type { ChatProvider } from './ports.js'
@@ -51,17 +52,18 @@ const DEFAULT_MAX_ROUNDS = 6
  * 跑一次唤醒：多轮模型 + 工具，直到模型不再调用工具。
  * @param options 见 LoopOptions。
  * @param wake 唤醒来源。
- * @returns 循环结束时 resolve；模型或工具异常只记录日志，不抛出。
+ * @returns 循环结束时 resolve；达到轮数上限时向主人私聊反馈。
  */
 export async function runWake(options: LoopOptions, wake: WakeCause): Promise<boolean> {
   const { provider, store, now, log, files } = options
   const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
   const ownerUin = provider.ownerUin
   const selfUin = provider.selfUin
-  const canQueryImages = () => Boolean(provider.readImages && ownerUin &&
+  const isCurrentOwnerWake = () => Boolean(ownerUin &&
     provider.ownerUin === ownerUin && provider.selfUin === selfUin &&
     wake.kind === 'master' && wake.rec.src === 'live' && !wake.rec.recalled &&
     wake.rec.chatId === `private:${ownerUin}` && wake.rec.uid === ownerUin)
+  const canQueryImages = () => Boolean(provider.readImages && isCurrentOwnerWake())
   const system = buildSystemPrompt(Boolean(options.dshTool), canQueryImages())
   const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
     ...(canQueryImages() ? [readMessageImagesTool] : [])]
@@ -73,6 +75,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   let jobId = options.resume ? options.resume.jobId : initialJobId(store, wake)
   /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
   let sentToOwner = false
+  let lastFailure: { detail: string; jobId: string | null } | undefined
   let imageContext: Parameters<LlmClient['chat']>[0]['imageContext']
   let imageContextCurrent = options.alive
   let imageReadFailed = false
@@ -248,8 +251,15 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       }
       if (!options.alive()) return false
       options.checkpoint?.()
-      const description = call.name === dshTool.name ? `${String(call.args.action)} ${owner ?? ''}` : summarize(call.args, returns)
-      log('tool', `${call.name}${returns.ok === false ? ' 失败' : ''}：${description}`)
+      const failed = returns.ok === false
+      const failureDetail = failed && typeof returns.error === 'string'
+        ? redact(returns.error).replace(/\s+/g, ' ').trim().slice(0, 200) : ''
+      const requestedJob = call.name === dshTool.name && typeof call.args.jobId === 'string' ? store.job(call.args.jobId) : null
+      if (failureDetail) lastFailure = { detail: failureDetail, jobId: requestedJob?.id ?? jobId }
+      const description = call.name === dshTool.name
+        ? [String(call.args.action), owner ?? (failed ? requestedJob?.id ?? jobId : null), failureDetail].filter(Boolean).join(' ')
+        : summarize(call.args, returns)
+      log('tool', `${call.name}${failed ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
       messages.push(toolMessage(call.id, returns))
@@ -258,6 +268,19 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   }
 
   log('stop', `达到最大轮数 ${maxRounds}，停止`)
+  if (options.alive() && isCurrentOwnerWake()) {
+    const relatedJob = lastFailure?.jobId ?? jobId
+    const lines = [`这次处理已达到 ${maxRounds} 轮上限，后续步骤已暂停。`]
+    if (relatedJob) lines.push(`关联任务 ${relatedJob}。`)
+    if (lastFailure) lines.push(`最近一次工具失败：${lastFailure.detail}`)
+    try {
+      options.beforeEffects?.()
+      const result = await provider.sendMessage({ kind: 'private', chatId: `private:${ownerUin}` }, lines.join('\n'))
+      if (!result.ok) log('error', '轮数上限提示未送达主人私聊')
+    } catch {
+      log('error', '轮数上限提示未送达主人私聊')
+    }
+  }
   return false
 }
 

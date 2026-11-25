@@ -145,7 +145,7 @@ test('DSH 工作区消歧和普通追问复用 QQ 回复订阅，授权只通知
   assert.match(f.sent.at(-1).text, /哪个工作目录/)
   assert.equal(f.submitted.length, 0)
   const workspaceQuestion = f.sent.at(-1).mid
-  await f.message('QQ Agent', { action: 'start', jobId: 'job-1', workspace: 'QQ Agent' }, { replyTo: workspaceQuestion })
+  await f.message('QQ Agent', undefined, { replyTo: workspaceQuestion })
   assert.equal(f.submitted.length, 1)
   assert.equal(f.agent.snapshot().subscriptions[0].status, 'ended')
   const answers = f.question({ sessionId: 'dsh-1', questions: [{ id: 'scope', question: '看哪份文档？' }] })
@@ -183,6 +183,49 @@ test('DSH 工作区消歧和普通追问复用 QQ 回复订阅，授权只通知
   assert.ok(f.sent.some(message => message.text === '开发指南已核对。'))
   assert.ok(f.requests.some(messages => messages.some(message => message.role === 'tool' &&
     message.content[0].text.includes('已查看开发指南'))))
+})
+
+test('默认工作区回复续接原任务，普通待答订阅不参与工作区消歧', async t => {
+  const f = fixture({ workspaces: [
+    { id: 'w1', title: 'QQ Agent', path: process.cwd() }, { id: 'w2', title: 'default-workspace', path: tmpdir() },
+  ] })
+  t.after(() => f.agent.close())
+  f.calls(
+    { id: 'new', name: 'job', args: { name: '另一件事' } },
+    { id: 'ask', name: 'ask', args: { jobId: 'job-1', target: { kind: 'private', chatId: 'private:100' }, text: '另一件事还要继续吗？' } },
+  )
+  await f.message('另一件事需要确认')
+  await f.message('汇总天气并生成 md', { action: 'start', task: '汇总原来的天气任务并生成 md' })
+  const promptCount = f.requests.length
+  await f.message('默认工作区')
+  assert.equal(f.submitted.length, 1)
+  assert.match(f.submitted[0].text, /汇总原来的天气任务/)
+  assert.equal(f.requests.length, promptCount)
+  const jobs = f.agent.snapshot().jobs
+  assert.equal(jobs.length, 2)
+  assert.equal(jobs[1].dsh.location.workspaceId, 'w2')
+  assert.deepEqual(f.agent.snapshot().subscriptions.map(sub => sub.status), ['active', 'ended'])
+})
+
+test('多个任务等待选目录时只追问，重述同一任务时可补默认工作区', async t => {
+  const f = fixture({ workspaces: [
+    { id: 'w1', title: 'QQ Agent', path: process.cwd() }, { id: 'w2', title: 'default-workspace', path: tmpdir() },
+  ] })
+  t.after(() => f.agent.close())
+  await f.message('做天气汇总', { action: 'start', task: '天气汇总' })
+  await f.message('做项目报告', { action: 'start', task: '项目报告' })
+  await f.message('默认工作区')
+  assert.match(f.sent.at(-1).text, /job-1.*job-2/)
+  assert.equal(f.submitted.length, 0)
+  await f.message('汇总一下最近的天气情况，写一个md文档给我，默认工作区',
+    { action: 'start', jobId: 'job-1', workspace: 'default-workspace' })
+  assert.match(f.submitted[0].text, /天气汇总/)
+  assert.equal(f.agent.snapshot().jobs[1].dsh.phase, 'workspace')
+  await f.message('job-2 用默认工作区')
+  assert.match(f.submitted[1].text, /项目报告/)
+  assert.equal(f.agent.snapshot().jobs.length, 2)
+  await f.message('请在默认工作区创建独立的文档', { action: 'start', task: '另一个文档' })
+  assert.match(f.submitted[2].text, /另一个文档/)
 })
 
 test('重启后用原请求等 DSH 结果，失败也返回原工具调用', async t => {

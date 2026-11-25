@@ -350,6 +350,31 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
   const offQuestion = port.onQuestion(onQuestion)
   const offApproval = port.onApproval(onApproval)
 
+  /** 活跃的工作区提问单独参与消歧。 */
+  function workspaceQuestions() {
+    return store.jobs().flatMap(job => {
+      if (!owned(job) || job.dsh.phase !== 'workspace' || !job.dsh.question?.subscriptionId) return []
+      const sub = store.subscription(job.dsh.question.subscriptionId)
+      return sub?.status === 'active' && sub.trigger.type === 'reply' ? [{ job, sub, mid: sub.trigger.mid }] : []
+    })
+  }
+
+  /** 简短的工作区回复可直接继续原任务，无需模型重新提交。 */
+  function workspaceReply(message: FeedRecord) {
+    const questions = workspaceQuestions()
+    if (!questions.length) return null
+    const text = message.text.trim()
+    const id = /^\s*(job-\d+)\s*(?:[:：]\s*)?/i.exec(text)
+    const choice = workspaceChoice(text.slice(id?.[0].length ?? 0))
+    const workspaces = port.workspaces()
+    const matches = workspaces.filter(item => workspaceNames(item).some(name => name.toLowerCase() === choice))
+    if (!choice || matches.length !== 1) return null
+    const candidates = questions.filter(({ job, sub, mid }) =>
+      message.at >= Math.floor(sub.createdAt / 1000) * 1000 &&
+      (!message.replyTo || message.replyTo === mid) && (!id || id[1]!.toLowerCase() === job.id))
+    return candidates.length ? { candidates, workspace: matches[0]! } : null
+  }
+
   /** 二次确认时按回复引用或明确的任务号匹配。裸回复只在唯一待答时可用。 */
   function matchesReply(job: DelegatedJob, messages: FeedRecord[]): boolean {
     const id = job.dsh.question?.subscriptionId
@@ -412,6 +437,24 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
   }
 
   return {
+    /** 处理明确的目录回复，保留原任务的挂起上下文与结果回传。 */
+    async acceptWorkspaceReply(message: FeedRecord): Promise<boolean> {
+      if (!port.available()) return false
+      const reply = workspaceReply(message)
+      if (!reply) return false
+      if (reply.candidates.length > 1) {
+        const choices = reply.candidates.map(({ job }) => `${job.id}「${job.name}」`).join('、')
+        await provider.sendMessage({ kind: 'private', chatId: message.chatId },
+          `有多个 DSH 任务在等工作区：${choices}。请引用对应提问，或回复「任务编号 用 ${reply.workspace.title}」。`)
+        return true
+      }
+      const { job } = reply.candidates[0]!
+      const task = job.dsh.pendingTask ?? job.description
+      if (!task) return false
+      launch(job, { cwd: reply.workspace.path, workspaceId: reply.workspace.id }, task, Boolean(job.dsh.wordDelivery))
+      return true
+    },
+
     /** 明确引用 DSH 提问时，回复交给该任务而非离线定时消歧。 */
     quotesQuestion(message: FeedRecord): boolean {
       if (!message.replyTo) return false
@@ -437,7 +480,6 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
       if (id && (!job || (job.dsh && !owned(job)))) return fail(`找不到当前账号可用的任务 ${id}`)
       if (args.action === 'start') {
         const waitingForWorkspace = owned(job) && job.dsh.phase === 'workspace' ? job : null
-        if (waitingForWorkspace && !matchesReply(waitingForWorkspace, messages)) return fail('请引用对应的工作区问题或指定任务编号')
         if (owned(job) && !waitingForWorkspace && (job.dsh.sessionId || isWaiting(job.id) || running.has(job) || ACTIVE_PHASES.has(job.dsh.phase))) {
           return fail('此任务已有 DSH 会话或正在运行，后续执行请用 continue')
         }
@@ -450,6 +492,19 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
         const workspaces = useTaskDir ? [] : port.workspaces()
         let location = useTaskDir ? null : await resolveLocation(workspace, workspaces, messages)
         if (closed || !alive()) return fail('QQ 账号已变更')
+        if (waitingForWorkspace) {
+          const question = workspaceQuestions().find(item => item.job === waitingForWorkspace)
+          const selected = workspaces.find(item => item.id === location?.workspaceId)
+          // 完整请求由模型关联原任务。核对末尾的独立目录选项，避免把裸回复或主题中的同名词当作确认。
+          const restated = question && selected && messages.some(message => {
+            if (message.replyTo || /\bjob-\d+\b/i.test(message.text) || message.at < Math.floor(question.sub.createdAt / 1000) * 1000) return false
+            const separator = Math.max(message.text.lastIndexOf('，'), message.text.lastIndexOf(','), message.text.lastIndexOf('\n'))
+            if (separator <= 0 || !message.text.slice(0, separator).trim()) return false
+            const choice = workspaceChoice(message.text.slice(separator + 1))
+            return workspaceNames(selected).some(name => name.toLowerCase() === choice)
+          })
+          if (!matchesReply(waitingForWorkspace, messages) && !restated) return fail('请引用对应的工作区问题或指定任务编号')
+        }
         job ??= store.createJob({ name: clip(asText(args.title) || task, 80), description: task })
         if (useTaskDir && files) location = { cwd: files.workspace(job) }
         job.dsh ??= { ownerUin: provider.ownerUin, botUin: provider.selfUin, phase: 'workspace' }
@@ -464,7 +519,7 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
         delegated.dsh.question = question
         update(delegated, 'workspace', '等待主人指定 DSH 工作区')
         const choices = workspaces.slice(0, 8).map(workspace => `・${workspace.title}（${workspace.path}）`).join('\n')
-        const sent = await ask(delegated, question, `DSH 任务 ${delegated.id} 要在哪个工作目录执行？请回复工作区名称或完整路径。${choices ? '\n' + choices : ''}`)
+        const sent = await ask(delegated, question, `DSH 任务 ${delegated.id} 要在哪个工作目录执行？可以引用本消息回复，或发送「${delegated.id} 用 工作区名称或完整路径」。${choices ? '\n' + choices : ''}`)
         if (sent) return ok(delegated, { sentByDsh: true, phase: 'workspace' })
         if (owned(delegated)) await finish(delegated, { state: 'failed', text: '工作目录尚未确定，QQ 提问没有发出。' })
         return fail('工作目录尚未确定，QQ 提问没有发出')
@@ -477,7 +532,8 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
         case 'stop': return stop(job)
         case 'answer': return answer(job, args.answers, messages)
         case 'continue': {
-          if (isWaiting(job.id) || running.has(job) || ACTIVE_PHASES.has(job.dsh.phase) || job.dsh.phase === 'workspace') {
+          if (job.dsh.phase === 'workspace') return fail(`${job.id} 还在等工作区，请用 start 补充目录。`)
+          if (isWaiting(job.id) || running.has(job) || ACTIVE_PHASES.has(job.dsh.phase)) {
             return fail('任务正在执行、等待回复或处理结果，请先处理该轮')
           }
           const task = asText(args.task)
@@ -543,11 +599,16 @@ export function createDshJobs({ port, provider, store, now, save, files, error, 
 
 /** 明确目录优先，其次使用精确匹配的 DSH 工作区。 */
 async function resolveLocation(workspace: string, workspaces: ReturnType<DshSessionPort['workspaces']>, messages: FeedRecord[]): Promise<DshLocation | null> {
-  const selected = workspace ? workspaces.filter(item => [item.id, item.title, item.path].some(value => value === workspace)) : workspaces
+  const selected = workspace ? workspaces.filter(item => workspaceNames(item).some(value => value.toLowerCase() === workspace.toLowerCase()))
+    : workspaces.filter(item => messages.some(message => mentionsWorkspace(item, message.text)))
   const [first] = selected
   const mentioned = (value: string) => messages.some(message => message.text.toLowerCase().includes(value.toLowerCase()))
-  if (first && selected.length === 1 && (!workspace || [first.id, first.title, first.path, basename(first.path)].some(mentioned))) {
+  if (first && selected.length === 1 && messages.some(message => mentionsWorkspace(first, message.text))) {
     return { cwd: first.path, workspaceId: first.id }
+  }
+  if (!workspace && !selected.length && workspaces.length === 1) {
+    const [only] = workspaces
+    if (only) return { cwd: only.path, workspaceId: only.id }
   }
   if (!workspace || !isAbsolute(workspace) || (process.platform === 'win32' && !/^(?:[a-z]:[\\/]|\\\\)/i.test(workspace))) return null
   if (!mentioned(workspace)) return null
@@ -557,6 +618,26 @@ async function resolveLocation(workspace: string, workspaces: ReturnType<DshSess
   } catch {
     return null
   }
+}
+
+/** 已注册目录的稳定名称，以及默认目录的中文叫法。 */
+function workspaceNames(item: ReturnType<DshSessionPort['workspaces']>[number]): string[] {
+  const names = [item.id, item.title, item.path, basename(item.path)].filter(Boolean)
+  return names.some(name => name.toLowerCase() === 'default-workspace') ? [...names, '默认工作区'] : names
+}
+
+/** 取出回复里的目录名称，允许常见的选择用语和句末标点。 */
+function workspaceChoice(text: string): string {
+  return text.trim().replace(/^(?:就用|使用|用|选)\s*/, '').replace(/[。！!]+$/, '').trim().toLowerCase()
+}
+
+function mentionsWorkspace(item: ReturnType<DshSessionPort['workspaces']>[number], text: string): boolean {
+  const normalized = text.toLowerCase()
+  return workspaceNames(item).some(name => {
+    const needle = name.toLowerCase()
+    if (!/^[\w-]+$/.test(needle)) return normalized.includes(needle)
+    return normalized.split(/[^\w-]+/).includes(needle)
+  })
 }
 
 /** 校验完整答案、去重并保留 DSH 定义的选项标签。 */
