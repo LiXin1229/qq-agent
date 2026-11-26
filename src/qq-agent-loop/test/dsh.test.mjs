@@ -38,6 +38,7 @@ function fixture(options = {}) {
   const provider = {
     ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
     sendOwnerFile: options.sendOwnerFile,
+    ...options.fileProvider,
     async sendMessage(target, text) {
       const mid = `sent-${sent.length + 1}`
       sent.push({ target, text, mid })
@@ -140,6 +141,103 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   assert.equal(f.agent.snapshot().jobs[0].state, 'done')
   assert.equal(f.sent.at(-1).text, '项目测试和类型检查均通过。')
   assert.equal(f.sent.filter(message => message.text.includes('通过')).length, 1)
+})
+
+test('DSH 读取群文件原件，续跑复用任务存储并重新核对权限', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-input-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const account = { botQQ: '200', userQQ: '100' }
+  const chatId = 'group:3001'
+  const name = '课程设计报告模板.docx'
+  const at = 1795676000000
+  const direct = { chatId, mid: '-55', kind: 'group', uid: '301', at, recalled: false, segs: ['file'] }
+  const historical = { ...direct, mid: '-56', at: at - 300000 }
+  const bytes = Buffer.from('word-document-bytes')
+  let canRead = true
+  let downloads = 0
+  const ok = data => Response.json({ status: 'ok', retcode: 0, data })
+  const endpoint = 'https://gateway.test'
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    const target = new URL(url)
+    if (target.hostname === 'download.ftn.qq.com') {
+      downloads += 1
+      return new Response(bytes)
+    }
+    const params = JSON.parse(request.body)
+    switch (target.pathname) {
+      case '/get_login_info': return ok({ user_id: 200 })
+      case '/get_msg':
+        if (params.message_id === -56) return Response.json({ retcode: 100 })
+        assert.equal(params.message_id, -55)
+        return ok({ message_type: 'group', message_id: -55, group_id: 3001, sender: { user_id: 301 },
+          message: [{ type: 'file', data: { file_name: name, file_id: '/original', busid: 102, file_size: bytes.length } }] })
+      case '/get_group_root_files': return ok({ files: [], folders: [{ folder_id: '/templates' }] })
+      case '/get_group_files_by_folder':
+        assert.equal(params.folder_id, '/templates')
+        return ok({ folders: [], files: [{ file_id: '/old', file_name: name, uploader: 301,
+          upload_time: historical.at / 1000, busid: 102, file_size: bytes.length }] })
+      case '/get_group_file_url':
+        assert.deepEqual(params, { group_id: 3001, file_id: downloads === 0 ? '/original' : '/old', busid: 102 })
+        return ok({ url: 'https://download.ftn.qq.com/input' })
+      default: assert.fail(`意外请求 ${target.pathname}`)
+    }
+  })
+  const { provider } = createLiveChatProvider({
+    account: () => account, active: () => true, endpoint: () => ({ httpUrl: endpoint }),
+    runtime: {
+      access: { canRead: target => target === chatId && canRead },
+      feed: { read: (target, opts = {}) => target === chatId ? [direct, historical].filter(record =>
+        (!opts.mids || opts.mids.has(record.mid)) && (opts.fromAt == null || opts.fromAt === record.at)) : [] },
+    },
+  })
+  const f = fixture({ file: join(dir, 'agent.json'), workspaces: [{ id: 'default', title: 'default-workspace', path: cwd }],
+    fileProvider: { readMessages: provider.readMessages, readGroupFile: provider.readGroupFile } })
+  t.after(() => f.agent.close())
+  const submit = (action, mid) => f.message('用 DSH 读取群文件', {
+    action, ...(action === 'continue' ? { jobId: 'job-1' } : {}), task: '读取报告模板', sourceFile: { chatId, mid, name },
+  })
+  async function waitFor(check) {
+    for (let attempt = 0; attempt < 200 && !check(); attempt += 1) await setTimeout(5)
+    assert.ok(check())
+  }
+  await submit('start', direct.mid)
+  await waitFor(() => f.runs.length === 1)
+  const [job] = f.agent.snapshot().jobs
+  const [input] = job.dsh.inputFiles
+  assert.equal(input.mid, direct.mid)
+  const original = join(dir, 'jobs', job.storageId, input.id)
+  assert.deepEqual(readFileSync(original), bytes)
+  const staged = join(cwd, 'qq-inputs', job.storageId, input.id.slice('inputs/'.length))
+  assert.deepEqual(readFileSync(staged), bytes)
+  assert.ok(f.submitted[0].text.includes(`qq-inputs/${job.storageId}/${input.id.slice('inputs/'.length)}`))
+  writeFileSync(staged, 'DSH 工作区中的副本被修改')
+  f.runs[0].resolve({ state: 'done', text: '已读取' })
+  await setImmediate()
+  await f.agent.idle()
+
+  await submit('continue', direct.mid)
+  await waitFor(() => f.runs.length === 2)
+  assert.equal(downloads, 1)
+  assert.deepEqual(readFileSync(staged), bytes)
+  f.runs[1].resolve({ state: 'done', text: '已重新读取' })
+  await setImmediate()
+  await f.agent.idle()
+
+  await submit('continue', historical.mid)
+  await waitFor(() => f.runs.length === 3)
+  assert.equal(downloads, 2)
+  f.runs[2].resolve({ state: 'done', text: '已读取群目录中的原件' })
+  await setImmediate()
+  await f.agent.idle()
+
+  canRead = false
+  await submit('continue', direct.mid)
+  await waitFor(() => f.agent.snapshot().jobs[0].dsh.phase === 'failed')
+  assert.match(f.agent.snapshot().jobs[0].dsh.result, /找不到唯一可读的群文件消息/)
+  assert.equal(f.submitted.length, 3)
+  assert.equal(downloads, 2)
 })
 
 test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {

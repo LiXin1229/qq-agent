@@ -28,6 +28,12 @@ export interface OwnerFile {
   name: string
 }
 
+export interface GroupFileSource {
+  chatId: string
+  mid: string
+  name: string
+}
+
 /** 一个会话（群或私聊）的归一化描述，queryContacts 工具的返回单元。 */
 export interface Contact {
   /** 会话类型。 */
@@ -68,4 +74,6 @@ export interface ChatProvider {
   readMessages(chatId: string, limit?: number, filters?: { fromAt?: number; toAt?: number; mids?: ReadonlySet<string> }): FeedRecord[]
   /** 按消息段顺序取图，失败的段保留空位。 */
   readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery' | 'subscription'): Promise<(MessageImage | null)[]>
+  /** 重新核对会话和来源消息后，从网关下载群文件。 */
+  readGroupFile?(record: FeedRecord, name: string, signal: AbortSignal): Promise<Uint8Array>
 }

@@ -8,6 +8,7 @@
 
 import type { FeedRecord } from '../qq-msg-store/index.js'
 import type { DshLocation, DshQuestion, DshTurn } from './dsh-port.js'
+import type { GroupFileSource } from './ports.js'
 
 /** 任务状态：缺信息 / 推进中 / 完成 / 停下。 */
 export type JobState = 'needs_info' | 'running' | 'done' | 'stopped'
@@ -59,10 +60,17 @@ export interface DshJob {
   result?: string
   /** 已归档的交付物路径，相对于本地任务目录。 */
   artifacts?: string[]
+  inputFiles?: TaskInputFile[]
   /** 自动回传只处理当前 DSH 轮次明确交付的 Word。 */
   wordDelivery?: WordDelivery
   notification?: string
   question?: { callId?: string; questions: DshQuestion[]; subscriptionId?: string }
+}
+
+export interface TaskInputFile extends GroupFileSource {
+  id: string
+  at: number
+  uid: string
 }
 
 export interface WordDelivery {

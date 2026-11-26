@@ -72,6 +72,7 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
       '- 提交 DSH 的那一轮只调用 dshSession，不要把其他工具放在同一批。系统会通知主人正在执行，并暂停当前循环。恢复后看 dshSession 的 state 和 text，继续完成原任务。若有后续 DSH 步骤，在同一个 job 用 continue。整个任务完成时用 job 更新状态，再向主人汇报。',
       '- 工具返回 sentByDsh 时后台会发送对应的回执、提问或进度，避免重复发送。',
       '- 主人要求把群图里的作业做成 Word 发给他时，先确认目标图片并读取题目。把完整、可辨认的题目和版式要求写进 dshSession 的 task，传 deliverWord: true 和已确认的 sourceImage。题目关键部分看不清时先问主人。',
+      '- 主人要读取或处理 QQ 群文件时，用 queryMessages 按文件名定位文件消息，再用 dshSession 的 start 或 continue，传 sourceFile（chatId、mid、完整 name）。Host 会下载并提供工作区路径给 DSH。多个文件消息无法区分时请主人确认。下载失败时按返回的原因回复。',
       '- deliverWord 会自动把本轮归档的 Word 上传到主人私聊。根据 wordDelivery 的状态汇报；sent 表示附件已发送，missing、failed 或 unknown 时告诉主人实际情况。',
       '- 主人要查看或重发某个任务的交付文件时，先用 dshSession 的 files 查看真实文件，再用 sendFile 指定返回的 id。仅按主人本次的要求发送。',
     ] : []),

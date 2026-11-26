@@ -2,6 +2,7 @@ import { pathToFileURL } from 'node:url'
 import type { ChatProvider } from '../qq-agent-loop/index.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
+import { readGroupFile } from './group-files.js'
 import { messageImages, readImage } from './images.js'
 import { formatQQText } from './qq-text.js'
 import type { OneBotEndpoint } from './types.js'
@@ -157,6 +158,33 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
     },
     readMessages(chatId, limit, filters) {
       return readContext(feed, access, chatId, { ...filters, limit })
+    },
+    async readGroupFile(record, name, signal) {
+      const { chatId, mid } = record
+      const id = targetId(chatId, 'group')
+      if (id === null || !mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) {
+        throw new Error('无效的群文件来源消息')
+      }
+      const authorized = () => access.canRead(chatId) && !record.recalled &&
+        feed.read(chatId, { fromAt: record.at, toAt: record.at })
+          .some(message => message.mid === mid && message.uid === record.uid && !message.recalled && message.segs.includes('file'))
+      if (!authorized()) throw new Error('群消息不可读取或已撤回')
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(FILE_TIMEOUT_MS)])
+      const { target, isCurrent } = await verifyEndpoint(deadline)
+      const check = () => {
+        deadline.throwIfAborted()
+        if (!isCurrent() || !authorized()) throw new Error('QQ 账号或群文件读取权限已变更')
+      }
+      const data = await readGroupFile(id, record, name, async (method, payload) => {
+        check()
+        try {
+          return await action(target, method, payload, deadline)
+        } catch {
+          throw new Error('QQ 网关未能获取群文件信息')
+        }
+      }, deadline)
+      check()
+      return data
     },
     async readImages(record, limit, maxBytes, source) {
       const { chatId, kind, mid } = record

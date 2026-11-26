@@ -132,7 +132,7 @@ function normalizeMessage(
         texts.push('[视频]')
         break
       case 'file':
-        texts.push(`[文件 ${String(data.name ?? data.file ?? '')}]`)
+        texts.push(`[文件 ${String(data.name ?? data.file_name ?? data.file ?? '')}]`)
         break
       case 'json':
       case 'xml':

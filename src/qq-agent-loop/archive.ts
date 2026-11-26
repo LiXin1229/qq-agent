@@ -4,7 +4,7 @@ import { existsSync, writeJson } from '../core/store.js'
 import { formatZoned } from './cron.js'
 import type { ToolSchema } from './llm.js'
 import { isJobTerminal, type EntityStore, type StoredEntities } from './store.js'
-import type { Job, Scheduler, Subscription } from './types.js'
+import type { Job, Scheduler, Subscription, TaskInputFile } from './types.js'
 
 const RETENTION_MS = 72 * 60 * 60 * 1000
 type Account = { ownerUin: string; botUin: string }
@@ -16,7 +16,7 @@ export type ArchivedJob = {
   status: 'done' | 'stopped'
   summary: string
   storageId?: string
-  dsh?: Account & { artifacts?: string[] }
+  dsh?: Account & { artifacts?: string[]; inputFiles?: TaskInputFile[] }
 }
 type ArchivedRecord = ArchivedJob | {
   kind: 'subscription' | 'scheduler'
@@ -74,10 +74,12 @@ function visibleTo(binding: Account | undefined, owner: Account): boolean {
 function summarizeJob(job: Job, endedAt: number): ArchivedJob {
   const binding = account(job)
   const artifacts = job.dsh?.artifacts
+  const inputFiles = job.dsh?.inputFiles
   return { kind: 'job', id: job.id, title: short(job.name, 120),
     endedAt, status: job.state === 'done' ? 'done' : 'stopped',
     summary: short(job.abstract || job.dsh?.result || job.description || '', 500),
-    ...(binding ? { dsh: { ...binding, artifacts }, storageId: artifacts?.length ? job.storageId : undefined } : {}),
+    ...(binding ? { dsh: { ...binding, artifacts, ...(inputFiles?.length ? { inputFiles } : {}) },
+      storageId: artifacts?.length || inputFiles?.length ? job.storageId : undefined } : {}),
   }
 }
 

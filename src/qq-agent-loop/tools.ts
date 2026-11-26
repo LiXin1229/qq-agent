@@ -345,6 +345,7 @@ function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): Too
       atLocal: formatZoned(record.at),
       mid: record.mid,
       imageCount: record.recalled ? 0 : record.segs.filter(type => type === 'image').length,
+      ...(!record.recalled && record.segs.includes('file') ? { fileCount: record.segs.filter(type => type === 'file').length } : {}),
       uid: record.uid,
       nick: record.nick,
       role: record.role,

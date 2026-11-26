@@ -1,7 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, realpath, rename, rm } from 'node:fs/promises'
+import { copyFile, lstat, mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
 import { existsSync, readJson, writeJson } from '../core/store.js'
+import type { GroupFileSource } from './ports.js'
 import type { Job } from './types.js'
 
 export interface ImageReference {
@@ -36,6 +37,37 @@ function childPath(root: string, file: string): string | null {
   return path && path !== '..' && !path.startsWith(`..${sep}`) && !isAbsolute(path) ? path : null
 }
 
+export function validInputName(name: string): boolean {
+  return name.length > 0 && Buffer.byteLength(name) <= 240 && !/[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) &&
+    !/[. ]$/.test(name) && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name)
+}
+
+/** 创建任务子目录，拒绝沿目录联接或符号链接离开根目录。 */
+async function inputDirectory(root: string, parts: string[]): Promise<string> {
+  let directory = await realpath(root)
+  for (const part of parts) {
+    directory = join(directory, part)
+    await mkdir(directory).catch((error: NodeJS.ErrnoException) => {
+      if (error.code !== 'EEXIST') throw error
+    })
+    if (!(await lstat(directory)).isDirectory() || await realpath(directory) !== directory) {
+      throw new Error('任务输入目录不可用')
+    }
+  }
+  return directory
+}
+
+async function publishInput(destination: string, write: (temp: string) => Promise<void>, check: () => void) {
+  const temp = join(dirname(destination), `${randomUUID()}.tmp`)
+  try {
+    await write(temp)
+    check()
+    await rename(temp, destination)
+  } finally {
+    await rm(temp, { force: true })
+  }
+}
+
 /** QQ 消息识图缓存及每个任务的引用与交付物。 */
 export function createTaskFiles(stateFile: string, save: () => void, now: () => number) {
   const base = dirname(stateFile)
@@ -65,6 +97,46 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
 
   return {
     readImage,
+    /** 持久化原件，然后在需要时为当前 DSH 工作区准备一份副本。 */
+    async prepareGroupInput(job: Job & { dsh: NonNullable<Job['dsh']> }, cwd: string,
+      source: GroupFileSource & { at: number; uid: string }, fetchFile: () => Promise<Uint8Array>, check: () => void) {
+      const { chatId, mid, name, at, uid } = source
+      if (!validInputName(name)) throw new Error('群文件名无法保存')
+      const key = digest([job.dsh.ownerUin, job.dsh.botUin, chatId, mid, name, at, uid])
+      const id = `inputs/${key}/${name}`
+      const storageId = basename(jobDir(job))
+      const directory = await inputDirectory(base, [...(root === base ? [] : [basename(root)]), 'jobs', storageId, 'inputs', key])
+      const original = join(directory, name)
+      const info = await lstat(original).catch((error: NodeJS.ErrnoException) => {
+        if (error.code === 'ENOENT') return null
+        throw error
+      })
+      if (info && !info.isFile()) throw new Error('任务原文件路径不可用')
+      check()
+      if (!info?.size) {
+        const data = await fetchFile()
+        check()
+        if (!data.byteLength) throw new Error('群文件没有内容')
+        await publishInput(original, temp => writeFile(temp, data, { flag: 'wx' }), check)
+      }
+      check()
+      if (!job.dsh.inputFiles?.some(file => file.id === id)) {
+        job.dsh.inputFiles = [...(job.dsh.inputFiles ?? []), { id, chatId, mid, name, at, uid }]
+        save()
+      }
+
+      const workspace = await realpath(cwd)
+      let path = childPath(workspace, original)
+      if (!path) {
+        const input = await inputDirectory(workspace, ['qq-inputs', storageId, key])
+        const destination = join(input, name)
+        await publishInput(destination, temp => copyFile(original, temp), check)
+        path = childPath(workspace, destination)
+      }
+      check()
+      if (!path) throw new Error('无法准备 DSH 工作区输入文件')
+      return path.split(sep).join('/')
+    },
     /** 用已归档的任务内路径查找文件；始终核对目标真实位置。 */
     async artifact(job: { storageId?: string; dsh?: { artifacts?: string[] } }, id: string) {
       if (!job.dsh?.artifacts?.includes(id) || !job.storageId || !/^[\da-f-]{36}$/i.test(job.storageId) ||
