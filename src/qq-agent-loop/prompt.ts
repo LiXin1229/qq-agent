@@ -23,7 +23,7 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
     '',
     '工作方式：',
     '- 现场会附上触发会话的最近消息。定时没有触发会话。需要其他会话或更早的消息时，用 queryMessages 主动查询。',
-    '- 以本次触发来源为准。最近消息仅供理解上下文，不要把历史请求当成新指令重新执行。',
+    '- 以「本次待处理消息」和触发来源为准。最近消息仅供理解上下文，其中标为「助手已发送」的是已经发给对方的回复。不要重答历史请求。主人只要求调整订阅时，简短确认调整结果即可。',
     '- 所有动作都通过工具完成；不要编造 chatId，一律使用现场列出的会话 id。',
     '- 需要跨多轮推进的事情，先用 job 工具建任务；之后用同一个 jobId 更新摘要和状态。',
     '- 需要某人确认信息时，用 ask 工具（发问题 + 自动建 reply 订阅），不要只发消息傻等。',
@@ -119,12 +119,15 @@ export function buildUserPrompt(input: {
 
   if (rec) {
     lines.push('# 当前会话的最近消息')
+    const pendingMids = new Set(wakeMessages.map(message => message.mid))
     const records = provider.readMessages(rec.chatId, MESSAGES_PER_CHAT)
+      .filter(record => record.mid === null || !pendingMids.has(record.mid))
     if (!records.length) lines.push('（暂无消息）')
     for (const record of records) {
       const flags = [record.atBot ? '@我' : '', record.recalled ? '已撤回' : ''].filter(Boolean)
       const suffix = flags.length > 0 ? `（${flags.join('，')}）` : ''
-      lines.push(`[${fmtTime(record.at)}] ${record.nick}(${record.uid}): ${record.text}${suffix}`)
+      const sender = record.uid === provider.selfUin ? '助手已发送' : `${record.nick}(${record.uid})`
+      lines.push(`[${fmtTime(record.at)}] ${sender}: ${record.text}${suffix}`)
     }
     lines.push('')
   }
@@ -179,7 +182,7 @@ export function buildUserPrompt(input: {
   lines.push('')
 
   if (rec && !(wake.kind === 'master' && wake.followups?.length)) {
-    lines.push('# 本条消息')
+    lines.push('# 本次待处理消息')
     const senderName = rec.uid === provider.ownerUin ? '主人' : rec.nick
     lines.push(`会话：${rec.chatId}（${rec.kind === 'group' ? '群聊' : '私聊'}）`)
     lines.push(`发送者：${senderName}（${rec.uid}）`)
@@ -199,7 +202,7 @@ export function buildUserPrompt(input: {
   } else if (wake.kind === 'master') {
     lines.push('主人私聊消息（必定唤醒）。')
     if (wake.followups?.length) {
-      lines.push('以下是主人连续发送的消息，按收到顺序合并理解并回复。若主人补充或更正了前面的要求，按更正后的意思处理。按每条消息所列的 subscriptionIds 判定订阅是否命中。')
+      lines.push('本次待处理消息是以下主人连续发送的消息，按收到顺序合并理解并回复。若主人补充或更正了前面的要求，按更正后的意思处理。按每条消息所列的 subscriptionIds 判定订阅是否命中。')
       for (const { rec: message, subscriptionIds } of [wake, ...wake.followups]) {
         lines.push(JSON.stringify({ rec: message, subscriptionIds: ordinarySubscriptions(subscriptionIds),
           quotedMessage: quoteFor(message) }))

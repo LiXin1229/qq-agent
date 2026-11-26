@@ -102,7 +102,7 @@ test('单条和合并唤醒按会话读取超出最近消息窗口的引用原�
     await runWake(options, master)
     const quote = { mid: quoted.mid, nick: quoted.nick, uid: quoted.uid, text: quoted.text }
     assert.ok(prompt.includes(`引用消息：${JSON.stringify(quote)}`))
-    assert.doesNotMatch(prompt.split('# 本条消息')[0], /悬赏群近 7 天清单/)
+    assert.doesNotMatch(prompt.split('# 本次待处理消息')[0], /悬赏群近 7 天清单/)
 
     const judge = message => ({ kind: 'judge', rec: message, subscriptionIds: ['sub-1'] })
     for (const wake of [
@@ -587,7 +587,8 @@ test('真实 QQ 网关的私聊和群聊都收到转换后的纯文本', async (
     account: () => account,
     endpoint: () => ({ httpUrl: 'https://gateway.test', httpToken: 'test-token' }),
     active: () => true,
-    runtime: { access: { canWrite: chatId => chatId !== 'group:30002' } },
+    runtime: { access: { canRead: () => true, canWrite: chatId => chatId !== 'group:30002' },
+      feed: { append() {} } },
   })
   const markdown = [
     '## 任务进展', '', '- **已完成**，请看[详情](https://example.com/report_(v2))',
@@ -609,6 +610,72 @@ test('真实 QQ 网关的私聊和群聊都收到转换后的纯文本', async (
     ['/send_private_msg', { user_id: 8000, message: plain, auto_escape: true }],
     ['/send_group_msg', { group_id: 30001, message: plain, auto_escape: true }],
   ])
+})
+
+test('QQ 私聊的已发送回复进入下一次唤醒历史，自发消息不唤醒', async (t) => {
+  const [{ createLiveChatProvider }, { createFeedRuntime }, { runWake }, { createStore }] = await Promise.all([
+    loadModule('onebot/chat-provider'), loadModule('qq-msg-store/runtime'),
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+  ])
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const chatId = 'private:8000'
+  const now = () => Date.now()
+  t.mock.timers.enable({ apis: ['Date'], now: 1795677796000 })
+  const dataDir = mkdtempSync(join(tmpdir(), 'qq-agent-outgoing-'))
+  let live
+  const runtime = createFeedRuntime({ dataDir, ownerUin: account.userQQ, selfUin: account.botQQ,
+    now, fetch: async () => [], dispatch: record => live.dispatch(record) })
+  t.after(async () => {
+    await runtime.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  })
+
+  let accepted = true
+  let mid = 41
+  t.mock.method(globalThis, 'fetch', async input => {
+    if (new URL(input).pathname === '/get_login_info') return Response.json({ status: 'ok', data: { user_id: 9999 } })
+    return accepted ? Response.json({ status: 'ok', data: { message_id: ++mid } }) :
+      Response.json({ status: 'failed', retcode: 100, message: '发送失败' })
+  })
+  live = createLiveChatProvider({ runtime, account: () => account, active: () => true,
+    endpoint: () => ({ httpUrl: 'https://gateway.test' }) })
+  const { provider } = live
+  const incoming = []
+  provider.onMessage(record => incoming.push(record))
+  const event = (message_id, text) => ({ post_type: 'message', message_type: 'private', user_id: 8000,
+    sender: { user_id: 8000, nickname: '主人昵称' }, message_id, time: now() / 1000, message: text })
+  const store = createStore(now)
+  const run = (rec, llm) => runWake({ provider, store, now, alive: () => true, log() {}, llm: () => llm },
+    { kind: 'master', rec, subscriptionIds: [] })
+
+  runtime.ingress.onEvent(event(1, '目前任务有哪些'))
+  t.mock.timers.tick(1000)
+  assert.equal(await run(incoming[0], scriptedLlm([say('## 目前任务\n- 悬赏群订阅')]).client), true)
+  const [outgoing] = provider.readMessages(chatId).filter(record => record.uid === account.botQQ)
+  assert.equal(outgoing.mid, '42')
+  assert.equal(outgoing.text, '【目前任务】\n• 悬赏群订阅')
+  runtime.ingress.onEvent({ ...event(42, outgoing.text), post_type: 'message_sent' })
+  assert.equal(runtime.feed.appendIfAbsent([{ ...outgoing, src: 'backfill', bf: 'restart' }]), 0)
+  assert.equal(incoming.length, 1)
+  assert.equal(provider.listContacts()[0].name, '主人昵称')
+
+  t.mock.timers.tick(1000)
+  const request = '悬赏群的订阅不用告诉我详情'
+  runtime.ingress.onEvent(event(2, request))
+  let prompt
+  assert.equal(await run(incoming[1], { async chat({ messages }) {
+    prompt = messages[0].content[0].text
+    return say('已调整悬赏群订阅。')
+  } }), true)
+  const [history, current] = prompt.split('# 本次待处理消息')
+  assert.match(history, /目前任务有哪些[\s\S]+助手已发送: 【目前任务】/)
+  assert.doesNotMatch(history, new RegExp(request))
+  assert.ok(current.includes(`内容：${request}`))
+  assert.equal(incoming.length, 2)
+
+  accepted = false
+  await assert.rejects(provider.sendMessage({ kind: 'private', chatId }, '未发送的内容'))
+  assert.deepEqual(provider.readMessages(chatId).filter(record => record.uid === account.botQQ).map(record => record.mid), ['42', '43'])
 })
 
 test('合并的主人私聊通过真实 QQ 适配层取图，留住正文并降级失败的图片', async (t) => {
@@ -658,7 +725,7 @@ test('合并的主人私聊通过真实 QQ 适配层取图，留住正文并降�
     active: () => true,
     runtime: {
       access: { ownerChatId: () => chatId, list: () => [], canRead: () => true, canWrite: () => true },
-      feed: { read: () => records },
+      feed: { read: () => records, append() {} },
     },
   })
   const prompts = []
@@ -759,6 +826,7 @@ test('主人可按群名和北京时间查询群图，原图进入工具调用�
       access: { ownerChatId: () => ownerChat, list: () => [{ chatId, read: groupReadable }],
         canRead: id => id === ownerChat || (id === chatId && groupReadable), canWrite: id => id === ownerChat },
       feed: {
+        append() {},
         read(id, { fromAt = 0, toAt = Infinity, limit = Infinity } = {}) {
           return history.filter(row => row.chatId === id && row.at >= fromAt && row.at <= toAt).slice(-limit)
         },
@@ -1451,7 +1519,7 @@ test('a correction in the same owner window reaches the missed-schedule decision
     assert.equal(agent.snapshot().schedulers[0].runCount, 0)
     assert.equal(agent.snapshot().schedulers[0].missedRunAt, undefined)
     assert.equal(prompts.length, 1)
-    assert.match(prompts[0], /# 本条消息[\s\S]+内容：你在线吗/)
+    assert.match(prompts[0], /# 本次待处理消息[\s\S]+内容：你在线吗/)
     assert.equal(mock.provider.readMessages(chatId, 1)[0].text, '我在线')
   } finally {
     agent.close()

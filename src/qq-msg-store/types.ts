@@ -33,7 +33,7 @@ export interface FeedRecord {
   replyTo: string | null
   /** 撤回墓碑：true 表示这条已被撤回，原文保留不删。 */
   recalled: boolean
-  /** live = 实时收到；backfill = 从网关历史回补拿到。 */
+  /** live = 实时收到或确认发送；backfill = 从网关历史回补拿到。 */
   src: 'live' | 'backfill'
   /** 回补原因：grant 首次授予 / restart 开机补齐 / reconnect 重连补齐；live 时为 null。 */
   bf: 'grant' | 'restart' | 'reconnect' | null

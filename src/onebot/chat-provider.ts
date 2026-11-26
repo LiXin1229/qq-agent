@@ -70,15 +70,25 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       const id = targetId(chatId, kind)
       if (id === null) throw new Error(`投递目标无效：${chatId}`)
       if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
-      const { target } = await verifyEndpoint()
+      const { target, isCurrent } = await verifyEndpoint()
       if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
       const group = kind === 'group'
+      const message = formatQQText(text)
+      const at = Date.now()
       const data = await action(target, group ? 'send_group_msg' : 'send_private_msg', {
         [group ? 'group_id' : 'user_id']: id,
-        message: formatQQText(text),
+        message,
         auto_escape: true,
       }) as { message_id?: string | number } | null | undefined
-      return { ok: true, mid: data?.message_id == null ? null : String(data.message_id) }
+      const mid = data?.message_id == null ? null : String(data.message_id)
+      // 已确认发送的文本只写入历史，不走实时消息分发。
+      if (isCurrent() && access.canRead(chatId)) {
+        feed.append([{
+          v: 1, chatId, kind, mid, seq: null, at, uid: provider.selfUin, nick: 'Luma', role: '',
+          text: message, segs: ['text'], atBot: false, replyTo: null, recalled: false, src: 'live', bf: null,
+        }])
+      }
+      return { ok: true, mid }
     },
     async sendOwnerFile(ownerUin, file, current) {
       const chatId = `private:${ownerUin}`
@@ -108,7 +118,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       return chatIds.filter((chatId): chatId is string => Boolean(chatId)).map((chatId) => {
         const kind = chatId.startsWith('group:') ? 'group' : 'private'
         const uin = kind === 'private' ? chatId.slice('private:'.length) : null
-        const name = uin ? readContext(feed, access, chatId, { limit: 1 })[0]?.nick : null
+        const name = uin ? readContext(feed, access, chatId, { uid: uin, limit: 1 })[0]?.nick : null
         return { chatId, kind, name: name || chatId, uin, memberCount: null, ownerIn: chatId === owner }
       })
     },

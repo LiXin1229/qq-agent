@@ -396,7 +396,7 @@ test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上�
         runtime: {
           access: { ownerChatId: () => ownerChatId, list: () => [{ chatId, read: true }], canRead: () => true,
             canWrite: target => target === ownerChatId },
-          feed: { read: target => target === chatId ? [image] : [] },
+          feed: { read: target => target === chatId ? [image] : [], append() {} },
         },
       })
       const defaultWorkspace = join(dir, 'default-workspace')
