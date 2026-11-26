@@ -253,7 +253,7 @@ export function createDshJobs({ port, provider, store, now, save, files, archive
       return
     }
     const archived = result.archived?.length ? `\n已归档：${result.archived.map(path => basename(path)).join('、')}` : ''
-    job.dsh.notification = `DSH 任务 ${job.id} ${labels[result.state]}\n${summary}${archived}${word}`
+    job.dsh.notification = `任务「${job.name}」${labels[result.state]}\n${summary}${archived}${word}`
     update(job, result.state, `${labels[result.state]}：${summary}${word}`, wordState)
     await deliverResult(job)
   }
@@ -385,7 +385,7 @@ export function createDshJobs({ port, provider, store, now, save, files, archive
     if (job.dsh.phase === 'approval') return
     if (!job.dsh.question) update(job, 'approval', 'DSH 等待桌面端确认')
     void Promise.resolve(acknowledgements.get(job)).then(() => {
-      if (running.has(job)) return notify(job, `DSH 任务 ${job.id} 需要在 DSH 桌面端确认，请打开对应会话处理。`)
+      if (running.has(job)) return notify(job, `任务「${job.name}」需要在 DSH 桌面端确认，请打开对应会话处理。`)
     })
   }
 
@@ -651,7 +651,7 @@ function renderQuestion(job: DelegatedJob, questions: DshQuestion[]): string {
     const options = question.options?.map((option, number) => `  ${number + 1}. ${option.label}${option.description ? `（${option.description}）` : ''}`) ?? []
     return [`${index + 1}. ${question.question}`, ...options].join('\n')
   })
-  return `DSH 任务 ${job.id} 有问题需要你回答\n${items.join('\n')}\n可以直接回答，有多个待答任务时请引用本条消息或带上任务编号。`
+  return `任务「${job.name}」有问题需要你回答\n${items.join('\n')}\n可以直接回答，也可以回复这条消息；有多个待答任务时，请回复对应的提问消息。`
 }
 
 /** 返回已绑定的主人私聊地址。 */
