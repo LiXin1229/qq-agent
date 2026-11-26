@@ -68,6 +68,65 @@ function scriptedLlm(script) {
   }
 }
 
+test('单条和合并唤醒按会话读取超出最近消息窗口的引用原文', async () => {
+  const [{ runWake }, { createStore }, { createFeedRuntime }, { createLiveChatProvider }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+    loadModule('qq-msg-store/runtime'), loadModule('onebot/chat-provider'),
+  ])
+  const account = { botQQ: '9999', userQQ: '10000' }
+  const now = () => 1795677796000
+  const dataDir = mkdtempSync(join(tmpdir(), 'qq-agent-quote-test-'))
+  const runtime = createFeedRuntime({ dataDir, ownerUin: account.userQQ, selfUin: account.botQQ, now, fetch: async () => [] })
+  try {
+    const { provider } = createLiveChatProvider({ runtime, account: () => account, active: () => true, endpoint: () => ({}) })
+    const chatId = `private:${account.userQQ}`
+    const rec = { v: 1, chatId, kind: 'private', mid: '151169165', seq: 26843, at: now(),
+      uid: account.userQQ, nick: '主人', role: '', text: '写一个md文档', segs: ['reply', 'text'],
+      atBot: false, replyTo: '604108342', recalled: false, src: 'live', bf: null }
+    const quoted = { ...rec, mid: rec.replyTo, seq: 49170, at: now() - 90000,
+      uid: account.botQQ, nick: '蓝色大肥鱼', text: '【悬赏群近 7 天清单】\n第一条悬赏', segs: ['text'], replyTo: null }
+    const missing = { ...rec, mid: '151169166', text: '另一个也整理一下', replyTo: '999' }
+    runtime.feed.append([quoted, { ...quoted, chatId: 'private:8000', mid: '999', text: '其他会话内容' },
+      ...Array.from({ length: 8 }, (_, i) => ({ ...rec, mid: `filler-${i}`, text: '后续消息', at: quoted.at + i + 1 })),
+      rec, missing])
+    await runtime.feed.flush()
+
+    let prompt
+    const options = { provider, store: createStore(now), now, alive: () => true, log() {},
+      llm: () => ({ async chat({ messages }) {
+        prompt = messages[0].content[0].text
+        return say('')
+      } }),
+    }
+    const master = { kind: 'master', rec, subscriptionIds: [] }
+    await runWake(options, master)
+    const quote = { mid: quoted.mid, nick: quoted.nick, uid: quoted.uid, text: quoted.text }
+    assert.ok(prompt.includes(`引用消息：${JSON.stringify(quote)}`))
+    assert.doesNotMatch(prompt.split('# 本条消息')[0], /悬赏群近 7 天清单/)
+
+    const judge = message => ({ kind: 'judge', rec: message, subscriptionIds: ['sub-1'] })
+    for (const wake of [
+      { ...master, followups: [{ rec: missing, subscriptionIds: [] }] },
+      { kind: 'batch', rec, items: [judge(rec), judge(missing)] },
+    ]) {
+      await runWake(options, wake)
+      const items = prompt.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+      assert.deepEqual(items.map(item => [item.rec.mid, item.quotedMessage]), [
+        [rec.mid, quote], [missing.mid, { mid: missing.replyTo, status: '原文未找到' }],
+      ])
+      assert.doesNotMatch(prompt, /其他会话内容/)
+    }
+
+    assert.equal(runtime.feed.markRecalled(chatId, quoted.mid), true)
+    await runWake(options, master)
+    assert.match(prompt, /原消息已撤回/)
+    assert.doesNotMatch(prompt, /第一条悬赏/)
+  } finally {
+    await runtime.close()
+    rmSync(dataDir, { recursive: true, force: true })
+  }
+})
+
 test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1700000000000

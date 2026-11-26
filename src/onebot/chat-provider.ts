@@ -145,8 +145,8 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
         return [{ chatId: `private:${uin}`, kind: 'private' as const, name, uin, memberCount: null, ownerIn: uin === provider.ownerUin }]
       })
     },
-    readMessages(chatId, limit, range) {
-      return readContext(feed, access, chatId, { ...range, limit })
+    readMessages(chatId, limit, filters) {
+      return readContext(feed, access, chatId, { ...filters, limit })
     },
     async readImages(record, limit, maxBytes, source) {
       const { chatId, kind, mid } = record

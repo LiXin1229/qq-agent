@@ -36,6 +36,8 @@ const INDEX_DAYS = 2
 
 /** 读取时筛选用的一组条件（全部可选，都给就是交集）。 */
 export interface ReadOptions {
+  /** 只读取这些消息 ID 对应的记录。 */
+  mids?: ReadonlySet<string>
   /** 起始事件时间（含）。 */
   fromAt?: number
   /** 结束事件时间（含）。 */
@@ -403,6 +405,7 @@ export function openFeed(options: OpenFeedOptions): Feed {
       /** 合流用：条件命中且没重复才收进结果。 */
       const take = (rec: FeedRecord): void => {
         if (rec.chatId !== chatId) return
+        if (opts.mids && (!rec.mid || !opts.mids.has(rec.mid))) return
         if (opts.fromAt !== undefined && rec.at < opts.fromAt) return
         if (opts.toAt !== undefined && rec.at > opts.toAt) return
         const key = idempotencyKey(rec)
