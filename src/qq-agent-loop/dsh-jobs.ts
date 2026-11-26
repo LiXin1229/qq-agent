@@ -298,7 +298,7 @@ export function createDshJobs({ port, provider, store, now, save, files, archive
         if (operation.stopping) port.stop(sessionId, { requestId })
         if (!owned(job) || running.get(job) !== operation) return
         if (job.dsh.phase === 'submitting') update(job, 'running', 'DSH 已接收，正在执行')
-        ack.resolve(!operation.stopping && await notify(job, `任务已开始（${job.id}）。`))
+        ack.resolve(!operation.stopping && await notify(job, '任务已开始。'))
         await observe(job, operation)
       } catch (cause) {
         if (owned(job) && running.get(job) === operation) await finish(job, operation.stopping

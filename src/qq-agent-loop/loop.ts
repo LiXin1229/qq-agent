@@ -280,8 +280,9 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   log('stop', `达到最大轮数 ${maxRounds}，停止`)
   if (options.alive() && isCurrentOwnerWake()) {
     const relatedJob = lastFailure?.jobId ?? jobId
+    const relatedName = relatedJob ? store.job(relatedJob)?.name : undefined
     const lines = [`这次处理已达到 ${maxRounds} 轮上限，后续步骤已暂停。`]
-    if (relatedJob) lines.push(`关联任务 ${relatedJob}。`)
+    if (relatedJob) lines.push(relatedName ? `关联任务「${relatedName}」。` : `关联任务 ${relatedJob}。`)
     if (lastFailure) lines.push(`最近一次工具失败：${lastFailure.detail}`)
     try {
       options.beforeEffects?.()

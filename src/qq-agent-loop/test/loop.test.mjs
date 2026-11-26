@@ -100,7 +100,7 @@ test('主人私聊达到轮数上限时收到任务和最近的工具失败原�
   assert.equal(await runWake(options, { kind: 'master', rec: owner, subscriptionIds: [] }), false)
   assert.equal(llm.remaining(), 0)
   assert.deepEqual(sent, [{ address: target,
-    text: '这次处理已达到 2 轮上限，后续步骤已暂停。\n关联任务 job-1。\n最近一次工具失败：请引用对应的工作区问题或指定任务编号 token=***' }])
+    text: '这次处理已达到 2 轮上限，后续步骤已暂停。\n关联任务「天气汇总」。\n最近一次工具失败：请引用对应的工作区问题或指定任务编号 token=***' }])
   assert.ok(logs.some(({ kind, message }) => kind === 'tool' &&
     message.includes('dshSession 失败：start job-1 请引用对应的工作区问题或指定任务编号 token=***')))
 

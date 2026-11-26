@@ -109,7 +109,7 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   await f.message('帮我跑一下项目测试，有需要的话再检查类型')
   assert.equal(f.hasTool, true)
   assert.deepEqual(f.created, [{ cwd: process.cwd(), workspaceId: 'w1' }])
-  assert.deepEqual(f.sent.map(({ text }) => text), ['任务已开始（job-1）。'])
+  assert.deepEqual(f.sent.map(({ text }) => text), ['任务已开始。'])
   assert.equal(f.agent.snapshot().jobs.length, 1)
   assert.equal(f.agent.snapshot().jobs[0].description, '跑测试并复核')
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
