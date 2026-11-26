@@ -11,7 +11,7 @@ import { imageReference, type ImageReference, type TaskFiles } from './task-file
 import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
-import { TOOL_SCHEMAS, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
+import { TOOL_SCHEMAS, pendingPlanConfirmation, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
 import { dshTool } from './dsh-jobs.js'
 import type { PendingWake } from './persistence.js'
 import type { AgentEventKind, WakeCause } from './types.js'
@@ -81,6 +81,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     (judging ? previouslyMatchedSubscriptions(options.resume?.messages ?? [], candidates) : []))
   const alreadyTriggered = wake.kind === 'batch' && wake.items.some(item => item.kind === 'subscription')
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
+  const cancelledPlans = new Set<string>()
+  let askingPlan = false
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
@@ -172,6 +174,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 
     // 逐个执行工具
     options.beforeEffects?.()
+    askingPlan ||= reply.toolCalls.some(call => call.name === 'ask' && call.args.confirmPlan === true)
     for (const [index, call] of reply.toolCalls.entries()) {
       if (!options.alive()) return false
       /** 工具返回。 */
@@ -186,6 +189,27 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         }
         if (pendingJudgment() && !JUDGMENT_TOOLS.has(call.name)) {
           throw new Error('订阅尚未命中，只能查询信息或判定本次订阅')
+        }
+        const id = typeof call.args.id === 'string' ? call.args.id.trim() : ''
+        const requestedJob = typeof call.args.jobId === 'string' ? call.args.jobId.trim() : ''
+        const affectedJob = call.name === 'job' ? id :
+          (call.name === 'subscription' && id ? store.subscription(id)?.jobId :
+            call.name === 'scheduler' && id ? store.scheduler(id)?.jobId : requestedJob || jobId)
+        const pendingPlan = pendingPlanConfirmation(store, affectedJob || null)
+        const draftJob = call.name === 'job' && (call.args.state === undefined || call.args.state === 'needs_info')
+        const ownerMessage = call.name === 'sendMessage' && isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
+        const planAsk = call.name === 'ask' && call.args.confirmPlan === true
+        const query = call.name.startsWith('query') || call.name === readMessageImagesTool.name
+        const status = call.name === dshTool.name && ['list', 'status', 'files'].includes(String(call.args.action))
+        const lookup = (call.name === 'subscription' || call.name === 'scheduler') && id && call.args.status === undefined
+        const planFeedback = call.name === 'triggerSubscription' &&
+          (call.args.planDecision === 'revise' || call.args.planDecision === 'cancel')
+        if (askingPlan && !planAsk && !query && !draftJob && !ownerMessage && !planFeedback) {
+          throw new Error('本轮先向主人确认方案，执行步骤留到确认之后')
+        }
+        if (affectedJob && (pendingPlan || cancelledPlans.has(affectedJob)) &&
+            !planAsk && !query && !draftJob && !ownerMessage && !status && !lookup && call.name !== 'triggerSubscription') {
+          throw new Error('该任务尚未取得方案确认，请按主人的回复处理')
         }
         let outcome: ToolOutcome
         if (call.name === dshTool.name && options.dshTool) {
@@ -253,6 +277,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         } else {
           outcome = await runTool(call.name, call.args, {
             provider, store, now, jobId, dshOwner: Boolean(options.dshTool),
+            alive: options.alive, isOwnerWake: isCurrentOwnerWake,
+            canResolvePlan: subscription => isCurrentOwnerWake() && wake.kind === 'master' &&
+              subscription.trigger.type === 'reply' && [wake, ...(wake.followups ?? [])].some(({ rec, subscriptionIds }) =>
+                subscriptionIds.includes(subscription.id) && !rec.recalled && rec.src === 'live' &&
+                rec.chatId === `private:${ownerUin}` && rec.uid === ownerUin &&
+                (!rec.replyTo || (subscription.trigger.type === 'reply' && rec.replyTo === subscription.trigger.mid))),
             jobImages: files && canQueryImages() ? job => files.imageLinks(job).flatMap(ref =>
               imageReference(ownerUin, selfUin, ref).key === ref.key && currentImageMessage(provider, { ...ref, recalled: false })
                 ? [{ chatId: ref.chatId, mid: ref.mid, at: ref.at }] : []) : undefined,
@@ -262,6 +292,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         }
         returns = outcome.returns
         owner = outcome.jobId
+        if (owner && returns.planDecision === 'cancel') cancelledPlans.add(owner)
         if (judging && triggerId && returns.ok === true) matchedSubscriptionIds.add(triggerId)
       } catch (error) {
         returns = { ok: false, error: messageOf(error) }
@@ -291,6 +322,10 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
       messages.push(toolMessage(call.id, returns))
+      if (returns.waitingForPlan === true) {
+        log('stop', '已发送方案，等待主人确认')
+        return true
+      }
     }
     options.afterTools?.({ messages: messages.slice(), jobId, matchedSubscriptionIds: [...matchedSubscriptionIds] })
   }

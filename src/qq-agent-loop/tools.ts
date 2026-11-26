@@ -24,6 +24,9 @@ export interface ToolRuntime {
   chatId: string
   /** 异步提问完成时，确认调用方和任务仍有效。 */
   alive?: () => boolean
+  /** 确认方案只接受当前主人实时私聊中的回复。 */
+  isOwnerWake?: () => boolean
+  canResolvePlan?: (subscription: Subscription) => boolean
   /** 来自当前主人实时私聊，可查看和更新绑定的 DSH 任务。 */
   dshOwner?: boolean
   /** 主人查任务详情时可见的、当前仍可读的 QQ 图片来源。 */
@@ -154,6 +157,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           additionalProperties: false,
         },
         text: { type: 'string', description: '问题内容' },
+        confirmPlan: { type: 'boolean', description: '复杂任务执行前，将简短方案作为 text 私聊发给主人，并暂停该任务等待确认。' },
         replyScope: {
           type: 'object',
           description: '监听哪里的回复；缺省等于 target',
@@ -226,7 +230,11 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     description: '把一个订阅标记为已触发，并取回它的 triggerAction。仅当当前消息确实满足订阅条件时调用。',
     parameters: {
       type: 'object',
-      properties: { id: { type: 'string', description: '订阅 id' } },
+      properties: {
+        id: { type: 'string', description: '订阅 id' },
+        planDecision: { type: 'string', enum: ['approve', 'revise', 'cancel'],
+          description: '仅用于方案确认，主人明确同意、要求调整或取消时选择对应值。指代不清或态度不明时先追问。' },
+      },
       required: ['id'],
       additionalProperties: false,
     },
@@ -465,32 +473,59 @@ export async function ask(args: Record<string, unknown>, runtime: ToolRuntime): 
   const jobId = asText(args.jobId) || runtime.jobId
   const target = asTarget(args.target)
   const question = asText(args.text)
+  const confirmPlan = args.confirmPlan === true
   if (!jobId) return fail('ask 需要 jobId（先建任务再提问）')
-  if (runtime.store.jobEnded(jobId)) return fail(`任务 ${jobId} 已结束，先把它改回 running 再提问`)
+  const job = runtime.store.job(jobId)
+  if (!job || runtime.store.jobEnded(jobId)) return fail(`任务 ${jobId} 已结束，先把它改回 running 再提问`)
   if (!target) return fail('target 需要 kind + chatId')
   if (!question) return fail('text 不能为空')
+  const pendingPlan = pendingPlanConfirmation(runtime.store, jobId)
+  const ownerScope = { kind: 'private' as const, chatId: `private:${runtime.provider.ownerUin}`,
+    senders: [runtime.provider.ownerUin] }
+  if (confirmPlan && (!runtime.isOwnerWake?.() || target.kind !== ownerScope.kind || target.chatId !== ownerScope.chatId)) {
+    return fail('方案确认只能在当前主人的实时私聊中发起')
+  }
+  if (confirmPlan && (!canSeeJob(runtime, job) ||
+      (job.dsh && ['workspace', 'submitting', 'running', 'question', 'approval'].includes(job.dsh.phase)))) {
+    return fail('请在此任务开始执行前发起方案确认')
+  }
+  if (confirmPlan && pendingPlan?.trigger.type === 'reply' && pendingPlan.trigger.planConfirmation === 'pending') {
+    return fail('已有方案在等待回复，请先处理该回复')
+  }
 
   const sent = await runtime.provider.sendMessage(target, question)
   if (!sent.ok || !sent.mid) return fail(`提问发送失败：${target.chatId}`)
 
   if (runtime.alive?.() === false || runtime.store.jobEnded(jobId)) return fail('任务已结束')
-  const replyScope = asScope(args.replyScope) ?? { kind: target.kind, chatId: target.chatId, senders: null }
+  if (confirmPlan && !runtime.isOwnerWake?.()) return fail('当前主人会话已失效')
+  const replyScope = confirmPlan ? ownerScope : asScope(args.replyScope) ?? { kind: target.kind, chatId: target.chatId, senders: null }
   const subscription = runtime.store.createSubscription({
-    title: `等待 ${replyScope.chatId} 回复：${question}`,
+    title: confirmPlan ? question : `等待 ${replyScope.chatId} 回复：${question}`,
     jobId,
     scope: [replyScope],
     trigger: {
       type: 'reply',
       mid: sent.mid,
-      instruction: `本消息能否回答 “${question}” 这个问题`,
+      instruction: confirmPlan ? `判断主人是否明确同意、要求修改或取消这个方案：“${question}”`
+        : `本消息能否回答 “${question}” 这个问题`,
+      ...(confirmPlan ? { planConfirmation: 'pending' as const } : {}),
     },
     once: true,
-    triggerAction: `继续推进 job:${jobId}`,
+    triggerAction: confirmPlan ? `只有主人明确同意时才按确认的方案执行 ${jobId}` : `继续推进 job:${jobId}`,
   })
+  if (confirmPlan) {
+    if (pendingPlan) runtime.store.updateSubscription(pendingPlan.id, { status: 'ended' })
+    runtime.store.updateJob(jobId, { state: 'needs_info', abstract: `等待主人确认方案：${question}` })
+  }
   return {
-    returns: { ok: true, jobId, subscriptionId: subscription.id, mid: sent.mid },
+    returns: { ok: true, jobId, subscriptionId: subscription.id, mid: sent.mid, ...(confirmPlan ? { waitingForPlan: true } : {}) },
     jobId,
   }
+}
+
+export function pendingPlanConfirmation(store: EntityStore, jobId: string | null): Subscription | undefined {
+  return jobId ? store.subscriptions().find(item => item.jobId === jobId && item.status === 'active' &&
+    item.trigger.type === 'reply' && item.trigger.planConfirmation) : undefined
 }
 
 /**
@@ -508,6 +543,9 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     // 取消：只允许转向 ended（与定时一致）
     if (args.status !== undefined) {
       if (args.status !== 'ended') return fail('status 目前只支持 ended')
+      if (subscription.trigger.type === 'reply' && subscription.trigger.planConfirmation) {
+        return fail('待确认的方案须根据主人回复处理')
+      }
       runtime.store.updateSubscription(id, { status: 'ended' })
       return { returns: { ok: true, id, status: 'ended' }, jobId: subscription.jobId ?? runtime.jobId }
     }
@@ -551,6 +589,31 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
   if (!subscription) return fail(`订阅不存在：${id}`)
   if (isDshQuestion(runtime, subscription)) return fail('DSH 的提问由 dshSession 管理')
   if (subscription.status !== 'active') return fail(`订阅已结束：${id}`)
+
+  if (subscription.trigger.type === 'reply' && subscription.trigger.planConfirmation) {
+    const { jobId } = subscription
+    const decision = args.planDecision
+    if (!jobId || runtime.store.jobEnded(jobId) || !runtime.canResolvePlan?.(subscription)) {
+      return fail('方案须由当前主人在私聊回复后确认')
+    }
+    if (decision !== 'approve' && decision !== 'revise' && decision !== 'cancel') return fail('请根据主人的明确回复提供方案决定')
+    if (decision === 'revise') {
+      subscription.trigger.planConfirmation = 'revision'
+      runtime.store.updateJob(jobId, { abstract: '主人要求调整方案，等待修改后的方案确认' })
+      return { jobId, returns: { ok: true, jobId, planDecision: decision } }
+    }
+    if (decision === 'approve' && subscription.trigger.planConfirmation === 'revision') {
+      return fail('主人已要求修改，请先提交新方案供确认')
+    }
+    runtime.store.updateSubscription(id, {
+      triggeredCount: subscription.triggeredCount + 1, lastTriggeredAt: runtime.now(), status: 'ended',
+    })
+    runtime.store.updateJob(jobId, { state: decision === 'approve' ? 'running' : 'stopped',
+      abstract: decision === 'approve' ? '主人已确认方案，按已确认方案执行' : '主人取消了方案' })
+    return { jobId, returns: { ok: true, jobId, planDecision: decision,
+      ...(decision === 'approve' ? { triggerAction: subscription.triggerAction, approvedPlan: subscription.title } : {}) } }
+  }
+  if (args.planDecision !== undefined) return fail('这条订阅不是方案确认')
 
   runtime.store.updateSubscription(id, {
     triggeredCount: subscription.triggeredCount + 1,

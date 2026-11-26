@@ -127,6 +127,73 @@ test('单条和合并唤醒按会话读取超出最近消息窗口的引用原�
   }
 })
 
+test('复杂任务先发方案并等待主人确认，改方案后旧回复不能启动任务', async () => {
+  const [{ runWake }, { createStore }, { createMockQQ }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'), loadModule('mock-qq/index'),
+  ])
+  const now = () => 1795677796000
+  const { provider } = createMockQQ(now)
+  const store = createStore(now)
+  const ownerChatId = `private:${provider.ownerUin}`
+  const target = { kind: 'private', chatId: ownerChatId }
+  const group = { kind: 'group', chatId: 'group:30001' }
+  const rec = { chatId: ownerChatId, kind: 'private', uid: provider.ownerUin, src: 'live',
+    nick: '主人', at: now(), mid: 'request', recalled: false }
+  const plan = (text) => call('ask', { jobId: 'job-1', target, text, confirmPlan: true })
+  const decide = (id, planDecision) => call('triggerSubscription', { id, planDecision })
+  const send = call('sendMessage', { target: group, text: '群公告已发布' })
+  const reply = (...toolCalls) => ({ text: '', toolCalls })
+  let submitted = 0
+  const dsh = call('dshSession', { action: 'start', task: '处理项目资料', jobId: 'job-1' })
+  async function run(text, script, subscriptionIds = [], replyTo = null) {
+    const llm = scriptedLlm(script)
+    assert.equal(await runWake({ provider, store, now, alive: () => true, log() {}, llm: () => llm.client,
+      dshTool: async () => { submitted += 1; return { jobId: 'job-1', returns: { ok: true } } },
+    }, { kind: 'master', rec: { ...rec, text, replyTo }, subscriptionIds }), true)
+    assert.equal(llm.remaining(), 0)
+  }
+  const ownerTexts = () => provider.readMessages(ownerChatId).map(message => message.text)
+  const groupTexts = () => provider.readMessages(group.chatId).map(message => message.text)
+  const first = '我先核对各群，再逐个发送公告。按这个方案开始吗？'
+  const revised = '先整理三份草稿给你审核。按这个方案开始吗？'
+
+  await run('帮我给多个群分发公告', [reply(call('job', { name: '分发公告', state: 'needs_info' }),
+    send, dsh, plan(first), send)])
+  const job = store.job('job-1')
+  const [original] = store.subscriptions()
+  assert.equal(job.state, 'needs_info')
+  assert.equal(original.trigger.planConfirmation, 'pending')
+  assert.equal(ownerTexts().at(-1), first)
+  assert.equal(groupTexts().includes('群公告已发布'), false)
+  assert.equal(submitted, 0)
+
+  await run('收到', [say('')], [original.id])
+  await run('开始吧', [reply(decide(original.id, 'approve'), dsh), say('')], [original.id], 'other-message')
+  assert.equal(job.state, 'needs_info')
+  assert.equal(submitted, 0)
+
+  await run('先写草稿，发群前我看一下', [reply(decide(original.id, 'revise'), dsh, plan(revised))], [original.id])
+  const replacement = store.subscriptions().at(-1)
+  assert.equal(original.status, 'ended')
+  assert.equal(replacement.trigger.planConfirmation, 'pending')
+  assert.equal(ownerTexts().at(-1), revised)
+  assert.equal(submitted, 0)
+  await run('开始吧', [reply(decide(replacement.id, 'approve'), dsh), say('')], [replacement.id], original.trigger.mid)
+  assert.equal(submitted, 0)
+
+  await run('按新方案开始', [reply(decide(replacement.id, 'approve'), dsh), say('')], [replacement.id])
+  assert.equal(job.state, 'running')
+  assert.equal(replacement.status, 'ended')
+  assert.equal(submitted, 1)
+
+  await run('还有一处需要调整', [reply(plan('核对附件和发送范围。按这个方案开始吗？'))])
+  const final = store.subscriptions().at(-1)
+  await run('取消这次任务', [reply(decide(final.id, 'cancel'), dsh), say('')], [final.id])
+  assert.equal(job.state, 'stopped')
+  assert.equal(final.status, 'ended')
+  assert.equal(submitted, 1)
+})
+
 test('订阅判定按需查消息，当前订阅命中前无法重复发送旧交付物或修改任务', async () => {
   const [{ runWake }, { createStore }, { createMockQQ }] = await Promise.all([
     loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'), loadModule('mock-qq/index'),

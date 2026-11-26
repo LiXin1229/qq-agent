@@ -96,7 +96,7 @@ export type SubscriptionTrigger =
   /** AI 判定：这条消息是否满足 instruction。 */
   | { type: 'semantic'; instruction: string }
   /** AI 判定：这条消息是否在回答 mid 那条消息（instruction 描述问题）。 */
-  | { type: 'reply'; mid: string; instruction: string }
+  | { type: 'reply'; mid: string; instruction: string; planConfirmation?: 'pending' | 'revision' }
 
 /** 一条订阅：盯消息 → 命中后把 triggerAction 交给 agent。 */
 export interface Subscription {
