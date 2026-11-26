@@ -20,9 +20,9 @@ import { archiveJobsTool, queryHistoryTool } from './archive.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
-  resume?: { messages: AgentMessage[]; jobId: string | null }
+  resume?: PendingWake['resume']
   beforeEffects?: () => void
-  afterTools?: (messages: AgentMessage[], jobId: string | null) => void
+  afterTools?: (resume: NonNullable<PendingWake['resume']>) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
   queryHistory?: (args: Record<string, unknown>) => Record<string, unknown>
   archiveJobs?: (args: Record<string, unknown>) => Record<string, unknown>
@@ -50,6 +50,7 @@ export interface LoopOptions {
 
 /** 默认最大轮数。 */
 const DEFAULT_MAX_ROUNDS = 6
+const JUDGMENT_TOOLS = new Set(['queryContacts', 'queryMessages', 'queryJobs', 'triggerSubscription'])
 
 /**
  * 跑一次唤醒：多轮模型 + 工具，直到模型不再调用工具。
@@ -73,9 +74,17 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
     ...(canQueryImages() ? [readMessageImagesTool] : []), ...(history ? [queryHistoryTool] : []),
     ...(manualArchive ? [archiveJobsTool] : [])]
+  const judging = wake.kind === 'judge' || wake.kind === 'batch'
+  const candidates = new Set(wake.kind === 'judge' ? wake.subscriptionIds :
+    wake.kind === 'batch' ? wake.items.flatMap(item => item.kind === 'judge' ? item.subscriptionIds : []) : [])
+  const matchedSubscriptionIds = new Set(options.resume?.matchedSubscriptionIds ??
+    (judging ? previouslyMatchedSubscriptions(options.resume?.messages ?? [], candidates) : []))
+  const alreadyTriggered = wake.kind === 'batch' && wake.items.some(item => item.kind === 'subscription')
+  const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
-  const messages: AgentMessage[] = options.resume?.messages.slice() ?? [
+  const messages: AgentMessage[] = [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
+    ...(options.resume?.messages.slice(1) ?? []),
   ]
   /** 当前归属任务：工具没指定 jobId 时用它记账。 */
   let jobId = options.resume ? options.resume.jobId : initialJobId(store, wake)
@@ -108,6 +117,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   for (let round = 1; round <= maxRounds; round += 1) {
     if (!options.alive()) return false
     log('round', `第 ${round} 轮`)
+    const roundTools = pendingJudgment() ? tools.filter(tool => JUDGMENT_TOOLS.has(tool.name)) : tools
 
     /** 本轮模型回复。 */
     let reply
@@ -126,12 +136,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       if (!options.alive()) return false
       if (imageContext && !imageContextCurrent()) imageContext = undefined
       try {
-        reply = await llm.chat({ system, messages, tools, imageContext })
+        reply = await llm.chat({ system, messages, tools: roundTools, imageContext })
       } catch (error) {
         if (!imageContext?.some(block => block.type === 'image') || !options.alive() ||
             (error as { code?: string } | null)?.code !== 'UNSUPPORTED_CONTENT') throw error
         imageContext = [{ type: 'text', text: '当前模型拒绝接收图片附件，本轮仅处理文字。' }]
-        reply = await llm.chat({ system, messages, tools, imageContext })
+        reply = await llm.chat({ system, messages, tools: roundTools, imageContext })
       }
     } catch (error) {
       log('error', `模型请求失败：${messageOf(error)}`)
@@ -170,6 +180,13 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       let owner: string | null = null
       let suspended = false
       try {
+        const triggerId = call.name === 'triggerSubscription' && typeof call.args.id === 'string' ? call.args.id.trim() : ''
+        if (judging && call.name === 'triggerSubscription' && !candidates.has(triggerId)) {
+          throw new Error('只能触发本次唤醒中待判定的订阅')
+        }
+        if (pendingJudgment() && !JUDGMENT_TOOLS.has(call.name)) {
+          throw new Error('订阅尚未命中，只能查询信息或判定本次订阅')
+        }
         let outcome: ToolOutcome
         if (call.name === dshTool.name && options.dshTool) {
           const wordJob = call.args.deliverWord === true && (call.args.action === 'start' || call.args.action === 'continue')
@@ -245,6 +262,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         }
         returns = outcome.returns
         owner = outcome.jobId
+        if (judging && triggerId && returns.ok === true) matchedSubscriptionIds.add(triggerId)
       } catch (error) {
         returns = { ok: false, error: messageOf(error) }
       }
@@ -274,7 +292,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
       messages.push(toolMessage(call.id, returns))
     }
-    options.afterTools?.(messages.slice(), jobId)
+    options.afterTools?.({ messages: messages.slice(), jobId, matchedSubscriptionIds: [...matchedSubscriptionIds] })
   }
 
   log('stop', `达到最大轮数 ${maxRounds}，停止`)
@@ -293,6 +311,27 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     }
   }
   return false
+}
+
+/** 兼容尚未单独保存订阅命中 ID 的离线执行记录。 */
+function previouslyMatchedSubscriptions(messages: AgentMessage[], candidates: ReadonlySet<string>): Set<string> {
+  const matched = new Set<string>()
+  const calls = new Map<string, string>()
+  for (const message of messages) {
+    if (message.role === 'assistant') {
+      calls.clear()
+      for (const block of message.content) {
+        if (block.type !== 'tool-call' || block.name !== 'triggerSubscription') continue
+        const args = JSON.parse(block.arguments) as { id?: unknown }
+        if (typeof args.id === 'string' && candidates.has(args.id.trim())) calls.set(block.id, args.id.trim())
+      }
+    } else if (message.role === 'tool') {
+      const id = calls.get(message.toolCallId)
+      const result = message.content[0]
+      if (id && result?.type === 'text' && JSON.parse(result.text)?.ok === true) matched.add(id)
+    }
+  }
+  return matched
 }
 
 /** 获取本轮主人私聊和订阅判断所需的图片来源。 */

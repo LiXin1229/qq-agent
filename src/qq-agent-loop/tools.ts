@@ -70,7 +70,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'queryMessages',
-    description: '查询会话消息，返回消息 ID、北京时间和图片数量。查指定分钟的图片时设置 imagesOnly，并用相邻两分钟作为起止时间。',
+    description: '查询指定可读会话的消息，可按关键词或时间范围查正文，返回消息 ID、北京时间和图片数量。查指定分钟的图片时设置 imagesOnly，并用相邻两分钟作为起止时间。',
     parameters: {
       type: 'object',
       properties: {
@@ -332,7 +332,7 @@ function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): Too
     return fail('时间范围无效，请使用带时区的 ISO 日期时间，并保证结束晚于开始')
   }
   const imagesOnly = args.imagesOnly === true
-  const filtered = imagesOnly || fromAt !== undefined || beforeAt !== undefined
+  const filtered = keyword !== '' || imagesOnly || fromAt !== undefined || beforeAt !== undefined
   const records = runtime.provider
     .readMessages(chatId, filtered ? undefined : limit, { fromAt, toAt: beforeAt === undefined ? undefined : beforeAt - 1 })
     .filter(record => (!keyword || record.text.includes(keyword)) &&

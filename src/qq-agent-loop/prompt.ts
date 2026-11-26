@@ -22,7 +22,8 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
     '你是一个 QQ 助手，名字叫 Luma。你替主人处理 QQ 上的消息，既能直接聊天，也能长期跟踪事情。',
     '',
     '工作方式：',
-    '- 每一轮都会拿到完整现场（会话列表、最近消息、任务、订阅、定时、本条消息、触发来源），已知信息不用重复查询。',
+    '- 现场会附上触发会话的最近消息。定时没有触发会话。需要其他会话或更早的消息时，用 queryMessages 主动查询。',
+    '- 以本次触发来源为准。最近消息仅供理解上下文，不要把历史请求当成新指令重新执行。',
     '- 所有动作都通过工具完成；不要编造 chatId，一律使用现场列出的会话 id。',
     '- 需要跨多轮推进的事情，先用 job 工具建任务；之后用同一个 jobId 更新摘要和状态。',
     '- 需要某人确认信息时，用 ask 工具（发问题 + 自动建 reply 订阅），不要只发消息傻等。',
@@ -116,21 +117,17 @@ export function buildUserPrompt(input: {
   }
   lines.push('')
 
-  lines.push('# 最近消息')
-  let renderedChats = 0
-  for (const contact of contacts) {
-    const records = provider.readMessages(contact.chatId, MESSAGES_PER_CHAT)
-    if (records.length === 0) continue
-    renderedChats++
-    lines.push(`## ${contact.chatId} ${contact.name}`)
+  if (rec) {
+    lines.push('# 当前会话的最近消息')
+    const records = provider.readMessages(rec.chatId, MESSAGES_PER_CHAT)
+    if (!records.length) lines.push('（暂无消息）')
     for (const record of records) {
       const flags = [record.atBot ? '@我' : '', record.recalled ? '已撤回' : ''].filter(Boolean)
       const suffix = flags.length > 0 ? `（${flags.join('，')}）` : ''
       lines.push(`[${fmtTime(record.at)}] ${record.nick}(${record.uid}): ${record.text}${suffix}`)
     }
+    lines.push('')
   }
-  if (renderedChats === 0) lines.push('（暂无消息）')
-  lines.push('')
 
   lines.push('# 任务')
   /** DSH 任务资料仅进入当前账号的主人实时唤醒。 */
@@ -197,7 +194,7 @@ export function buildUserPrompt(input: {
 
   lines.push('# 触发来源')
   if (wake.kind === 'batch') {
-    lines.push('按顺序处理本批消息。subscription 项已命中，直接执行 triggerAction。judge 项按各自 subscriptionIds 判断，命中时调用 triggerSubscription。')
+    lines.push('按顺序处理本批消息。subscription 项已命中，直接执行 triggerAction。judge 项可以查询信息，按各自 subscriptionIds 判断，仅在命中时调用 triggerSubscription。')
     for (const item of wake.items) lines.push(JSON.stringify({ ...item, quotedMessage: quoteFor(item.rec) }))
   } else if (wake.kind === 'master') {
     lines.push('主人私聊消息（必定唤醒）。')
@@ -213,7 +210,7 @@ export function buildUserPrompt(input: {
     }
   } else if (wake.kind === 'judge') {
     lines.push(`存在待判定的订阅：${wake.subscriptionIds.join('、')}。`)
-    lines.push('如果本条消息满足其中某个订阅的条件，调用 triggerSubscription 并按其 triggerAction 继续；否则不要调用任何工具。')
+    lines.push('可以查询信息辅助判定。仅在本条消息满足所列订阅条件时调用 triggerSubscription，成功后按返回的 triggerAction 执行。无命中则结束本轮。')
   } else if (wake.kind === 'scheduler') {
     lines.push(wake.missedRunAt === undefined ? `定时 ${wake.schedulerId} 到点。`
       : `主人已确认补执行定时 ${wake.schedulerId}，原定时间 ${fmtTime(wake.missedRunAt)}。`)

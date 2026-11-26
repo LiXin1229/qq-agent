@@ -219,7 +219,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             }
             const subscriptionIds = item.subscriptionIds.filter(id => {
               const sub = store.subscription(id)
-              return sub?.status === 'active' && !store.jobEnded(sub.jobId)
+              return sub && (sub.status === 'active' || resume?.matchedSubscriptionIds?.includes(id)) && !store.jobEnded(sub.jobId)
             })
             return subscriptionIds.length ? [{ ...item, subscriptionIds }] : []
           })
@@ -293,8 +293,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
                 save()
               }
             } : undefined,
-            afterTools: entry.offline ? (messages, jobId) => {
-              entry.resume = { messages, jobId }
+            afterTools: entry.offline ? resume => {
+              entry.resume = resume
               entry.started = false
               save()
             } : undefined,

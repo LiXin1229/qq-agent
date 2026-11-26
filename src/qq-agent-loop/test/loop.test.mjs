@@ -127,6 +127,79 @@ test('单条和合并唤醒按会话读取超出最近消息窗口的引用原�
   }
 })
 
+test('订阅判定按需查消息，当前订阅命中前无法重复发送旧交付物或修改任务', async () => {
+  const [{ runWake }, { createStore }, { createMockQQ }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'), loadModule('mock-qq/index'),
+  ])
+  const now = () => 1795677796000
+  const mock = createMockQQ(now)
+  const store = createStore(now)
+  const ownerChatId = 'private:10000'
+  const chatId = 'group:30001'
+  const target = { kind: 'private', chatId: ownerChatId }
+  const job = store.createJob({ name: '悬赏提醒' })
+  const watch = (chatId, kind) => store.createSubscription({
+    title: '留意代课需求', jobId: job.id, scope: [{ kind, chatId, senders: null }],
+    trigger: { type: 'semantic', instruction: '有人求代课时命中' }, once: false, triggerAction: '通知主人',
+  })
+  const sub = watch(chatId, 'group')
+  const otherSub = watch(ownerChatId, 'private')
+  const ownerRequest = mock.send(ownerChatId, '10000', '写一个md文档')
+  for (let i = 0; i < 10; i++) mock.send(ownerChatId, '10000', '别的消息')
+  const rec = mock.send(chatId, '20001', '可代ppt')
+  const judge = { kind: 'judge', rec, subscriptionIds: [sub.id] }
+  const sendOld = call('sendMessage', { target, text: '悬赏群近7天清单.md 的文字版' }, 'duplicate')
+  const changeJob = call('job', { id: job.id, abstract: '旧文档已重发' })
+  const trigger = id => call('triggerSubscription', { id })
+  const options = { provider: mock.provider, store, now, alive: () => true, log() {} }
+  const sends = () => mock.provider.readMessages(ownerChatId).filter(row => row.uid === mock.provider.selfUin)
+
+  for (const wake of [judge, { kind: 'batch', rec, items: [judge] }]) {
+    let round = 0
+    await runWake({ ...options, llm: () => ({ async chat({ messages, tools }) {
+      assert.match(messages[0].content[0].text, /可代ppt/)
+      assert.doesNotMatch(messages[0].content[0].text, /写一个md文档|别的消息/)
+      assert.deepEqual(tools.map(tool => tool.name), ['queryContacts', 'queryMessages', 'queryJobs', 'triggerSubscription'])
+      if (++round === 1) return { text: '', toolCalls: [
+        trigger(otherSub.id), sendOld, changeJob,
+        call('queryMessages', { chatId: ownerChatId, keyword: ownerRequest.text, limit: 1 }),
+      ] }
+      const results = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content[0].text))
+      assert.deepEqual(results.map(result => result.ok), [false, false, false, true])
+      assert.equal(results[3].messages[0].text, ownerRequest.text)
+      return say('')
+    } }) }, wake)
+    assert.equal(round, 2)
+  }
+  assert.equal(sends().length, 0)
+  assert.equal(store.job(job.id).abstract, '')
+  assert.equal(store.subscription(otherSub.id).triggeredCount, 0)
+
+  const hit = mock.send(chatId, '20001', '求代周五下午体育课')
+  const notice = '悬赏提醒已命中'
+  let resume
+  await runWake({ ...options, maxRounds: 1, afterTools: saved => { resume = saved },
+    llm: () => scriptedLlm([{ text: '', toolCalls: [trigger(sub.id)] }]).client,
+  }, { ...judge, rec: hit })
+  assert.equal(store.subscription(sub.id).triggeredCount, 1)
+  assert.deepEqual(resume.matchedSubscriptionIds, [sub.id])
+  const { matchedSubscriptionIds: _, ...legacyResume } = resume
+  for (const saved of [resume, legacyResume]) await runWake({ ...options, resume: saved, llm: () => ({ async chat({ messages, tools }) {
+    assert.ok(tools.some(tool => tool.name === 'sendMessage'))
+    return messages.some(message => message.role === 'tool' && message.toolCallId === 'notify') ? say('') :
+      { text: '', toolCalls: [call('sendMessage', { target, text: notice }, 'notify')] }
+  } }) }, { ...judge, rec: hit })
+  assert.deepEqual(sends().map(row => row.text), [notice, notice])
+
+  const { buildUserPrompt } = await loadModule('qq-agent-loop/prompt')
+  const prompt = wake => buildUserPrompt({ ...options, now: now(), wake })
+  const privatePrompt = prompt({ kind: 'master', rec: ownerRequest, subscriptionIds: [] })
+  assert.match(privatePrompt, /别的消息/)
+  assert.doesNotMatch(privatePrompt, /可代ppt|求代周五下午体育课/)
+  const scheduledPrompt = prompt({ kind: 'scheduler', schedulerId: 'sch-1', jobId: null, triggerAction: '按时检查' })
+  assert.doesNotMatch(scheduledPrompt, /当前会话的最近消息|可代ppt|别的消息/)
+})
+
 test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1700000000000
