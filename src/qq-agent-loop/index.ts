@@ -98,7 +98,8 @@ export interface AgentLoop {
  */
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? Date.now
-  const { lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, restored } = openAgentState(options.stateFile, now)
+  const { lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, archive, archiveDue, archiveJobs, restored } =
+    openAgentState(options.stateFile, now)
   const files = options.stateFile ? createTaskFiles(options.stateFile, save, now) : undefined
   const windows = options.messageWindows ?? (options.windowFile ? createMessageWindows(options.windowFile, now) : undefined)
   const buffers = new Map<string, { entry: PendingWake; timer: ReturnType<typeof setTimeout> }>()
@@ -138,7 +139,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
   const dsh = options.dshSessions && createDshJobs({
     port: options.dshSessions, provider: options.provider, store, now, save, error: text => log('error', text),
-    files,
+    files, archivedJob: archive.job,
     isWaiting: jobId => pending.some(entry => !entry.started && entry.dshCall?.jobId === jobId),
     complete: completeDsh,
   })
@@ -267,6 +268,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             provider: options.provider,
             store,
             files,
+            queryHistory: archive.available ? args => archive.query(args, {
+              ownerUin: options.provider.ownerUin, botUin: options.provider.selfUin,
+            }) : undefined,
+            archiveJobs: archive.available && !entry.offline ? args =>
+              archiveJobs(args, options.provider.ownerUin, options.provider.selfUin) : undefined,
             canRead: options.canRead,
             llm: options.llm,
             now,
@@ -545,7 +551,15 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       ...store.subscriptions().filter(sub => sub.status === 'active').map(sub => sub.createdAt))
     startOffline()
   }
+  function maintainArchive(): void {
+    try {
+      archiveDue()
+    } catch (error) {
+      log('error', `历史任务归档失败：${error instanceof Error ? error.message : String(error)}`)
+    }
+  }
   const restartedAt = now()
+  maintainArchive()
   const recoveryGeneration = generation
   const recovery = restored ? recoverAgent({
     pending, arriving, store, restartedAt, handle, log, save, notifyOwner,
@@ -566,6 +580,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   }).catch((error) => {
     log('error', `恢复未完成，定时保持暂停：${String(error)}`)
   }) : Promise.resolve(schedulerRunner.start())
+  const archiveTimer = archive.available ? setInterval(() => {
+    if (!recovering && queue.size() === 0) maintainArchive()
+  }, 60_000) : undefined
+  archiveTimer?.unref()
 
   return {
     handle(rec) {
@@ -578,6 +596,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       clearWindows()
       save()
       closed = true
+      clearInterval(archiveTimer)
       generation += 1
       dsh?.close()
       schedulerRunner.stop()
@@ -625,6 +644,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       recoveryState.offline = undefined
       recoveryState.missedScheduleClarification = undefined
       arriving.length = 0
+      archive.reset()
       store.reset()
       pending.length = 0
       save()
@@ -635,7 +655,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     },
 
     tickSchedulers() {
-      if (!recovering && !closed) schedulerRunner.tick()
+      if (!recovering && !closed) {
+        if (queue.size() === 0) maintainArchive()
+        schedulerRunner.tick()
+      }
     },
 
     idle() {

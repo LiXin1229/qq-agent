@@ -37,6 +37,7 @@ function fixture(options = {}) {
   ]
   const provider = {
     ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    sendOwnerFile: options.sendOwnerFile,
     async sendMessage(target, text) {
       const mid = `sent-${sent.length + 1}`
       sent.push({ target, text, mid })
@@ -64,7 +65,7 @@ function fixture(options = {}) {
       return replies.shift() ?? { text: '', toolCalls: [] }
     },
   }
-  const agent = createAgentLoop({ provider, llm: () => model, dshSessions: port, stateFile: options.file })
+  const agent = createAgentLoop({ provider, llm: () => model, dshSessions: port, stateFile: options.file, now: options.now })
   let counter = 0
   return {
     agent, created, sent, submitted, runs, requests,
@@ -299,7 +300,8 @@ test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也�
   writeFileSync(outside, '其他文件')
   const file = join(dir, 'agent.json')
   const f = fixture({ file, workspaces: [{ id: 'w1', title: 'default-workspace', path: cwd }] })
-  t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  let restarted
+  t.after(() => { restarted?.agent.close(); f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
 
   await f.message('用 DSH 在 QQ Agent 工作区生成报告', { action: 'start', task: '生成可交付的报告', workspace: 'w1' })
   assert.match(f.submitted[0].text, /present/)
@@ -316,6 +318,28 @@ test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也�
   const result = JSON.parse(f.requests.at(-1).find(message => message.role === 'tool').content[0].text)
   assert.deepEqual(result.artifacts, [`jobs/${job.storageId}/${job.dsh.artifacts[0]}`])
   assert.deepEqual(result.skippedArtifacts, ['范围之外.txt'])
+
+  f.calls({ id: 'finish', name: 'job', args: { id: job.id, state: 'done', abstract: '报告已交付' } })
+  await f.message('报告任务完成了')
+  const endedAt = f.agent.snapshot().jobs[0].endedAt
+  f.agent.close()
+  const delivered = []
+  restarted = fixture({ file, now: () => endedAt + 3 * 86_400_000, async sendOwnerFile(owner, file, alive) {
+    assert.equal(alive(), true)
+    delivered.push({ owner, text: readFileSync(file.path, 'utf8') })
+  } })
+  await restarted.agent.idle()
+  assert.deepEqual(restarted.agent.snapshot().jobs, [])
+  restarted.calls(
+    { id: 'find', name: 'queryHistory', args: { keyword: '报告' } },
+    { id: 'list', name: 'dshSession', args: { action: 'files', jobId: job.id } },
+    { id: 'resend', name: 'dshSession', args: { action: 'sendFile', jobId: job.id } },
+  )
+  await restarted.message('重发之前的报告', undefined, { mid: 'msg-resend-after-archive' })
+  assert.equal(toolResult(restarted.requests.at(-1), 'find').records[0].fileCount, 1)
+  assert.equal(toolResult(restarted.requests.at(-1), 'list').files[0].name, '报告.md')
+  assert.equal(toolResult(restarted.requests.at(-1), 'resend').sent, true)
+  assert.deepEqual(delivered, [{ owner: '100', text: '本轮已完成的报告' }])
 })
 
 test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上传失败可重发', async t => {

@@ -66,7 +66,7 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
   return {
     readImage,
     /** 用已归档的任务内路径查找文件；始终核对目标真实位置。 */
-    async artifact(job: Job, id: string) {
+    async artifact(job: { storageId?: string; dsh?: { artifacts?: string[] } }, id: string) {
       if (!job.dsh?.artifacts?.includes(id) || !job.storageId || !/^[\da-f-]{36}$/i.test(job.storageId) ||
           !/^artifacts\/[\da-f]{16}\/[^/\\:]+$/i.test(id)) return null
       try {

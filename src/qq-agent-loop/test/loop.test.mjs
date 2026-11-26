@@ -1464,3 +1464,167 @@ test('offline range resolves owner calendar expressions at Shanghai midnight', a
   assert.equal(choose({ action: 'skip' }), 'skip')
   assert.throws(() => choose({ date: '2026-02-30' }))
 })
+
+test('已结束任务在 72 小时后移出热区，历史跨重启可查且任务编号不重用', async t => {
+  const [{ createAgentLoop }, { openAgentState }] = await Promise.all([
+    loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/persistence'),
+  ])
+  const dir = mkdtempSync(join(tmpdir(), 'qq-agent-archive-'))
+  const stateFile = join(dir, 'agent.json')
+  const archiveFile = join(dir, 'agent-archive.json')
+  const day = 86_400_000
+  let clock = Date.parse('2026-11-20T10:00:00+08:00')
+  const now = () => clock
+  const seed = openAgentState(stateFile, now)
+  const job = seed.store.createJob({ name: '旧报告', state: 'running', abstract: '已交付' })
+  const subscription = seed.store.createSubscription({ jobId: job.id, title: '等复核', scope: [],
+    trigger: { type: 'keyword', keywords: [] }, once: false, triggerAction: '原订阅动作' })
+  const scheduler = seed.store.createScheduler({ jobId: null, title: '独立提醒', trigger: { type: 'once', at: clock + 1000 },
+    triggerAction: '原定时动作', nextRunAt: clock + 1000 })
+  seed.store.updateJob(job.id, { state: 'done' })
+  seed.store.updateScheduler(scheduler.id, { status: 'ended', nextRunAt: null })
+  const endedAt = clock
+  clock += day
+  seed.store.addToolResult(job.id, { name: 'job', params: {}, returns: { detail: '原始工具明细' }, at: clock })
+  seed.save()
+
+  const requests = []
+  const replies = []
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    sendMessage: async () => ({ ok: true, mid: 'sent' }) }
+  const options = { provider, stateFile, now, llm: () => ({
+    async chat(request) {
+      requests.push(structuredClone(request))
+      return replies.shift() ?? say('')
+    },
+  }) }
+  let runtime = createAgentLoop(options)
+  t.after(() => { runtime.close(); rmSync(dir, { recursive: true, force: true }) })
+  let serial = 0
+  async function message(...toolCalls) {
+    replies.push({ text: '', toolCalls })
+    const mid = String(++serial)
+    runtime.handle({ kind: 'private', chatId: 'private:100', uid: '100', nick: '主人', at: now(), src: 'live',
+      mid, seq: serial, text: '查历史', recalled: false, segs: ['text'] })
+    await runtime.idle()
+  }
+  function output(id) {
+    const item = requests.at(-1).messages.find(message => message.toolCallId === id)
+    return JSON.parse(item.content[0].text)
+  }
+
+  clock = endedAt + 3 * day - 1
+  await runtime.idle()
+  runtime.tickSchedulers()
+  assert.equal(runtime.snapshot().jobs.length, 1)
+  await message(call('queryHistory', { keyword: '报告' }, 'recent'), call('queryJobs', {}, 'list'),
+    call('queryJobs', { id: job.id, toolResultOffset: 0 }, 'ledger'))
+  assert.doesNotMatch(requests[0].messages[0].content[0].text, /旧报告|等复核|独立提醒/)
+  assert.deepEqual(output('recent').records.map(record => record.id), [job.id])
+  assert.equal(output('list').jobs[0].toolExecutionCount, 1)
+  assert.equal(output('list').jobs[0].toolExecutionResults, undefined)
+  assert.equal(output('ledger').job.toolExecutionResults[0].returns.detail, '原始工具明细')
+
+  clock++
+  runtime.tickSchedulers()
+  const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
+  assert.deepEqual([saved.jobs, saved.subscriptions, saved.schedulers], [[], [], []])
+  const cold = readFileSync(archiveFile, 'utf8')
+  assert.doesNotMatch(cold, /原始工具明细|原订阅动作|原定时动作/)
+  assert.deepEqual(JSON.parse(cold).map(record => record.id), [job.id, subscription.id, scheduler.id])
+
+  runtime.close()
+  runtime = createAgentLoop(options)
+  await runtime.idle()
+  await message(call('queryHistory', { fromTime: '2026-11-20T00:00:00+08:00' }, 'old'),
+    call('job', { name: '再做一次报告', state: 'running' }, 'new'))
+  assert.equal(output('old').records.length, 3)
+  assert.equal(output('new').id, 'job-2')
+  runtime.reset()
+  assert.deepEqual(JSON.parse(readFileSync(archiveFile, 'utf8')), [])
+})
+
+test('冷区已写入但热区保存失败时，重试不会丢失或重复归档记录', async t => {
+  const [{ openArchive }, { createStore }] = await Promise.all([
+    loadModule('qq-agent-loop/archive'), loadModule('qq-agent-loop/store'),
+  ])
+  const dir = mkdtempSync(join(tmpdir(), 'qq-agent-archive-retry-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const store = createStore(() => 1)
+  const job = store.createJob({ name: '只归档一次', state: 'stopped' })
+  const archive = openArchive(join(dir, 'agent.json'), store)
+  const now = 3 * 86_400_000 + 1
+  assert.throws(() => archive.archiveDue(now, new Set(), () => { throw new Error('热区写入失败') }), /热区写入失败/)
+  assert.equal(store.job(job.id), job)
+  assert.equal(archive.job(job.id), undefined)
+  archive.archiveDue(now, new Set(), () => {})
+  assert.equal(store.job(job.id), null)
+  const history = archive.query({}, { ownerUin: '100', botUin: '200' })
+  assert.deepEqual(history.records.map(record => record.id), [job.id])
+})
+
+test('主人可以立即归档单项或全部已结束任务，群消息不能触发归档', async t => {
+  const [{ createAgentLoop }, { openAgentState }] = await Promise.all([
+    loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/persistence'),
+  ])
+  const dir = mkdtempSync(join(tmpdir(), 'qq-agent-manual-archive-'))
+  const stateFile = join(dir, 'agent.json')
+  const now = () => Date.parse('2026-11-26T20:00:00+08:00')
+  const seed = openAgentState(stateFile, now)
+  const first = seed.store.createJob({ name: '交付报告', state: 'running' })
+  const second = seed.store.createJob({ name: '停止跟进', state: 'stopped' })
+  const active = seed.store.createJob({ name: '进行中', state: 'running' })
+  const groupScope = [{ kind: 'group', chatId: 'group:300', senders: null }]
+  const subscribe = (jobId, title) => seed.store.createSubscription({ jobId, title, scope: groupScope,
+    trigger: { type: 'keyword', keywords: [] }, once: false, triggerAction: '处理提醒' })
+  const linked = subscribe(first.id, '报告通知')
+  const standalone = subscribe(null, '独立订阅')
+  const live = subscribe(active.id, '触发群消息')
+  const schedule = seed.store.createScheduler({ jobId: first.id, title: '检查报告',
+    trigger: { type: 'once', at: now() + 60_000 }, triggerAction: '检查资料', nextRunAt: now() + 60_000 })
+  seed.store.updateJob(first.id, { state: 'done' })
+  seed.store.updateSubscription(standalone.id, { status: 'ended' })
+  seed.save()
+
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    sendMessage: async () => ({ ok: true, mid: 'sent' }) }
+  const requests = []
+  let args
+  const runtime = createAgentLoop({ stateFile, provider, now, llm: () => ({
+    async chat(request) {
+      requests.push(structuredClone(request))
+      return request.messages.length === 1 ? { text: '', toolCalls: [call('archiveJobs', args)] } : say('')
+    },
+  }) })
+  t.after(() => { runtime.close(); rmSync(dir, { recursive: true, force: true }) })
+  await runtime.idle()
+
+  let seq = 0
+  async function request(text, toolArgs, kind = 'private') {
+    args = toolArgs
+    requests.length = 0
+    const mid = String(++seq)
+    runtime.handle({ kind, chatId: kind === 'private' ? 'private:100' : 'group:300', uid: '100', nick: '主人',
+      at: now(), src: 'live', mid, seq, text, recalled: false, segs: ['text'] })
+    await runtime.idle()
+    const result = requests.at(-1).messages.find(message => message.role === 'tool')
+    return JSON.parse(result.content[0].text)
+  }
+
+  assert.equal((await request('归档', { all: true }, 'group')).ok, false)
+  assert.equal(requests[0].tools.some(tool => tool.name === 'archiveJobs'), false)
+  assert.equal((await request('归档', {})).ok, false)
+  assert.match((await request('归档进行中的任务', { jobId: active.id })).error, /尚未结束/)
+  assert.deepEqual(await request('归档交付报告', { jobId: first.id }), { ok: true, archivedCount: 1, jobId: first.id })
+  assert.deepEqual(runtime.snapshot().jobs.map(job => job.id), [second.id, active.id])
+  assert.equal((await request('再归档交付报告', { jobId: first.id })).alreadyArchived, true)
+  assert.deepEqual(await request('归档', { all: true }), { ok: true, archivedCount: 1 })
+  assert.match(requests[0].system, /只说「归档」时传 all: true/)
+
+  const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
+  assert.deepEqual(saved.jobs.map(job => job.id), [active.id])
+  assert.deepEqual(saved.subscriptions.map(item => item.id), [standalone.id, live.id])
+  assert.deepEqual(saved.schedulers, [])
+  const records = JSON.parse(readFileSync(join(dir, 'agent-archive.json'), 'utf8'))
+  assert.deepEqual(records.map(record => record.id), [first.id, linked.id, schedule.id, second.id])
+})

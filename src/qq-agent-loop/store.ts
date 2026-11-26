@@ -108,6 +108,8 @@ export interface EntityStore {
   createScheduler(input: CreateSchedulerInput): Scheduler
   /** 更新定时；不存在返回 null。 */
   updateScheduler(id: string, patch: UpdateSchedulerInput): Scheduler | null
+  entities(): StoredEntities
+  replaceEntities(entities: StoredEntities): void
   /** 清空全部实体（面板「重置模拟」用）。 */
   reset(): void
 }
@@ -121,6 +123,7 @@ export interface StoredEntities {
   jobs: Job[]
   subscriptions: Subscription[]
   schedulers: Scheduler[]
+  sequences?: { job: number; subscription: number; scheduler: number }
 }
 
 function normalizeWatchScope(scope: Subscription['scope'][number]): Subscription['scope'][number] {
@@ -130,7 +133,7 @@ function normalizeWatchScope(scope: Subscription['scope'][number]): Subscription
   return scope
 }
 
-export function createStore(now: () => number, initial?: StoredEntities): EntityStore {
+export function createStore(now: () => number, initial?: StoredEntities, legacyEndedAt = now()): EntityStore {
   /** 全部任务，保持创建顺序。 */
   let jobList: Job[] = initial?.jobs ?? []
   /** 全部订阅，保持创建顺序。 */
@@ -140,12 +143,18 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
   })) ?? []
   /** 全部定时，保持创建顺序。 */
   let schedulerList: Scheduler[] = initial?.schedulers ?? []
+  for (const job of jobList) {
+    if (isJobTerminal(job.state)) job.endedAt ??= job.updatedAt
+  }
+  for (const item of [...subscriptionList, ...schedulerList]) {
+    if (item.status === 'ended') item.endedAt ??= legacyEndedAt
+  }
   /** job 的自增序号。 */
-  let jobSeq = jobList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), 0)
+  let jobSeq = jobList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), initial?.sequences?.job ?? 0)
   /** subscription 的自增序号。 */
-  let subscriptionSeq = subscriptionList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), 0)
+  let subscriptionSeq = subscriptionList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), initial?.sequences?.subscription ?? 0)
   /** scheduler 的自增序号。 */
-  let schedulerSeq = schedulerList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), 0)
+  let schedulerSeq = schedulerList.reduce((max, item) => Math.max(max, Number(item.id.split('-')[1])), initial?.sequences?.scheduler ?? 0)
 
   return {
     jobs() {
@@ -168,6 +177,7 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
         createdAt: at,
         updatedAt: at,
       }
+      if (isJobTerminal(job.state)) job.endedAt = at
       jobList.push(job)
       return job
     },
@@ -185,20 +195,24 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
 
       const closed: ClosedEntities = { subscriptions: [], schedulers: [] }
       if (!wasTerminal && isJobTerminal(job.state)) {
+        job.endedAt = job.updatedAt
         // 任务结束：该任务名下的活跃订阅与定时一并关闭（定时还要清掉 nextRunAt，避免继续上弦）
         for (const subscription of subscriptionList) {
           if (subscription.jobId !== id || subscription.status !== 'active') continue
           subscription.status = 'ended'
+          subscription.endedAt = job.endedAt
           closed.subscriptions.push(subscription.id)
         }
         for (const scheduler of schedulerList) {
           if (scheduler.jobId !== id || scheduler.status !== 'active') continue
           scheduler.status = 'ended'
+          scheduler.endedAt = job.endedAt
           scheduler.nextRunAt = null
           delete scheduler.missedRunAt
           closed.schedulers.push(scheduler.id)
         }
       }
+      if (!isJobTerminal(job.state)) delete job.endedAt
       return { job, closed }
     },
 
@@ -245,6 +259,8 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
     updateSubscription(id, patch) {
       const subscription = subscriptionList.find((item) => item.id === id)
       if (!subscription) return null
+      if (patch.status === 'ended' && subscription.status !== 'ended') subscription.endedAt = now()
+      if (patch.status === 'active') delete subscription.endedAt
       if (patch.status !== undefined) subscription.status = patch.status
       if (patch.triggeredCount !== undefined) subscription.triggeredCount = patch.triggeredCount
       if (patch.lastTriggeredAt !== undefined) subscription.lastTriggeredAt = patch.lastTriggeredAt
@@ -279,6 +295,8 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
     updateScheduler(id, patch) {
       const scheduler = schedulerList.find((item) => item.id === id)
       if (!scheduler) return null
+      if (patch.status === 'ended' && scheduler.status !== 'ended') scheduler.endedAt = now()
+      if (patch.status === 'active') delete scheduler.endedAt
       if (patch.status !== undefined) scheduler.status = patch.status
       if (patch.nextRunAt !== undefined) scheduler.nextRunAt = patch.nextRunAt
       if (patch.status === 'ended' || patch.missedRunAt === null) delete scheduler.missedRunAt
@@ -286,6 +304,17 @@ export function createStore(now: () => number, initial?: StoredEntities): Entity
       if (patch.lastRunAt !== undefined) scheduler.lastRunAt = patch.lastRunAt
       if (patch.runCount !== undefined) scheduler.runCount = patch.runCount
       return scheduler
+    },
+
+    entities() {
+      return { jobs: jobList, subscriptions: subscriptionList, schedulers: schedulerList,
+        sequences: { job: jobSeq, subscription: subscriptionSeq, scheduler: schedulerSeq } }
+    },
+
+    replaceEntities({ jobs, subscriptions, schedulers }) {
+      jobList = jobs
+      subscriptionList = subscriptions
+      schedulerList = schedulers
     },
 
     reset() {

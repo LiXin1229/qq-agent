@@ -16,6 +16,7 @@ import { dshTool } from './dsh-jobs.js'
 import type { PendingWake } from './persistence.js'
 import type { AgentEventKind, WakeCause } from './types.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
+import { archiveJobsTool, queryHistoryTool } from './archive.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
@@ -23,6 +24,8 @@ export interface LoopOptions {
   beforeEffects?: () => void
   afterTools?: (messages: AgentMessage[], jobId: string | null) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
+  queryHistory?: (args: Record<string, unknown>) => Record<string, unknown>
+  archiveJobs?: (args: Record<string, unknown>) => Record<string, unknown>
   dshTool?: (args: Record<string, unknown>, jobId: string | null, suspend: (jobId: string) => void,
     imageRequirements?: string) => Promise<ToolOutcome>
   suspendDsh?: (messages: AgentMessage[], call: NonNullable<PendingWake['dshCall']>) => void
@@ -64,9 +67,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     wake.kind === 'master' && wake.rec.src === 'live' && !wake.rec.recalled &&
     wake.rec.chatId === `private:${ownerUin}` && wake.rec.uid === ownerUin)
   const canQueryImages = () => Boolean(provider.readImages && isCurrentOwnerWake())
-  const system = buildSystemPrompt(Boolean(options.dshTool), canQueryImages())
+  const history = Boolean(options.queryHistory && isCurrentOwnerWake())
+  const manualArchive = Boolean(options.archiveJobs && isCurrentOwnerWake())
+  const system = buildSystemPrompt(Boolean(options.dshTool), canQueryImages(), history, manualArchive)
   const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
-    ...(canQueryImages() ? [readMessageImagesTool] : [])]
+    ...(canQueryImages() ? [readMessageImagesTool] : []), ...(history ? [queryHistoryTool] : []),
+    ...(manualArchive ? [archiveJobsTool] : [])]
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = options.resume?.messages.slice() ?? [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
@@ -187,6 +193,10 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           }, requirements.length ? requirements.join('\n') : undefined)
         } else if (call.name === rangeTool.name && options.chooseRange) {
           outcome = { returns: options.chooseRange(call.args), jobId: null }
+        } else if (call.name === queryHistoryTool.name && options.queryHistory && isCurrentOwnerWake()) {
+          outcome = { returns: options.queryHistory(call.args), jobId: null }
+        } else if (call.name === archiveJobsTool.name && manualArchive && options.archiveJobs && isCurrentOwnerWake()) {
+          outcome = { returns: options.archiveJobs(call.args), jobId: null }
         } else if (call.name === readMessageImagesTool.name) {
           const { chatId, mid, refresh } = call.args
           const readImages = provider.readImages?.bind(provider)

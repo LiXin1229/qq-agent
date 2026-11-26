@@ -7,6 +7,7 @@ import type { ChatProvider } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { Subscription, WakeCause } from './types.js'
 import { DEFAULT_TIMEZONE, formatZoned } from './cron.js'
+import { isJobTerminal } from './store.js'
 
 /** 每个会话在提示词里带多少条最近消息。 */
 const MESSAGES_PER_CHAT = 8
@@ -15,7 +16,7 @@ const MESSAGES_PER_CHAT = 8
  * 系统提示词：角色 + 工具使用规则。
  * @returns 固定文案。
  */
-export function buildSystemPrompt(dsh = false, groupImages = false): string {
+export function buildSystemPrompt(dsh = false, groupImages = false, history = false, manualArchive = false): string {
   return [
     '你是一个 QQ 助手，名字叫 Luma。你替主人处理 QQ 上的消息，既能直接聊天，也能长期跟踪事情。',
     '',
@@ -37,6 +38,12 @@ export function buildSystemPrompt(dsh = false, groupImages = false): string {
     '- 任务状态含义：needs_info 缺信息、running 推进中、done 完成、stopped 停止。任务有新进展就及时更新 abstract。',
     '- 任务设成 done / stopped 时，系统会自动把它关联的订阅和定时置为 ended；工具会回显 closed 列表，不用再手动取消。',
     '- 不要给已结束的任务创建订阅 / 定时（会被拒绝）；要接着做就先把任务改回 running，之前关闭的订阅 / 定时不会自动恢复，需要重新创建。',
+    ...(history ? [
+      '- 主人问以前做过的事时，用 queryHistory 按时间与关键词查已结束的任务、订阅和定时。要重做历史任务时新建任务。',
+    ] : []),
+    ...(manualArchive ? [
+      '- 主人在当前私聊中明确要求归档时，调用 archiveJobs。只说「归档」时传 all: true；指定任务时传 jobId，按名称指定时先用 queryJobs 核对任务。按工具返回简短汇报归档结果。',
+    ] : []),
     '- 普通消息需要回应时才调用 sendMessage；群里没 @ 你的闲聊不要插话。',
     '- 最后一轮如果你有话要说，且当前是主人私聊，可以直接输出文字（会发给主人）；其他场景请用 sendMessage。',
     '- 发送到 QQ 的正文、提问和最终回复都用纯文本。用换行分段，用【小标题】、「重点」、• 或 1. 排版，链接直接给出网址，表格改为分条列出。需要逐字保留代码或 Markdown 原文时，用围栏代码块包裹。',
@@ -116,7 +123,7 @@ export function buildUserPrompt(input: {
     const job = id ? store.job(id) : null
     return !job?.dsh || (input.dsh && job.dsh.ownerUin === provider.ownerUin && job.dsh.botUin === provider.selfUin)
   }
-  const jobs = store.jobs().filter(job => canSee(job.id))
+  const jobs = store.jobs().filter(job => !isJobTerminal(job.state) && canSee(job.id))
   const dshQuestionIds = new Set(store.jobs().flatMap(job => job.dsh?.question?.subscriptionId ? [job.dsh.question.subscriptionId] : []))
   const ordinarySubscriptions = (ids: string[]) => ids.filter(id => !dshQuestionIds.has(id))
   if (jobs.length === 0) lines.push('（暂无任务）')
@@ -130,7 +137,7 @@ export function buildUserPrompt(input: {
   lines.push('')
 
   lines.push('# 订阅')
-  const subscriptions = store.subscriptions().filter(item => canSee(item.jobId) && !dshQuestionIds.has(item.id))
+  const subscriptions = store.subscriptions().filter(item => item.status === 'active' && canSee(item.jobId) && !dshQuestionIds.has(item.id))
   if (subscriptions.length === 0) lines.push('（暂无订阅）')
   for (const subscription of subscriptions) {
     lines.push(`- ${subscription.id} [${subscription.status}] ${subscription.title}`)
@@ -141,7 +148,7 @@ export function buildUserPrompt(input: {
   lines.push('')
 
   lines.push('# 定时')
-  const schedulers = store.schedulers()
+  const schedulers = store.schedulers().filter(item => item.status === 'active')
   if (schedulers.length === 0) lines.push('（暂无定时）')
   for (const scheduler of schedulers) {
     lines.push(`- ${scheduler.id} [${scheduler.status}] ${scheduler.title}`)

@@ -87,10 +87,13 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'queryJobs',
-    description: '查询任务列表；传 id 时查单个任务（含完整工具执行账本）。',
+    description: '查询当前任务列表；传 id 时查单个任务。排查执行过程时传 id 和 toolResultOffset 查看工具记录。',
     parameters: {
       type: 'object',
-      properties: { id: { type: 'string', description: '任务 id，例如 job-1' } },
+      properties: {
+        id: { type: 'string', description: '任务 id，例如 job-1' },
+        toolResultOffset: { type: 'integer', minimum: 0, description: '从最新记录起分页，从 0 开始。省略时只返回工具执行次数。' },
+      },
       additionalProperties: false,
     },
   },
@@ -366,14 +369,25 @@ function queryTime(value: unknown): number | undefined {
  * @returns 任务列表或单个任务。
  */
 function queryJobs(args: Record<string, unknown>, runtime: ToolRuntime): ToolOutcome {
+  function summary({ toolExecutionResults, ...job }: Job) {
+    return { ...job, toolExecutionCount: toolExecutionResults.length }
+  }
   const id = asText(args.id)
   if (id) {
     const job = runtime.store.job(id)
     if (!job || !canSeeJob(runtime, job)) return fail(`任务不存在：${id}`)
     const imageSources = runtime.jobImages?.(job)
-    return ok({ job, ...(imageSources?.length ? { imageSources } : {}) })
+    const offset = args.toolResultOffset
+    const result = summary(job)
+    const imageContext = imageSources?.length ? { imageSources } : {}
+    if (offset === undefined) return ok({ job: result, ...imageContext })
+    if (typeof offset !== 'number' || !Number.isSafeInteger(offset) || offset < 0) return fail('toolResultOffset 必须是非负整数')
+    const end = Math.max(0, result.toolExecutionCount - offset)
+    const toolExecutionResults = job.toolExecutionResults.slice(Math.max(0, end - 10), end).reverse()
+    return ok({ job: { ...result, toolExecutionResults }, ...imageContext,
+      ...(end > toolExecutionResults.length ? { nextToolResultOffset: offset + toolExecutionResults.length } : {}) })
   }
-  return ok({ jobs: runtime.store.jobs().filter(job => canSeeJob(runtime, job)) })
+  return ok({ jobs: runtime.store.jobs().filter(job => canSeeJob(runtime, job)).map(summary) })
 }
 
 /**

@@ -42,6 +42,8 @@ export interface Job {
   toolExecutionResults: ToolExecutionResult[]
   createdAt: number
   updatedAt: number
+  /** 最近一次进入结束状态的时间。 */
+  endedAt?: number
   /** 仅 QQ 发起的 DSH 任务有此字段。 */
   dsh?: DshJob
 }
@@ -111,6 +113,7 @@ export interface Subscription {
   /** 最近一次触发时间（ms）；从未触发为 null。 */
   lastTriggeredAt: number | null
   createdAt: number
+  endedAt?: number
 }
 
 /** 定时触发条件：一次性时间点 / cron 周期。 */
@@ -143,6 +146,7 @@ export interface Scheduler {
   /** 已触发次数。 */
   runCount: number
   createdAt: number
+  endedAt?: number
 }
 
 /** 一次唤醒的来源。 */

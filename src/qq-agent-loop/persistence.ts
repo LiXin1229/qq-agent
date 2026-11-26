@@ -7,6 +7,7 @@ import type { WakeCause } from './types.js'
 import type { AgentMessage } from './llm.js'
 import type { MissedClarification } from './missed-schedules.js'
 import type { OfflineRequest } from './offline.js'
+import { openArchive } from './archive.js'
 
 export interface PendingWake {
   wake: WakeCause
@@ -33,17 +34,60 @@ export function openAgentState(file: string | undefined, now: () => number) {
   }
   const saved: Saved | undefined = file && existsSync(file)
     ? JSON.parse(readFileSync(file, 'utf8')) : undefined
-  const lastOnlineAt = saved?.lastOnlineAt ?? (file && saved ? Math.min(now(), statSync(file).mtimeMs) : now())
-  const store = createStore(now, saved)
+  const at = now()
+  const lastSavedAt = file && saved ? Math.min(at, statSync(file).mtimeMs) : at
+  const lastOnlineAt = saved?.lastOnlineAt ?? lastSavedAt
+  // 旧订阅、定时缺结束时间，最后落盘时间是它们已结束的最晚时间。
+  const store = createStore(now, saved, Math.min(lastOnlineAt, at))
+  const archive = openArchive(file, store)
   const recoveryState = { offline: saved?.offline, missedScheduleClarification: saved?.missedScheduleClarification }
   const pending = saved?.pending ?? []
   const seen = new Set(saved?.seen)
-  function save(): void {
+  function writeState(entities: StoredEntities): void {
     if (file) writeJson(file, {
-      jobs: store.jobs(), subscriptions: store.subscriptions(), schedulers: store.schedulers(),
+      ...entities,
       lastOnlineAt: now(), offline: recoveryState.offline,
       missedScheduleClarification: recoveryState.missedScheduleClarification, pending, seen: [...seen],
     })
+  }
+
+  function save(): void {
+    writeState(store.entities())
+  }
+
+  function protectedArchiveIds(): Set<string> {
+    const protectedIds = new Set<string>()
+    function protect(id: string | null | undefined): void {
+      if (id) protectedIds.add(id)
+    }
+    function protectWake(wake: WakeCause): void {
+      switch (wake.kind) {
+        case 'batch': wake.items.forEach(protectWake); break
+        case 'master':
+          wake.subscriptionIds.forEach(protect)
+          wake.followups?.forEach(message => message.subscriptionIds.forEach(protect))
+          break
+        case 'judge': wake.subscriptionIds.forEach(protect); break
+        case 'scheduler': protect(wake.schedulerId); protect(wake.jobId); break
+        case 'subscription': protect(wake.subscriptionId); protect(wake.jobId); break
+      }
+    }
+    for (const entry of pending) {
+      if (entry.started) continue
+      protectWake(entry.wake)
+      protect(entry.resume?.jobId)
+      protect(entry.dshCall?.jobId)
+    }
+    for (const id of protectedIds) protect(store.subscription(id)?.jobId ?? store.scheduler(id)?.jobId)
+    return protectedIds
+  }
+
+  function archiveDue(): void {
+    archive.archiveDue(now(), protectedArchiveIds(), writeState)
+  }
+
+  function archiveJobs(args: Record<string, unknown>, ownerUin: string, botUin: string): Record<string, unknown> {
+    return archive.archiveJobs(args, { ownerUin, botUin }, protectedArchiveIds(), writeState)
   }
 
   function recordKey(rec: FeedRecord) {
@@ -56,5 +100,6 @@ export function openAgentState(file: string | undefined, now: () => number) {
     return true
   }
 
-  return { lastOnlineAt, hasSeen: (rec: FeedRecord) => seen.has(recordKey(rec)), recoveryState, store, pending, save, accept, restored: Boolean(saved) }
+  return { lastOnlineAt, hasSeen: (rec: FeedRecord) => seen.has(recordKey(rec)), recoveryState, store, pending,
+    save, accept, archive, archiveDue, archiveJobs, restored: Boolean(saved) }
 }
