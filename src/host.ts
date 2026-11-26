@@ -103,6 +103,7 @@ export function apply(ctx: HostContext): void {
     return createAgentLoop({
       ...options,
       windowFile,
+      ownerRoundBudget: () => control.config().config.ownerRoundBudget,
       llm: () =>
         createHostLlm({
           getLlm: () => ctx.get('llm') as HostLlmService | undefined,

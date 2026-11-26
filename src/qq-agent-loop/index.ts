@@ -12,6 +12,7 @@ import { backlogRecords, AUTO_OFFLINE_LIMIT, pullOffline, resolveRange, clearOff
 import { openAgentState, type PendingWake } from './persistence.js'
 import { recoverAgent } from './recovery.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
+import type { OwnerRoundBudget } from '../core/config.js'
 import type { LlmClient } from './llm.js'
 import type { ChatProvider } from './ports.js'
 import { createSerialQueue } from './queue.js'
@@ -59,7 +60,6 @@ export interface AgentLoopOptions {
   now?: () => number
   /** 额外日志出口（宿主 logger）。 */
   log?: (line: string) => void
-  /** 单次唤醒最多跑几轮，默认 6。 */
   messageWindows?: ReturnType<typeof createMessageWindows>
   windowFile?: string
   readOfflineFeed?: (chatId: string) => FeedRecord[]
@@ -72,7 +72,9 @@ export interface AgentLoopOptions {
   canRead?: (chatId: string) => boolean
   /** 只有真实 QQ 入口接入宿主 DSH 会话。 */
   dshSessions?: DshSessionPort
+  /** 固定轮数覆盖，用于直接控制执行预算的调用方。 */
   maxRounds?: number
+  ownerRoundBudget?: () => OwnerRoundBudget
 }
 
 /** agent 运行时。 */
@@ -277,6 +279,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             llm: options.llm,
             now,
             maxRounds: options.maxRounds,
+            ownerRoundBudget: options.ownerRoundBudget?.(),
             checkpoint: save,
             dshTool: dsh && dshMessages.length ? (args, jobId, suspend, requirements) =>
               dsh.execute(args, jobId, dshMessages, () => gen === generation, suspend, requirements) : undefined,

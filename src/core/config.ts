@@ -19,6 +19,26 @@ export interface SnowLumaConfig {
   passwordAuto: boolean
 }
 
+export interface OwnerRoundBudget {
+  softRounds: number
+  hardRounds: number
+  noProgressRounds: number
+}
+
+export const DEFAULT_OWNER_ROUND_BUDGET: OwnerRoundBudget = { softRounds: 8, hardRounds: 12, noProgressRounds: 3 }
+
+function normalizeOwnerRoundBudget(raw: unknown, fallback = DEFAULT_OWNER_ROUND_BUDGET): OwnerRoundBudget {
+  const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
+  const positive = (value: unknown, defaultValue: number) =>
+    typeof value === 'number' && Number.isSafeInteger(value) && value > 0 ? value : defaultValue
+  const hardRounds = positive(src.hardRounds, fallback.hardRounds)
+  return {
+    softRounds: Math.min(positive(src.softRounds, fallback.softRounds), hardRounds),
+    hardRounds,
+    noProgressRounds: positive(src.noProgressRounds, fallback.noProgressRounds),
+  }
+}
+
 /** 插件全部配置。 */
 export interface LumaConfig {
   /** 机器人 QQ 号；用来在 SnowLuma 里认出该注入哪个 QQ 进程。 */
@@ -27,6 +47,7 @@ export interface LumaConfig {
   userQQ: string
   /** 插件装载（= 启动 DSH）时用已保存的机器人号自动接入；面板开关，默认关。 */
   autoAttach: boolean
+  ownerRoundBudget: OwnerRoundBudget
   snowluma: SnowLumaConfig
 }
 
@@ -35,6 +56,7 @@ export const DEFAULT_CONFIG: LumaConfig = {
   botQQ: '',
   userQQ: '',
   autoAttach: false,
+  ownerRoundBudget: DEFAULT_OWNER_ROUND_BUDGET,
   snowluma: { dir: '', autoStart: false, webuiPort: 5099, webuiPassword: '', passwordAuto: false },
 }
 
@@ -83,6 +105,7 @@ export function normalizeConfig(raw: unknown): LumaConfig {
     userQQ: asString(src.userQQ),
     // 自动接入依赖 SnowLuma 在运行：没开自动启动时这个开关没有意义，统一收成 false
     autoAttach: autoStart ? asBoolean(src.autoAttach, DEFAULT_CONFIG.autoAttach) : false,
+    ownerRoundBudget: normalizeOwnerRoundBudget(src.ownerRoundBudget),
     snowluma: {
       dir: asString(snowluma.dir),
       autoStart,
@@ -119,6 +142,7 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
     userQQ: pick(src, 'userQQ', base.userQQ),
     // 自动接入依赖 SnowLuma 在运行：没开自动启动时这个开关没有意义，统一收成 false
     autoAttach: autoStart ? pickBoolean(src, 'autoAttach', base.autoAttach) : false,
+    ownerRoundBudget: normalizeOwnerRoundBudget(src.ownerRoundBudget, base.ownerRoundBudget),
     snowluma: {
       dir: pick(snowluma, 'dir', base.snowluma.dir),
       autoStart,

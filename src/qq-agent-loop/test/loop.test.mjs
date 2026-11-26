@@ -267,6 +267,109 @@ test('订阅判定按需查消息，当前订阅命中前无法重复发送旧�
   assert.doesNotMatch(scheduledPrompt, /当前会话的最近消息|可代ppt|别的消息/)
 })
 
+test('批量取图合并上下文，达到工具预算后用最新结果作答', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1795677796000
+  const ownerChatId = 'private:100'
+  const first = { chatId: 'group:30001', kind: 'group', uid: '301', mid: 'first', at: now(),
+    recalled: false, segs: ['image'], text: '[图片]' }
+  const second = { ...first, chatId: 'group:30002', mid: 'second' }
+  const sent = []
+  const requests = []
+  let checkpoint = 0
+  let firstVersion = 0
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [],
+    readMessages: chatId => [first, second, { ...first, mid: 'report', text: '课程设计报告模板' }]
+      .filter(message => message.chatId === chatId),
+    async sendMessage(target, text) { sent.push({ target, text }); return { ok: true, mid: 'sent' } },
+    async readImages() { return [] },
+  }
+  const read = (record, refresh = false) => call('readMessageImages', { chatId: record.chatId, mid: record.mid, refresh },
+    `read-${record.mid}-${refresh}`)
+  const ids = blocks => blocks?.filter(block => block.type === 'image').map(block => block.attachment.attachmentId)
+  const llm = {
+    async prepareImages(sources) {
+      return sources.map(({ record }) => ({ type: 'image', sourceIndex: 0, imageIndex: 1,
+        attachment: { attachmentId: record === first ? `first-${++firstVersion}` : 'second' } }))
+    },
+    async chat(input) {
+      requests.push(structuredClone({ tools: input.tools, messages: input.messages, imageContext: input.imageContext }))
+      if (requests.length === 1) return { text: '', toolCalls: [read(first), read(second)] }
+      if (requests.length === 2) return { text: '', toolCalls: [read(first, true),
+        call('queryMessages', { chatId: first.chatId, keyword: '课程设计' })] }
+      return say('找到了老师发的课程设计报告模板，还未读取正文。')
+    },
+  }
+  const rec = { chatId: ownerChatId, kind: 'private', src: 'live', uid: '100', mid: 'owner', at: now(),
+    text: '那个作业怎么做？', recalled: false, segs: ['text'] }
+  const completed = await runWake({ provider, store: createStore(now), now, maxRounds: 2, llm: () => llm,
+    alive: () => true, log() {}, checkpoint() { if (++checkpoint === 4) second.recalled = true },
+  }, { kind: 'master', rec, subscriptionIds: [] })
+  assert.equal(completed, false)
+  assert.equal(requests.length, 3)
+  assert.deepEqual(ids(requests[1].imageContext), ['first-1', 'second'])
+  assert.deepEqual(ids(requests[2].imageContext), ['first-2'])
+  assert.deepEqual(requests[2].tools, [])
+  assert.match(requests[2].messages.at(-1).content[0].text, /课程设计报告模板/)
+  assert.deepEqual(sent.map(item => item.text), ['找到了老师发的课程设计报告模板，还未读取正文。'])
+})
+
+test('主人私聊按进展延长轮数、提前收尾，恢复时沿用预算', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1795677796000
+  const rec = { chatId: 'private:100', kind: 'private', src: 'live', uid: '100', mid: 'owner', at: now(),
+    text: '查一下课程设计的资料', recalled: false, segs: ['text'] }
+  const wake = { kind: 'master', rec, subscriptionIds: [] }
+  const budget = { softRounds: 6, hardRounds: 10, noProgressRounds: 2 }
+  const chatId = 'group:30001'
+  const history = ['课程设计报告模板', '专题地图作业要求', '成绩评分标准', '数据下载说明'].map((text, index) => ({
+    chatId, mid: String(index + 1), at: now(), uid: '301', text, segs: ['text'], recalled: false,
+  }))
+  async function run(keywords, ownerRoundBudget, resume) {
+    const stops = []
+    const sent = []
+    const remaining = [...keywords]
+    let saved
+    let finalCalls = 0
+    const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [],
+      readMessages: target => target === chatId ? history : [],
+      async sendMessage(target, text) {
+        sent.push({ target, text })
+        return { ok: true, mid: 'sent' }
+      },
+    }
+    const result = await runWake({ provider, store: createStore(now), now, ownerRoundBudget, resume, alive: () => true,
+      log(kind, text) { if (kind === 'stop') stops.push(text) },
+      afterTools(state) { saved = state },
+      llm: () => ({ async chat({ tools, messages }) {
+        if (!tools.length) {
+          finalCalls += 1
+          assert.equal(messages.at(-1).role, 'tool')
+          return say('这是目前找到的资料。')
+        }
+        assert.ok(remaining.length, '超出预期的工具预算')
+        return { text: '', toolCalls: [call('queryMessages', { chatId, keyword: remaining.shift() }, `query-${remaining.length}`)] }
+      } }),
+    }, wake)
+    assert.equal(result, false)
+    assert.equal(remaining.length, 0)
+    assert.equal(finalCalls, 1)
+    assert.equal(sent.at(-1).text, '这是目前找到的资料。')
+    return { stop: stops.at(-1), saved }
+  }
+
+  const hard = await run(['模板', '作业', '标准', '下载'], { ...budget, softRounds: 2, hardRounds: 4 })
+  assert.match(hard.stop, /4 轮硬上限/)
+  const soft = await run(['课程设计', '模板'], { ...budget, softRounds: 2 })
+  assert.match(soft.stop, /2 轮软上限/)
+  const stalled = await run(['课程设计', '报告', '不存在'], budget)
+  assert.match(stalled.stop, /连续 2 轮没有新进展/)
+  const restored = await run(['模板'], { ...budget, softRounds: 3, hardRounds: 3 }, soft.saved)
+  assert.match(restored.stop, /3 轮硬上限/)
+  const restoredStall = await run(['模板'], budget, soft.saved)
+  assert.match(restoredStall.stop, /连续 2 轮没有新进展/)
+})
+
 test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1700000000000

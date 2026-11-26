@@ -189,6 +189,19 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
       if (!selection) throw new Error('宿主没有默认模型，无法唤醒 agent')
       /** 本轮的固定路由（闭包内使用，避免二次收窄）。 */
       const route = { provider: selection.provider, model: selection.model }
+      const limits = imageContext?.some(block => block.type === 'image') ? options.getAttachments?.()?.imageLimits : undefined
+      let remainingImages = Math.min(MAX_IMAGES, limits?.maxImagesPerMessage ?? MAX_IMAGES)
+      let remainingBytes = limits?.maxMessageImageBytes ?? MAX_IMAGES * MAX_IMAGE_BYTES
+      const attached = imageContext?.map(block => {
+        if (block.type === 'text') return block
+        if (remainingImages <= 0 || block.attachment.bytes > remainingBytes ||
+            block.attachment.bytes > (limits?.maxImageBytes ?? MAX_IMAGE_BYTES)) {
+          return imageNote('该图片超出当前请求的附件上限。')
+        }
+        remainingImages -= 1
+        remainingBytes -= block.attachment.bytes
+        return { type: 'image', attachment: block.attachment }
+      })
 
       /**
        * 给消息补上宿主要求的 id 与 source。
@@ -205,8 +218,8 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
         if (message.role === 'tool') {
           return { ...base, source: { kind: 'tool', callId: message.toolCallId } }
         }
-        const content = index === 0 && imageContext
-          ? [...message.content, ...imageContext.map(block => block.type === 'image' ? { type: 'image', attachment: block.attachment } : block)]
+        const content = index === 0 && attached
+          ? [...message.content, ...attached]
           : message.content
         return { ...base, content, source: { kind: 'user' } }
       }

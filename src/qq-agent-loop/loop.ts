@@ -4,7 +4,8 @@
 // 直到模型不再调用工具（或达到最大轮数）。
 // 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
 
-import type { AgentContentBlock, AgentMessage, LlmClient } from './llm.js'
+import type { AgentContentBlock, AgentMessage, ImageContextBlock, LlmClient, ToolSchema } from './llm.js'
+import { DEFAULT_OWNER_ROUND_BUDGET, type OwnerRoundBudget } from '../core/config.js'
 import { redact } from '../core/redact.js'
 import { currentImageMessage, prepareImageResults, type ImageInput } from './image-results.js'
 import { imageReference, type ImageReference, type TaskFiles } from './task-files.js'
@@ -17,6 +18,7 @@ import type { PendingWake } from './persistence.js'
 import type { AgentEventKind, WakeCause } from './types.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
 import { archiveJobsTool, queryHistoryTool } from './archive.js'
+import { createRoundProgress } from './round-progress.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
@@ -44,13 +46,17 @@ export interface LoopOptions {
   alive: () => boolean
   /** 记录活动日志。 */
   log(kind: AgentEventKind, text: string): void
-  /** 单次唤醒最多跑几轮，默认 6。 */
+  /** 显式指定时使用固定上限。 */
   maxRounds?: number
+  ownerRoundBudget?: OwnerRoundBudget
 }
 
 /** 默认最大轮数。 */
 const DEFAULT_MAX_ROUNDS = 6
+const FINAL_REPLY_TIMEOUT_MS = 15_000
 const JUDGMENT_TOOLS = new Set(['queryContacts', 'queryMessages', 'queryJobs', 'triggerSubscription'])
+
+type ReadImages = { blocks: ImageContextBlock[]; current: () => boolean }
 
 /**
  * 跑一次唤醒：多轮模型 + 工具，直到模型不再调用工具。
@@ -60,13 +66,16 @@ const JUDGMENT_TOOLS = new Set(['queryContacts', 'queryMessages', 'queryJobs', '
  */
 export async function runWake(options: LoopOptions, wake: WakeCause): Promise<boolean> {
   const { provider, store, now, log, files } = options
-  const maxRounds = options.maxRounds ?? DEFAULT_MAX_ROUNDS
   const ownerUin = provider.ownerUin
   const selfUin = provider.selfUin
   const isCurrentOwnerWake = () => Boolean(ownerUin &&
     provider.ownerUin === ownerUin && provider.selfUin === selfUin &&
     wake.kind === 'master' && wake.rec.src === 'live' && !wake.rec.recalled &&
     wake.rec.chatId === `private:${ownerUin}` && wake.rec.uid === ownerUin)
+  const budget = options.maxRounds === undefined && isCurrentOwnerWake()
+    ? options.ownerRoundBudget ?? DEFAULT_OWNER_ROUND_BUDGET : undefined
+  const maxRounds = options.maxRounds ?? budget?.hardRounds ?? DEFAULT_MAX_ROUNDS
+  const progress = budget ? createRoundProgress(options.resume?.messages ?? []) : undefined
   const canQueryImages = () => Boolean(provider.readImages && isCurrentOwnerWake())
   const history = Boolean(options.queryHistory && isCurrentOwnerWake())
   const manualArchive = Boolean(options.archiveJobs && isCurrentOwnerWake())
@@ -93,11 +102,30 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
   let sentToOwner = false
   let lastFailure: { detail: string; jobId: string | null } | undefined
-  let imageContext: Parameters<LlmClient['chat']>[0]['imageContext']
-  let imageContextCurrent = options.alive
+  let incomingImages: ReadImages | undefined
+  const queriedImages = new Map<string, ReadImages>()
+  let imageInputUnsupported = false
   let imageReadFailed = false
-  const confirmedImages = new Map<string, () => boolean>()
   const imagesUsed = new Map<string, ImageReference>()
+
+  async function chat(llm: LlmClient, instructions: string, tools: ToolSchema[], signal?: AbortSignal) {
+    const sources = incomingImages ? [incomingImages, ...queriedImages.values()] : [...queriedImages.values()]
+    const currentBlocks = () => sources.flatMap(source => source.current() ? source.blocks : [])
+    const blocks = currentBlocks()
+    const textOnly = (): ImageContextBlock[] => [
+      { type: 'text', text: '当前模型拒绝接收图片附件，请使用可用的文字识图结果。' },
+      ...currentBlocks().filter(block => block.type === 'text'),
+    ]
+    try {
+      return await llm.chat({ system: instructions, messages, tools, signal,
+        imageContext: imageInputUnsupported ? textOnly() : blocks.length ? blocks : undefined })
+    } catch (error) {
+      if (imageInputUnsupported || !blocks.some(block => block.type === 'image') || !options.alive() ||
+          signal?.aborted || (error as { code?: string } | null)?.code !== 'UNSUPPORTED_CONTENT') throw error
+      imageInputUnsupported = true
+      return llm.chat({ system: instructions, messages, tools, signal, imageContext: textOnly() })
+    }
+  }
 
   /** 仅在本轮已关联任务时记录来源引用。 */
   function linkImages(id: string | null): void {
@@ -116,7 +144,19 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     return result
   }
 
-  for (let round = 1; round <= maxRounds; round += 1) {
+  function budgetStop(rounds: number): string | undefined {
+    if (!budget || !progress) return undefined
+    if (rounds >= budget.hardRounds) return `达到 ${budget.hardRounds} 轮硬上限`
+    if (progress.stalledRounds >= budget.noProgressRounds) return `连续 ${progress.stalledRounds} 轮没有新进展`
+    if (rounds === budget.softRounds && progress.stalledRounds > 0) {
+      return `达到 ${budget.softRounds} 轮软上限，本轮没有新进展`
+    }
+    return undefined
+  }
+
+  const firstRound = (progress?.rounds ?? 0) + 1
+  let stopReason = budgetStop(firstRound - 1)
+  for (let round = firstRound; round <= maxRounds && !stopReason; round += 1) {
     if (!options.alive()) return false
     log('round', `第 ${round} 轮`)
     const roundTools = pendingJudgment() ? tools.filter(tool => JUDGMENT_TOOLS.has(tool.name)) : tools
@@ -126,25 +166,17 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     let llm: LlmClient
     try {
       llm = options.llm()
-      if (round === 1 && llm.prepareImages) {
+      if (round === firstRound && llm.prepareImages) {
         const sources = wakeImageSources(provider, wake)
         if (sources.length) {
-          imageContext = (await prepare(sources, llm, options.alive)).blocks
-          if (files) imageContextCurrent = () => sources.every(({ record }) =>
+          const blocks = (await prepare(sources, llm, options.alive)).blocks
+          incomingImages = { blocks, current: () => sources.every(({ record }) =>
             options.canRead?.(record.chatId) !== false &&
-            (record.src === 'backfill' || currentImageMessage(provider, record)))
+            (record.src === 'backfill' || currentImageMessage(provider, record))) }
         }
       }
       if (!options.alive()) return false
-      if (imageContext && !imageContextCurrent()) imageContext = undefined
-      try {
-        reply = await llm.chat({ system, messages, tools: roundTools, imageContext })
-      } catch (error) {
-        if (!imageContext?.some(block => block.type === 'image') || !options.alive() ||
-            (error as { code?: string } | null)?.code !== 'UNSUPPORTED_CONTENT') throw error
-        imageContext = [{ type: 'text', text: '当前模型拒绝接收图片附件，本轮仅处理文字。' }]
-        reply = await llm.chat({ system, messages, tools: roundTools, imageContext })
-      }
+      reply = await chat(llm, system, roundTools)
     } catch (error) {
       log('error', `模型请求失败：${messageOf(error)}`)
       return false
@@ -215,8 +247,10 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         if (call.name === dshTool.name && options.dshTool) {
           const wordJob = call.args.deliverWord === true && (call.args.action === 'start' || call.args.action === 'continue')
           const source = call.args.sourceImage as { chatId?: unknown; mid?: unknown } | undefined
-          const sourceCurrent = source ? confirmedImages.get(JSON.stringify([source.chatId, source.mid]))?.() : undefined
-          if (wordJob && (source ? !sourceCurrent : imageReadFailed || (imagesUsed.size && !imageContextCurrent()))) {
+          const sourceCurrent = source ? queriedImages.get(JSON.stringify([source.chatId, source.mid]))?.current() : undefined
+          const imageContextCurrent = (!incomingImages || incomingImages.current()) &&
+            [...queriedImages.values()].every(image => image.current())
+          if (wordJob && (source ? !sourceCurrent : imageReadFailed || (imagesUsed.size && !imageContextCurrent))) {
             throw new Error('作业图片未能读取，请向主人确认要求，再提交 Word 任务。')
           }
           const selected = [...imagesUsed.values()].filter(ref => source
@@ -254,7 +288,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             if (!record || !count) {
               result = { ok: false, error: '找不到可读的含图消息，或消息已撤回' }
             } else {
-              const current = () => options.alive() && canQueryImages() && currentImageMessage(provider, record)
+              const current = () => options.alive() && canQueryImages() &&
+                options.canRead?.(chatId) !== false && currentImageMessage(provider, record)
               const prepared = await prepare([{
                 record, label: `${chatId} 的 QQ 消息 ${mid}`, count,
                 read: (limit, maxBytes) => readImages(record, limit, maxBytes, group ? 'ownerQuery' : undefined),
@@ -262,9 +297,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
               const attached = current() ? prepared.blocks.filter(block => block.type === 'image').length : 0
               const cached = current() ? prepared.cached : 0
               if (attached || cached) {
-                imageContext = prepared.blocks
-                imageContextCurrent = current
-                confirmedImages.set(JSON.stringify([chatId, mid]), current)
+                const key = JSON.stringify([chatId, mid])
+                queriedImages.set(key, { blocks: prepared.blocks, current })
                 result = { ok: true, chatId, mid, imageCount: count, attached, ...(cached ? { cached } : {}) }
               } else {
                 const details = prepared.blocks.flatMap(block => block.type === 'text' ? [block.text] : [])
@@ -303,6 +337,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         return true
       }
 
+      progress?.record(call, returns)
       if (owner && call.name !== dshTool.name) {
         jobId = owner
         linkImages(jobId)
@@ -327,19 +362,30 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         return true
       }
     }
+    progress?.finishRound()
+    stopReason = budgetStop(round)
     options.afterTools?.({ messages: messages.slice(), jobId, matchedSubscriptionIds: [...matchedSubscriptionIds] })
   }
 
-  log('stop', `达到最大轮数 ${maxRounds}，停止`)
+  log('stop', `${stopReason ?? `达到最大轮数 ${maxRounds}`}，停止`)
   if (options.alive() && isCurrentOwnerWake()) {
     const relatedJob = lastFailure?.jobId ?? jobId
     const relatedName = relatedJob ? store.job(relatedJob)?.name : undefined
-    const lines = [`这次处理已达到 ${maxRounds} 轮上限，后续步骤已暂停。`]
+    const lines = [`这次处理${stopReason ?? `已达到 ${maxRounds} 轮上限`}，后续步骤已暂停。`]
     if (relatedJob) lines.push(relatedName ? `关联任务「${relatedName}」。` : `关联任务 ${relatedJob}。`)
     if (lastFailure) lines.push(`最近一次工具失败：${lastFailure.detail}`)
+    let text = lines.join('\n')
+    try {
+      const final = await chat(options.llm(), `${system}\n\n工具执行已结束。直接给出已有结果，信息不足时说明已查到什么、还有什么没有完成。只依据本次请求及已取得的结果，不要调用工具，也不要把未执行的操作说成已完成。已通过工具给主人发送过的内容无需复述。`,
+        [], AbortSignal.timeout(FINAL_REPLY_TIMEOUT_MS))
+      if (!final.toolCalls.length && final.text.trim()) text = final.text.trim()
+    } catch (error) {
+      log('error', `轮数上限后的答复生成失败：${messageOf(error)}`)
+    }
+    if (!options.alive() || !isCurrentOwnerWake()) return false
     try {
       options.beforeEffects?.()
-      const result = await provider.sendMessage({ kind: 'private', chatId: `private:${ownerUin}` }, lines.join('\n'))
+      const result = await provider.sendMessage({ kind: 'private', chatId: `private:${ownerUin}` }, text)
       if (!result.ok) log('error', '轮数上限提示未送达主人私聊')
     } catch {
       log('error', '轮数上限提示未送达主人私聊')

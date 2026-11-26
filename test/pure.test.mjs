@@ -134,6 +134,14 @@ test('配置合并：只认出现且类型正确的字段，端口越界保留�
   assert.equal(merged.autoAttach, true, '自动启动开着时保留自动接入')
 })
 
+test('主人私聊轮数预算可部分更新，软上限不会超过硬上限', () => {
+  const base = normalizeConfig({ ownerRoundBudget: { softRounds: 5, hardRounds: 12, noProgressRounds: 3 } })
+  const merged = mergeConfig(base, { ownerRoundBudget: { hardRounds: 4, noProgressRounds: 0 } })
+  assert.deepEqual(merged.ownerRoundBudget, { softRounds: 4, hardRounds: 4, noProgressRounds: 3 })
+  assert.deepEqual(normalizeConfig({ ownerRoundBudget: { softRounds: '8', hardRounds: -1 } }).ownerRoundBudget,
+    { softRounds: 8, hardRounds: 12, noProgressRounds: 3 })
+})
+
 test('配置合并：关掉自动启动时，自动接入一并被收窄', () => {
   const base = normalizeConfig({ autoAttach: true, snowluma: { autoStart: true } })
   const merged = mergeConfig(base, { snowluma: { autoStart: false } })
