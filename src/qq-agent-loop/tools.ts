@@ -9,6 +9,7 @@ import type { EntityStore } from './store.js'
 import type { ToolSchema } from './llm.js'
 import type { Job, JobState, Scheduler, SchedulerTrigger, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
 import { DEFAULT_TIMEZONE, formatZoned, isValidTimeZone, nextCronRun, parseCron } from './cron.js'
+import { CHAT_ID, GROUP_CHAT_ID, queryTime } from './tool-validation.js'
 
 /** 一次工具执行的环境。 */
 export interface ToolRuntime {
@@ -47,7 +48,7 @@ export const readMessageImagesTool: ToolSchema = {
   parameters: {
     type: 'object',
     properties: {
-      chatId: { type: 'string', description: '可读的群会话或主人私聊 ID' },
+      chatId: CHAT_ID,
       mid: { type: 'string', description: '消息 ID' },
       refresh: { type: 'boolean', description: '需要重新看原图或核对缓存里没有的细节时传 true' },
     },
@@ -65,7 +66,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        chatId: { type: 'string', description: '要展开成员的群会话 id，例如 group:30001' },
+        chatId: GROUP_CHAT_ID,
         keyword: { type: 'string', description: '按群名 / 昵称 / chatId 过滤' },
       },
       additionalProperties: false,
@@ -77,8 +78,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        chatId: { type: 'string', description: '会话 id，例如 group:30001 或 private:10000' },
-        limit: { type: 'number', description: '取最近多少条，默认 20，最多 50' },
+        chatId: CHAT_ID,
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: '取最近多少条，默认 20' },
         keyword: { type: 'string', description: '只保留包含该关键词的消息' },
         fromTime: { type: 'string', description: '起始时间（含），例如 2026-11-25T12:33:00+08:00' },
         beforeTime: { type: 'string', description: '结束时间（不含），例如 2026-11-25T12:34:00+08:00' },
@@ -127,7 +128,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: '发到哪',
           properties: {
             kind: { type: 'string', enum: ['group', 'private'] },
-            chatId: { type: 'string', description: '会话 id，例如 private:10000' },
+            chatId: CHAT_ID,
           },
           required: ['kind', 'chatId'],
           additionalProperties: false,
@@ -145,13 +146,13 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
     parameters: {
       type: 'object',
       properties: {
-        jobId: { type: 'string', description: '关联任务 id' },
+        jobId: { type: 'string', description: '关联任务 ID，例如 job-1。缺省用当前任务。' },
         target: {
           type: 'object',
-          description: '问谁',
+          description: '问谁。confirmPlan 为 true 时可省略，由 Host 填写主人私聊。普通提问必填。',
           properties: {
             kind: { type: 'string', enum: ['group', 'private'] },
-            chatId: { type: 'string' },
+            chatId: CHAT_ID,
           },
           required: ['kind', 'chatId'],
           additionalProperties: false,
@@ -163,7 +164,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: '监听哪里的回复；缺省等于 target',
           properties: {
             kind: { type: 'string', enum: ['group', 'private'] },
-            chatId: { type: 'string' },
+            chatId: CHAT_ID,
             senders: {
               type: 'array',
               items: { type: 'string' },
@@ -174,7 +175,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           additionalProperties: false,
         },
       },
-      required: ['jobId', 'target', 'text'],
+      required: ['text'],
       additionalProperties: false,
     },
   },
@@ -196,7 +197,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
             type: 'object',
             properties: {
               kind: { type: 'string', enum: ['group', 'private'] },
-              chatId: { type: 'string', description: '会话 ID，例如 private:123 或 group:456；也可以传裸号码，由 kind 决定会话类型' },
+              chatId: { ...CHAT_ID, pattern: '^(?:(?:private|group):)?[1-9]\\d{0,14}$',
+                description: '应使用会话 ID，例如 private:123 或 group:456。兼容旧订阅调用传入裸号码。' },
               senders: {
                 type: 'array',
                 items: { type: 'string' },
@@ -255,7 +257,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           description: '触发条件',
           properties: {
             type: { type: 'string', enum: ['once', 'cron'] },
-            at: { type: 'number', description: 'type=once：触发时间（毫秒时间戳，必须在未来）' },
+            at: { type: 'integer', description: 'type=once：触发时间（毫秒时间戳，必须在未来）' },
             expression: { type: 'string', description: 'type=cron：5 段表达式，例如 "0 9 * * 1-5"' },
             timezone: { type: 'string', description: 'type=cron：IANA 时区，缺省 Asia/Shanghai' },
           },
@@ -361,14 +363,6 @@ function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): Too
       atBot: record.atBot,
     })),
   })
-}
-
-function queryTime(value: unknown): number | undefined {
-  if (value === undefined) return undefined
-  if (typeof value !== 'string' || !/^\d{4}-\d\d-\d\dT\d\d:\d\d(?::\d\d(?:\.\d{1,3})?)?(?:Z|[+-]\d\d:\d\d)$/.test(value)) {
-    return Number.NaN
-  }
-  return Date.parse(value)
 }
 
 /**

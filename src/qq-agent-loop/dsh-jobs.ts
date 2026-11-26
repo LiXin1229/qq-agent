@@ -9,6 +9,7 @@ import { validInputName, type TaskFiles } from './task-files.js'
 import { ask as askTool, type ToolOutcome } from './tools.js'
 import type { DshJob, Job, JobState, WordDelivery } from './types.js'
 import type { ArchivedJob } from './archive.js'
+import { CHAT_ID, GROUP_CHAT_ID } from './tool-validation.js'
 
 export const dshTool: ToolSchema = {
   name: 'dshSession',
@@ -22,12 +23,12 @@ export const dshTool: ToolSchema = {
       task: { type: 'string', description: 'start 或 continue 的具体要求，只传完成主人本次任务所需的信息' },
       deliverWord: { type: 'boolean', description: '主人要求完成任务并把 Word 文档给他时，在 start 或 continue 传 true。' },
       sourceImage: {
-        type: 'object', properties: { chatId: { type: 'string' }, mid: { type: 'string' } },
+        type: 'object', properties: { chatId: CHAT_ID, mid: { type: 'string' } },
         required: ['chatId', 'mid'], additionalProperties: false,
         description: 'Word 任务的原题所在图片消息，使用 readMessageImages 已确认的会话 ID 和消息 ID。',
       },
       sourceFile: {
-        type: 'object', properties: { chatId: { type: 'string' }, mid: { type: 'string' }, name: { type: 'string' } },
+        type: 'object', properties: { chatId: GROUP_CHAT_ID, mid: { type: 'string' }, name: { type: 'string' } },
         required: ['chatId', 'mid', 'name'], additionalProperties: false,
         description: 'start 或 continue 的 QQ 群文件输入。先用 queryMessages 确认原文件消息，传群会话 ID、消息 ID 和完整文件名。',
       },

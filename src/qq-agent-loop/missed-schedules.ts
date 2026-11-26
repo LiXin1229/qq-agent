@@ -1,7 +1,8 @@
 import { DEFAULT_TIMEZONE, formatZoned } from './cron.js'
-import type { LlmClient, ToolSchema } from './llm.js'
+import type { AgentMessage, LlmClient, ToolSchema } from './llm.js'
 import type { EntityStore } from './store.js'
 import type { Scheduler } from './types.js'
+import { ToolParameterError, validateToolArgs } from './tool-validation.js'
 
 export type MissedCommand =
   | { kind: 'list' }
@@ -22,7 +23,7 @@ const decisionTool: ToolSchema = {
     properties: {
       decision: { type: 'string', enum: ['run', 'skip', 'list', 'clarify_target', 'clarify_action', 'clarify_context', 'unrelated'] },
       ids: { type: 'array', items: { type: 'string' }, description: '仅 run/skip 填写明确选中的定时 id。' },
-      remaining: { type: 'array', items: { type: 'integer' }, description: '批量回复中仍需交给助手处理的其他消息下标，从 0 开始。' },
+      remaining: { type: 'array', items: { type: 'integer', minimum: 0 }, description: '批量回复中仍需交给助手处理的其他消息下标，从 0 开始。' },
     },
     required: ['decision'],
     additionalProperties: false,
@@ -51,7 +52,7 @@ export async function interpretMissedScheduleReply(
     if (otherPromptPending) return { intent: { kind: 'clarify', reason: 'context' }, remaining: [] }
     if (waiting.length > 1) return { intent: { kind: 'clarify', reason: 'target' }, remaining: [] }
   }
-  const result = await llm.chat({
+  const request = {
     system: [
       '你只判定主人当前 QQ 私聊回复是否明确决定如何处理待补定时。调用一次 interpretMissedScheduleReply。',
       '只有回复明确表达执行或跳过，且能唯一确定所指任务，才输出 run 或 skip，并列出明确选择的任务编号。只有主人明确说全部时才选全部。',
@@ -66,14 +67,32 @@ export async function interpretMissedScheduleReply(
     messages: [{ role: 'user', content: [{ type: 'text', text: JSON.stringify({
       currentReply: text, currentMessages: messages.length > 1 ? messages : undefined, otherPromptPending, clarification,
       pending: waiting.map(({ id, title, missedRunAt }) => ({ id, title, missedRunAt })),
-    }) }] }],
+    }) }] }] as AgentMessage[],
     tools: [decisionTool],
-  })
-  const [call] = result.toolCalls
-  if (result.toolCalls.length !== 1 || call?.name !== decisionTool.name) {
-    throw new Error('模型未返回离线定时判定')
   }
-  const { decision, ids, remaining: indexes } = call.args
+  function parse(result: Awaited<ReturnType<LlmClient['chat']>>) {
+    const [call] = result.toolCalls
+    if (result.toolCalls.length !== 1 || call?.name !== decisionTool.name) {
+      throw new ToolParameterError('tool', `应调用一次 ${decisionTool.name}`)
+    }
+    if (call.argsError) throw new ToolParameterError('args', call.argsError)
+    const args = validateToolArgs(decisionTool, call.args)
+    if (Array.isArray(args.remaining) && args.remaining.some(index => index >= messages.length)) {
+      throw new ToolParameterError('remaining', `下标必须小于消息数量 ${messages.length}`)
+    }
+    return args
+  }
+  const result = await llm.chat(request)
+  let args
+  try {
+    args = parse(result)
+  } catch (error) {
+    if (!(error instanceof ToolParameterError)) throw error
+    args = parse(await llm.chat({ ...request, messages: [...request.messages,
+      { role: 'user', content: [{ type: 'text', text: `上次工具参数错误：${error.message}。请修正后重新调用。` }] }],
+    }))
+  }
+  const { decision, ids, remaining: indexes } = args
   const remaining = messages.length > 1 && Array.isArray(indexes)
     ? indexes.filter(index => Number.isInteger(index) && index >= 0 && index < messages.length) : []
   const resolved = (intent: MissedIntent) => ({ intent, remaining })

@@ -370,6 +370,53 @@ test('主人私聊按进展延长轮数、提前收尾，恢复时沿用预算',
   assert.match(restoredStall.stop, /连续 2 轮没有新进展/)
 })
 
+test('工具参数错误反馈字段路径，允许一次预算内纠错并自动填写确认目标', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1795677796000
+  const target = { kind: 'private', chatId: 'private:100' }
+  const wake = { kind: 'master', rec: { ...target, src: 'live', uid: '100', mid: 'owner', at: now(),
+    text: '处理课程资料', recalled: false, segs: ['text'] }, subscriptionIds: [] }
+  const store = createStore(now)
+  const job = store.createJob({ name: '课程资料' })
+  const sent = []
+  const logs = []
+  const results = []
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    async sendMessage(address, text) { sent.push({ address, text }); return { ok: true, mid: 'sent' } },
+  }
+  const args = { confirmPlan: true, jobId: job.id, text: '先整理资料，再生成清单。'.repeat(30) }
+  const options = { provider, store, now, alive: () => true,
+    ownerRoundBudget: { softRounds: 1, hardRounds: 3, noProgressRounds: 1 },
+    log: (kind, text) => logs.push({ kind, text }),
+  }
+  const invalid = [call('ask', { ...args, target: { ...target, chatId: '100' } }, 'bad-target'),
+    call('subscription', { scope: [{ kind: 'private', chatId: 'private:200', senders: [200] }] }, 'bad-scope'),
+    { ...call('queryJobs', {}, 'bad-json'), argsError: '不是有效的 JSON' }]
+  const llm = { async chat({ messages }) {
+    if (!results.length && messages.length === 1) return { text: '', toolCalls: invalid }
+    results.push(...messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content[0].text)))
+    return { text: '', toolCalls: [call('ask', args)] }
+  } }
+  assert.equal(await runWake({ ...options, llm: () => llm }, wake), true)
+  assert.deepEqual(results.map(result => [result.code, result.field]), [
+    ['INVALID_TOOL_ARGUMENTS', 'target.chatId'], ['INVALID_TOOL_ARGUMENTS', 'args.scope[0].senders[0]'],
+    ['INVALID_TOOL_ARGUMENTS', 'args'],
+  ])
+  assert.match(results[0].error, /private:100/)
+  assert.ok(logs.some(log => log.kind === 'tool' && log.text.startsWith('ask 失败：target.chatId')))
+  assert.deepEqual(sent, [{ address: target, text: args.text }])
+  assert.equal(store.subscriptions().length, 1)
+  assert.equal(store.subscriptions()[0].trigger.planConfirmation, 'pending')
+
+  const repeated = scriptedLlm([{ text: '', toolCalls: [invalid[0]] }, { text: '', toolCalls: [invalid[0]] }, say('无法确认。')])
+  assert.equal(await runWake({ ...options, llm: () => repeated.client }, wake), false)
+  assert.equal(repeated.remaining(), 0)
+  const capped = scriptedLlm([{ text: '', toolCalls: [invalid[0]] }, say('无法确认。')])
+  assert.equal(await runWake({ ...options, ownerRoundBudget: { ...options.ownerRoundBudget, hardRounds: 1 },
+    llm: () => capped.client }, wake), false)
+  assert.equal(capped.remaining(), 0)
+})
+
 test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1700000000000
@@ -385,7 +432,7 @@ test('主人私聊达到轮数上限时收到任务和最近的工具失败原�
     },
   }
   const llm = scriptedLlm([
-    { text: '', toolCalls: [call('dshSession', { action: 'start', jobId: job.id })] },
+    { text: '', toolCalls: [call('dshSession', { action: 'start', jobId: job.id, task: '汇总天气' })] },
     { text: '', toolCalls: [call('dshSession', { action: 'list' })] },
   ])
   const options = { provider, store, now, maxRounds: 2, llm: () => llm.client, alive: () => true,

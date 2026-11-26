@@ -62,7 +62,7 @@ export interface LlmReply {
   /** 文字部分（没有就为空串）。 */
   text: string
   /** 工具调用（没有就为空数组）。 */
-  toolCalls: { id: string; name: string; args: Record<string, unknown> }[]
+  toolCalls: { id: string; name: string; args: Record<string, unknown>; argsError?: string }[]
 }
 
 /** agent-loop 依赖的模型客户端。 */
@@ -263,7 +263,7 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
         .map((call) => ({
           id: call.id || `call-${++fallbackCallSeq}`,
           name: call.name,
-          args: parseArgs(call.args),
+          ...parseArgs(call.args),
         }))
       return { text, toolCalls }
     },
@@ -271,15 +271,17 @@ export function createHostLlm(options: HostLlmOptions): LlmClient {
 }
 
 /**
- * 把工具参数 JSON 字符串解析成对象；解析失败时返回空对象（由工具自己报参数错）。
+ * 保留解析错误，避免无效参数被当作合法的空对象执行。
  * @param raw 原始 JSON 字符串。
  * @returns 参数对象。
  */
-function parseArgs(raw: string): Record<string, unknown> {
+function parseArgs(raw: string): Pick<LlmReply['toolCalls'][number], 'args' | 'argsError'> {
+  if (!raw.trim()) return { args: {} }
   try {
     const value = JSON.parse(raw) as unknown
-    return value && typeof value === 'object' && !Array.isArray(value) ? (value as Record<string, unknown>) : {}
+    return value && typeof value === 'object' && !Array.isArray(value)
+      ? { args: value as Record<string, unknown> } : { args: {}, argsError: '应为 JSON 对象，例如 {}' }
   } catch {
-    return {}
+    return { args: {}, argsError: '不是有效的 JSON，请重新填写完整的 JSON 对象' }
   }
 }

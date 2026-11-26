@@ -19,6 +19,7 @@ import type { AgentEventKind, WakeCause } from './types.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
 import { archiveJobsTool, queryHistoryTool } from './archive.js'
 import { createRoundProgress } from './round-progress.js'
+import { ToolParameterError, validateToolArgs } from './tool-validation.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
@@ -30,7 +31,7 @@ export interface LoopOptions {
   archiveJobs?: (args: Record<string, unknown>) => Record<string, unknown>
   dshTool?: (args: Record<string, unknown>, jobId: string | null, suspend: (jobId: string) => void,
     imageRequirements?: string) => Promise<ToolOutcome>
-  suspendDsh?: (messages: AgentMessage[], call: NonNullable<PendingWake['dshCall']>) => void
+  suspendDsh?: (messages: AgentMessage[], call: NonNullable<PendingWake['dshCall']>, parameterRetryUsed: boolean) => void
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
@@ -83,6 +84,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
     ...(canQueryImages() ? [readMessageImagesTool] : []), ...(history ? [queryHistoryTool] : []),
     ...(manualArchive ? [archiveJobsTool] : [])]
+  const schemas = new Map(tools.map(tool => [tool.name, tool]))
   const judging = wake.kind === 'judge' || wake.kind === 'batch'
   const candidates = new Set(wake.kind === 'judge' ? wake.subscriptionIds :
     wake.kind === 'batch' ? wake.items.flatMap(item => item.kind === 'judge' ? item.subscriptionIds : []) : [])
@@ -92,6 +94,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
   const cancelledPlans = new Set<string>()
   let askingPlan = false
+  let parameterRetryUsed = options.resume?.parameterRetryUsed ?? false
+  const parameterErrors = new Set<string>()
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = [
     { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
@@ -156,6 +160,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 
   const firstRound = (progress?.rounds ?? 0) + 1
   let stopReason = budgetStop(firstRound - 1)
+  let retryStopReason: string | undefined
   for (let round = firstRound; round <= maxRounds && !stopReason; round += 1) {
     if (!options.alive()) return false
     log('round', `第 ${round} 轮`)
@@ -207,7 +212,9 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     // 逐个执行工具
     options.beforeEffects?.()
     askingPlan ||= reply.toolCalls.some(call => call.name === 'ask' && call.args.confirmPlan === true)
-    for (const [index, call] of reply.toolCalls.entries()) {
+    let freshParameterError = false
+    for (const [index, rawCall] of reply.toolCalls.entries()) {
+      let call = rawCall
       if (!options.alive()) return false
       /** 工具返回。 */
       let returns: Record<string, unknown>
@@ -215,6 +222,17 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       let owner: string | null = null
       let suspended = false
       try {
+        const schema = schemas.get(call.name)
+        if (!schema) throw new Error(`当前唤醒不可调用工具 ${call.name}，请从本轮提供的工具中选择`)
+        if (call.argsError) throw new ToolParameterError('args', call.argsError)
+        const requestedId = typeof call.args.jobId === 'string' ? call.args.jobId.trim() : jobId
+        const legacyWorkspaceJob = call.name === dshTool.name && requestedId
+          ? store.job(requestedId)?.dsh : undefined
+        call = { ...call, args: validateToolArgs(schema, call.args, {
+          ownerChatId: isCurrentOwnerWake() ? `private:${ownerUin}` : undefined,
+          jobId, now: now(),
+          legacyWorkspaceJob: legacyWorkspaceJob?.phase === 'workspace' && !legacyWorkspaceJob.sessionId,
+        }) }
         const triggerId = call.name === 'triggerSubscription' && typeof call.args.id === 'string' ? call.args.id.trim() : ''
         if (judging && call.name === 'triggerSubscription' && !candidates.has(triggerId)) {
           throw new Error('只能触发本次唤醒中待判定的订阅')
@@ -263,7 +281,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             options.suspendDsh?.(messages.slice(), {
               jobId: owner, callId: call.id, params: call.args,
               deferredCallIds: reply.toolCalls.slice(index + 1).map(call => call.id),
-            })
+            }, parameterRetryUsed)
             suspended = true
           }, requirements.length ? requirements.join('\n') : undefined)
         } else if (call.name === rangeTool.name && options.chooseRange) {
@@ -329,7 +347,15 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         if (owner && returns.planDecision === 'cancel') cancelledPlans.add(owner)
         if (judging && triggerId && returns.ok === true) matchedSubscriptionIds.add(triggerId)
       } catch (error) {
-        returns = { ok: false, error: messageOf(error) }
+        if (error instanceof ToolParameterError) {
+          const key = `${call.name}:${error.field}`
+          if (!parameterErrors.has(key)) freshParameterError = true
+          parameterErrors.add(key)
+          returns = { ok: false, code: 'INVALID_TOOL_ARGUMENTS', field: error.field,
+            error: `${error.message}。请修正该字段后再调用。` }
+        } else {
+          returns = { ok: false, error: messageOf(error) }
+        }
       }
 
       if (suspended) {
@@ -352,7 +378,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       if (failureDetail) lastFailure = { detail: failureDetail, jobId: requestedJob?.id ?? jobId }
       const description = call.name === dshTool.name
         ? [String(call.args.action), owner ?? (failed ? requestedJob?.id ?? jobId : null), failureDetail].filter(Boolean).join(' ')
-        : summarize(call.args, returns)
+        : failed ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(call.args)}` : summarize(call.args, returns)
       log('tool', `${call.name}${failed ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
@@ -363,8 +389,15 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       }
     }
     progress?.finishRound()
-    stopReason = budgetStop(round)
-    options.afterTools?.({ messages: messages.slice(), jobId, matchedSubscriptionIds: [...matchedSubscriptionIds] })
+    stopReason = budgetStop(round) ?? (progress?.stalledRounds ? retryStopReason : undefined)
+    retryStopReason = undefined
+    if (stopReason && !parameterRetryUsed && freshParameterError && round < maxRounds) {
+      retryStopReason = stopReason
+      stopReason = undefined
+      parameterRetryUsed = true
+      log('round', '参数校验失败，保留一轮纠错机会')
+    }
+    options.afterTools?.({ messages: messages.slice(), jobId, matchedSubscriptionIds: [...matchedSubscriptionIds], parameterRetryUsed })
   }
 
   log('stop', `${stopReason ?? `达到最大轮数 ${maxRounds}`}，停止`)
@@ -492,7 +525,7 @@ function messageOf(error: unknown): string {
  * @param returns 返回结果。
  * @returns 一行说明（截断到 200 字）。
  */
-function summarize(args: Record<string, unknown>, returns: Record<string, unknown>): string {
-  const text = `${JSON.stringify(args)} → ${JSON.stringify(returns)}`
+function summarize(args: Record<string, unknown>, returns?: Record<string, unknown>): string {
+  const text = redact(returns ? `${JSON.stringify(args)} → ${JSON.stringify(returns)}` : JSON.stringify(args))
   return text.length > 200 ? `${text.slice(0, 200)}…` : text
 }

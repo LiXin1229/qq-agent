@@ -283,9 +283,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             checkpoint: save,
             dshTool: dsh && dshMessages.length ? (args, jobId, suspend, requirements) =>
               dsh.execute(args, jobId, dshMessages, () => gen === generation, suspend, requirements) : undefined,
-            suspendDsh(messages, call) {
+            suspendDsh(messages, call, parameterRetryUsed) {
               entry.wake = processingWake
-              entry.resume = { messages, jobId: call.jobId }
+              entry.resume = { messages, jobId: call.jobId, parameterRetryUsed }
               entry.dshCall = call
               entry.started = false
             },
