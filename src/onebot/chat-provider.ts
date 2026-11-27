@@ -2,7 +2,7 @@ import { pathToFileURL } from 'node:url'
 import type { ChatProvider } from '../qq-agent-loop/index.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
-import { readGroupFile } from './group-files.js'
+import { readGroupFile, readPrivateFile } from './message-files.js'
 import { messageImages, readImage } from './images.js'
 import { formatQQText } from './qq-text.js'
 import type { OneBotEndpoint } from './types.js'
@@ -186,13 +186,41 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       check()
       return data
     },
+    /** 与 readGroupFile 同构：先核对会话权限与原消息，再经 get_private_file_url 下载私聊文件。 */
+    async readPrivateFile(record, name, signal) {
+      const { chatId, mid } = record
+      const peerId = targetId(chatId, 'private')
+      if (peerId === null || !mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) {
+        throw new Error('无效的私聊文件来源消息')
+      }
+      const authorized = () => access.canRead(chatId) && !record.recalled &&
+        feed.read(chatId, { fromAt: record.at, toAt: record.at })
+          .some(message => message.mid === mid && message.uid === record.uid && !message.recalled && message.segs.includes('file'))
+      if (!authorized()) throw new Error('私聊消息不可读取或已撤回')
+      const deadline = AbortSignal.any([signal, AbortSignal.timeout(FILE_TIMEOUT_MS)])
+      const { target, isCurrent } = await verifyEndpoint(deadline)
+      const check = () => {
+        deadline.throwIfAborted()
+        if (!isCurrent() || !authorized()) throw new Error('QQ 账号或私聊文件读取权限已变更')
+      }
+      const data = await readPrivateFile(peerId, provider.selfUin, record, name, async (method, payload) => {
+        check()
+        try {
+          return await action(target, method, payload, deadline)
+        } catch {
+          throw new Error('QQ 网关未能获取私聊文件信息')
+        }
+      }, deadline)
+      check()
+      return data
+    },
     async readImages(record, limit, maxBytes, source) {
       const { chatId, kind, mid } = record
       const id = targetId(chatId, kind)
       if (id === null || !mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) return []
       const offline = record.src === 'backfill' && (record.bf === 'restart' || record.bf === 'reconnect')
-      const ownerQuery = source === 'ownerQuery' && kind === 'group'
-      const liveSubscription = source === 'subscription' && kind === 'group' && record.src === 'live'
+      const ownerQuery = source === 'ownerQuery'
+      const liveSubscription = source === 'subscription' && record.src === 'live'
       const canRead = () => {
         if (record.recalled || !access.canRead(chatId) || (kind === 'private' && record.uid !== String(id))) return false
         if (!ownerQuery && !liveSubscription && !offline &&

@@ -45,7 +45,7 @@ export interface ToolOutcome {
 
 export const readMessageImagesTool: ToolSchema = {
   name: 'readMessageImages',
-  description: '读取一条群消息或主人发来的图片的已保存识图结果或原图。可从 queryMessages 或任务详情取得消息 ID，若有多个候选先向主人确认。',
+  description: '读取一条群消息或私聊消息里的图片的已保存识图结果或原图。可从 queryMessages 或任务详情取得消息 ID，若有多个候选先向主人确认。',
   parameters: {
     type: 'object',
     properties: {

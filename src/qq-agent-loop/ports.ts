@@ -28,6 +28,7 @@ export interface OwnerFile {
   name: string
 }
 
+/** DSH 任务的 QQ 文件来源：群文件或私聊文件，由 chatId 前缀区分。 */
 export interface GroupFileSource {
   chatId: string
   mid: string
@@ -76,4 +77,6 @@ export interface ChatProvider {
   readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery' | 'subscription'): Promise<(MessageImage | null)[]>
   /** 重新核对会话和来源消息后，从网关下载群文件。 */
   readGroupFile?(record: FeedRecord, name: string, signal: AbortSignal): Promise<Uint8Array>
+  /** 重新核对会话和来源消息后，从网关下载私聊文件。 */
+  readPrivateFile?(record: FeedRecord, name: string, signal: AbortSignal): Promise<Uint8Array>
 }

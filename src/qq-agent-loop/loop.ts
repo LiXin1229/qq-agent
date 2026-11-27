@@ -297,12 +297,14 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           let result: Record<string, unknown>
           if (!canQueryImages() || !llm.prepareImages || !readImages) {
             result = { ok: false, error: '当前会话无法按需读取 QQ 图片' }
-          } else if (typeof chatId !== 'string' || (!chatId.startsWith('group:') && chatId !== `private:${ownerUin}`) ||
+          } else if (typeof chatId !== 'string' || (!chatId.startsWith('group:') && !chatId.startsWith('private:')) ||
                      typeof mid !== 'string' || !mid) {
-            result = { ok: false, error: '请提供可读群或主人私聊的会话 ID 和消息 ID' }
+            result = { ok: false, error: '请提供可读会话的 chatId 和消息 ID' }
           } else {
             const group = chatId.startsWith('group:')
-            const record = provider.readMessages(chatId).find(record => record.mid === mid && !record.recalled && (group || record.uid === ownerUin))
+            const sender = group ? undefined : chatId.slice('private:'.length)
+            const record = provider.readMessages(chatId).find(record => record.mid === mid && !record.recalled &&
+              (group || record.uid === sender))
             const count = record?.segs.filter(type => type === 'image').length
             if (!record || !count) {
               result = { ok: false, error: '找不到可读的含图消息，或消息已撤回' }
@@ -311,7 +313,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
                 options.canRead?.(chatId) !== false && currentImageMessage(provider, record)
               const prepared = await prepare([{
                 record, label: `${chatId} 的 QQ 消息 ${mid}`, count,
-                read: (limit, maxBytes) => readImages(record, limit, maxBytes, group ? 'ownerQuery' : undefined),
+                read: (limit, maxBytes) => readImages(record, limit, maxBytes, 'ownerQuery'),
               }], llm, current, refresh === true)
               const attached = current() ? prepared.blocks.filter(block => block.type === 'image').length : 0
               const cached = current() ? prepared.cached : 0
@@ -460,14 +462,14 @@ function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageInput[]
         .filter(item => {
           const { rec } = item
           if (rec.src === 'backfill') return rec.bf === 'restart' || rec.bf === 'reconnect'
-          return item.kind === 'judge' && item.subscriptionIds.length > 0 && rec.kind === 'group'
+          return item.kind === 'judge' && item.subscriptionIds.length > 0
         }).map(({ rec }) => rec)
   return records.flatMap((rec, index) => {
     if (rec.recalled) return []
     const count = rec.segs?.filter(type => type === 'image').length ?? 0
     if (!count) return []
     const label = rec.mid === null ? `本轮第 ${index + 1} 条消息` : `QQ 消息 ${rec.mid}`
-    const source = rec.src === 'live' && rec.kind === 'group' ? 'subscription' : undefined
+    const source = rec.src === 'live' ? 'subscription' : undefined
     return [{ record: rec, label, count, read: (limit, maxBytes) => readImages(rec, limit, maxBytes, source) }]
   })
 }

@@ -240,6 +240,86 @@ test('DSH 读取群文件原件，续跑复用任务存储并重新核对权限'
   assert.equal(downloads, 2)
 })
 
+test('DSH 读取私聊文件原件，按文件校验值下载并复用任务存储', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-private-'))
+  t.after(() => rmSync(dir, { recursive: true, force: true }))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const account = { botQQ: '200', userQQ: '100' }
+  const chatId = 'private:301'
+  const name = '数字图像处理作业.md'
+  const at = 1795676000000
+  const direct = { chatId, mid: '-77', kind: 'private', uid: '301', at, recalled: false, segs: ['file'] }
+  const bytes = Buffer.from('# 数字图像处理作业\n\n计算 17×23 并写出步骤')
+  let canRead = true
+  let downloads = 0
+  const ok = data => Response.json({ status: 'ok', retcode: 0, data })
+  t.mock.method(globalThis, 'fetch', async (url, request) => {
+    const target = new URL(url)
+    if (target.hostname === '27.44.121.237') {
+      downloads += 1
+      return new Response(bytes)
+    }
+    const params = JSON.parse(request.body)
+    switch (target.pathname) {
+      case '/get_login_info': return ok({ user_id: 200 })
+      case '/get_msg':
+        assert.equal(params.message_id, -77)
+        return ok({ message_type: 'private', message_id: -77, target_id: 200, time: Math.floor(at / 1000),
+          sender: { user_id: 301 }, message: [{ type: 'file', data: {
+            file_name: name, file_id: 'private-file', file_hash: 'abc123', file_size: bytes.length } }] })
+      case '/get_private_file_url':
+        assert.deepEqual(params, { user_id: 301, file_id: 'private-file', file_hash: 'abc123' })
+        return ok({ url: 'http://27.44.121.237/asn.com/qqdownloadftnv5?ver=2&rkey=abc' })
+      default: assert.fail(`意外请求 ${target.pathname}`)
+    }
+  })
+  const { provider } = createLiveChatProvider({
+    account: () => account, active: () => true, endpoint: () => ({ httpUrl: 'https://gateway.test' }),
+    runtime: {
+      access: { canRead: target => target === chatId && canRead },
+      feed: { read: (target, opts = {}) => target === chatId ? [direct].filter(record =>
+        (!opts.mids || opts.mids.has(record.mid)) && (opts.fromAt == null || opts.fromAt === record.at)) : [] },
+    },
+  })
+  const f = fixture({ file: join(dir, 'agent.json'), workspaces: [{ id: 'default', title: 'default-workspace', path: cwd }],
+    fileProvider: { readMessages: provider.readMessages, readPrivateFile: provider.readPrivateFile } })
+  t.after(() => f.agent.close())
+  const submit = action => f.message('用 DSH 读取私聊文件', {
+    action, ...(action === 'continue' ? { jobId: 'job-1' } : {}), task: '读取作业内容', sourceFile: { chatId, mid: direct.mid, name },
+  })
+  async function waitFor(check) {
+    for (let attempt = 0; attempt < 200 && !check(); attempt += 1) await setTimeout(5)
+    assert.ok(check())
+  }
+  await submit('start')
+  await waitFor(() => f.runs.length === 1)
+  const [job] = f.agent.snapshot().jobs
+  const [input] = job.dsh.inputFiles
+  assert.equal(input.chatId, chatId)
+  const original = join(dir, 'jobs', job.storageId, input.id)
+  assert.deepEqual(readFileSync(original), bytes)
+  assert.ok(f.submitted[0].text.includes(`qq-inputs/${job.storageId}/${input.id.slice('inputs/'.length)}`))
+  assert.match(f.submitted[0].text, /QQ 私聊文件已下载/)
+  f.runs[0].resolve({ state: 'done', text: '已读取' })
+  await setImmediate()
+  await f.agent.idle()
+
+  await submit('continue')
+  await waitFor(() => f.runs.length === 2)
+  assert.equal(downloads, 1)
+  f.runs[1].resolve({ state: 'done', text: '已重新读取' })
+  await setImmediate()
+  await f.agent.idle()
+
+  canRead = false
+  await submit('continue')
+  await waitFor(() => f.agent.snapshot().jobs[0].dsh.phase === 'failed')
+  assert.match(f.agent.snapshot().jobs[0].dsh.result, /找不到唯一可读的私聊文件消息/)
+  assert.equal(f.submitted.length, 2)
+  assert.equal(downloads, 1)
+})
+
 test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {
   const f = fixture()
   t.after(() => f.agent.close())

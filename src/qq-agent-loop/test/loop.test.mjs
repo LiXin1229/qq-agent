@@ -1116,6 +1116,106 @@ test('主人可按群名和北京时间查询群图，原图进入工具调用�
   assert.deepEqual(downloads, ['/homework', '/homework'])
 })
 
+test('主人可读取他人私聊消息里的图片，原图进入模型请求', async (t) => {
+  const [{ createLiveChatProvider }, { toFeedRecord }, { createHostLlm }, { runWake }, { createStore }] = await Promise.all([
+    loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'), loadModule('qq-agent-loop/llm'),
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+  ])
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const chatId = 'private:8100'
+  const ownerChat = 'private:8000'
+  const at = Date.parse('2026-11-27T15:40:00+08:00')
+  const now = () => at + 60_000
+  const rawPhoto = { message_type: 'private', user_id: 8100, time: at / 1000, message_id: -61,
+    message: [{ type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/lx-photo' } }] }
+  const photo = toFeedRecord(rawPhoto, chatId, null)
+  const ownerRec = toFeedRecord({ message_id: 31, user_id: 8000, time: now() / 1000,
+    message: 'lx 那张图是什么' }, ownerChat, null)
+  const history = [photo, ownerRec]
+  const downloads = []
+  const sent = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    const ok = data => Response.json({ status: 'ok', data })
+    if (url.hostname === 'multimedia.nt.qq.com.cn') {
+      downloads.push(url.pathname)
+      return new Response(Buffer.from([0xff, 0xd8, 0xff, 1]))
+    }
+    assert.equal(url.hostname, 'gateway.test')
+    switch (url.pathname) {
+      case '/get_login_info': return ok({ user_id: 9999 })
+      case '/get_msg':
+        assert.equal(JSON.parse(options.body).message_id, -61)
+        return ok(rawPhoto)
+      case '/send_private_msg':
+        sent.push(JSON.parse(options.body).message)
+        return ok({ message_id: 32 })
+      default: assert.fail(url.pathname)
+    }
+  })
+  let canRead = true
+  const { provider } = createLiveChatProvider({
+    account: () => account, endpoint: () => ({ httpUrl: 'https://gateway.test' }), active: () => true,
+    runtime: {
+      access: { ownerChatId: () => ownerChat, list: () => [{ chatId, read: canRead }],
+        canRead: id => id === ownerChat || (id === chatId && canRead), canWrite: id => id === ownerChat },
+      feed: {
+        append() {},
+        read(id, { fromAt = 0, toAt = Infinity, limit = Infinity } = {}) {
+          return history.filter(row => row.chatId === id && row.at >= fromAt && row.at <= toAt).slice(-limit)
+        },
+      },
+    },
+  })
+  let queue = [call('queryMessages', { chatId }), call('readMessageImages', { chatId, mid: '-61' })]
+  const modelRequests = []
+  const llm = createHostLlm({
+    getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+    getLlm: () => ({
+      async resolveModelInfo() { return { inputModalities: ['text', 'image'] } },
+      async *stream(input) {
+        const step = modelRequests.push(input) - 1
+        const request = queue[step]
+        if (request) {
+          yield { type: 'tool-call-delta', index: 0, id: request.id, name: request.name, argumentsDelta: JSON.stringify(request.args) }
+          yield { type: 'finish', reason: { kind: 'tool-calls' } }
+        } else yield { type: 'text-delta', text: '截图是题目。' }
+      },
+    }),
+    getAttachments: () => ({
+      imageLimits: { maxImageBytes: 1024, maxImagesPerMessage: 4, maxMessageImageBytes: 4096 },
+      async saveImage({ data, mediaType }) {
+        return { attachmentId: 'private-photo', mediaType, bytes: data.length, width: 1, height: 1 }
+      },
+    }),
+  })
+  const options = { provider, llm: () => llm, store: createStore(now), now, alive: () => true, log() {} }
+  assert.equal(await runWake(options, { kind: 'master', rec: ownerRec, subscriptionIds: [] }), true)
+  const result = index => JSON.parse(modelRequests[index].messages.at(-1).content[0].text)
+  assert.deepEqual(result(1).messages.map(row => [row.mid, row.imageCount]), [['-61', 1]])
+  assert.equal(result(2).attached, 1)
+  assert.ok(modelRequests[2].messages[0].content.some(block => block.attachment?.attachmentId === 'private-photo'))
+  assert.deepEqual(downloads, ['/lx-photo'])
+  assert.deepEqual(sent, ['截图是题目。'])
+
+  // 私聊单发一张图片同样进入语义订阅判定，judge 轮自动附图。
+  const job = options.store.createJob({ name: '聊作业相关' })
+  const sub = options.store.createSubscription({ title: '聊作业相关', jobId: job.id,
+    scope: [{ kind: 'private', chatId, senders: null }],
+    trigger: { type: 'semantic', instruction: '在聊作业相关话题' }, once: false, triggerAction: '通知主人' })
+  modelRequests.length = 0
+  queue = [call('triggerSubscription', { id: sub.id })]
+  assert.equal(await runWake(options, { kind: 'judge', rec: photo, subscriptionIds: [sub.id] }), true)
+  assert.match(modelRequests[0].messages.at(-1).content[0].text, /# 实时订阅的图片/)
+  assert.ok(modelRequests[0].messages[0].content.some(block => block.attachment?.attachmentId === 'private-photo'))
+  assert.equal(options.store.subscription(sub.id).triggeredCount, 1)
+
+  // 发送者与会话对不上、或会话不可读时都不提供原图。
+  assert.deepEqual(await provider.readImages({ ...photo, uid: '8200' }, 1, 1024, 'ownerQuery'), [])
+  canRead = false
+  assert.deepEqual(await provider.readImages(photo, 1, 1024, 'ownerQuery'), [])
+})
+
 test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正确的图片会交给模型', async (t) => {
   const [{ createLiveChatProvider }, { createAgentLoop }, { createHostLlm }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/llm'),

@@ -98,10 +98,10 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
   return {
     readImage,
     /** 持久化原件，然后在需要时为当前 DSH 工作区准备一份副本。 */
-    async prepareGroupInput(job: Job & { dsh: NonNullable<Job['dsh']> }, cwd: string,
+    async prepareFileInput(job: Job & { dsh: NonNullable<Job['dsh']> }, cwd: string,
       source: GroupFileSource & { at: number; uid: string }, fetchFile: () => Promise<Uint8Array>, check: () => void) {
       const { chatId, mid, name, at, uid } = source
-      if (!validInputName(name)) throw new Error('群文件名无法保存')
+      if (!validInputName(name)) throw new Error('文件名无法保存')
       const key = digest([job.dsh.ownerUin, job.dsh.botUin, chatId, mid, name, at, uid])
       const id = `inputs/${key}/${name}`
       const storageId = basename(jobDir(job))
@@ -116,7 +116,7 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
       if (!info?.size) {
         const data = await fetchFile()
         check()
-        if (!data.byteLength) throw new Error('群文件没有内容')
+        if (!data.byteLength) throw new Error('QQ 文件没有内容')
         await publishInput(original, temp => writeFile(temp, data, { flag: 'wx' }), check)
       }
       check()
