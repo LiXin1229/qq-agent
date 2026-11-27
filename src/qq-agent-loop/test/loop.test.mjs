@@ -271,6 +271,40 @@ test('订阅判定按需查消息，当前订阅命中前无法重复发送旧�
   assert.doesNotMatch(scheduledPrompt, /当前会话的最近消息|可代ppt|别的消息/)
 })
 
+test('同一次唤醒里重复发送相同内容只发一次', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1795677796000
+  const store = createStore(now)
+  const job = store.createJob({ name: '每2分钟提醒，共三次' })
+  const target = { kind: 'private', chatId: 'private:100' }
+  const notice = '第1/3次提醒（每2分钟一次）'
+  const sent = []
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    async sendMessage(address, text) {
+      sent.push({ address, text })
+      return { ok: true, mid: `mid-${sent.length}` }
+    },
+  }
+  // 复现线上：先发提醒，再更新任务进展，然后又发一遍同样的提醒
+  const llm = scriptedLlm([
+    { text: '', toolCalls: [call('sendMessage', { target, text: notice }, 'first')] },
+    { text: '', toolCalls: [call('job', { id: job.id, abstract: '第1次已发出' })] },
+    { text: '', toolCalls: [call('sendMessage', { target, text: notice }, 'repeat')] },
+    { text: '', toolCalls: [call('sendMessage', { target, text: `${notice}（补充）` }, 'different')] },
+    say(''),
+  ])
+  const completed = await runWake({ provider, store, now, maxRounds: 6, llm: () => llm.client, alive: () => true, log() {} },
+    { kind: 'scheduler', schedulerId: 'sch-1', jobId: job.id,
+      triggerAction: `给主人私聊 ${target.chatId} 发一条简短提醒：${notice}` })
+  assert.equal(completed, true)
+  assert.equal(llm.remaining(), 0)
+  // 相同的第二条被跳过，不同内容仍然照常发送
+  assert.deepEqual(sent, [{ address: target, text: notice }, { address: target, text: `${notice}（补充）` }])
+  const repeats = job.toolExecutionResults.filter(result => result.name === 'sendMessage')
+  assert.equal(repeats[1].returns.duplicate, true)
+  assert.equal(repeats[1].returns.mid, 'mid-1')
+})
+
 test('批量取图合并上下文，达到工具预算后用最新结果作答', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1795677796000

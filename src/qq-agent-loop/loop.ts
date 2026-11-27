@@ -106,6 +106,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   let jobId = options.resume ? options.resume.jobId : initialJobId(store, wake)
   /** 本次唤醒里是否已经通过工具给主人私聊发过消息（避免最后一轮再复述一遍）。 */
   let sentToOwner = false
+  /** 本次唤醒「会话 + 文本」→ mid：同一段话不重复发给同一个会话。 */
+  const sentTexts = new Map<string, string>()
   let lastFailure: { detail: string; jobId: string | null } | undefined
   let incomingImages: ReadImages | undefined
   const queriedImages = new Map<string, ReadImages>()
@@ -221,6 +223,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       let returns: Record<string, unknown>
       /** 工具归属的任务。 */
       let owner: string | null = null
+      /** 本次调用的发送去重键（只有 ask / sendMessage 才有）。 */
+      let sentKey: string | null = null
       let suspended = false
       try {
         const schema = schemas.get(call.name)
@@ -263,7 +267,14 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           throw new Error('该任务尚未取得方案确认，请按主人的回复处理')
         }
         let outcome: ToolOutcome
-        if (call.name === dshTool.name && options.dshTool) {
+        sentKey = sentTextKey(call.name, call.args)
+        /** 本次唤醒里同一会话已发过的同文本 mid。 */
+        const sentMid = call.name === 'sendMessage' && sentKey ? sentTexts.get(sentKey) : undefined
+        if (sentMid !== undefined) {
+          // 模型有时会在同一唤醒里把同一条提醒发两遍：这里只回放上次的 mid，不再真发
+          outcome = { returns: { ok: true, mid: sentMid, duplicate: true,
+            note: '本次唤醒已向该会话发送过相同内容，已跳过重复发送。' }, jobId }
+        } else if (call.name === dshTool.name && options.dshTool) {
           const wordJob = call.args.deliverWord === true && (call.args.action === 'start' || call.args.action === 'continue')
           const source = call.args.sourceImage as { chatId?: unknown; mid?: unknown } | undefined
           const sourceCurrent = source ? queriedImages.get(JSON.stringify([source.chatId, source.mid]))?.current() : undefined
@@ -385,6 +396,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       log('tool', `${call.name}${failed ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
+      // 记下本次唤醒已发到各会话的文本，后续同文本调用直接跳过
+      if (returns.ok !== false && sentKey && typeof returns.mid === 'string') sentTexts.set(sentKey, returns.mid)
       messages.push(toolMessage(call.id, returns))
       if (returns.waitingForPlan === true) {
         log('stop', '已发送方案，等待主人确认')
@@ -489,6 +502,20 @@ function sendsToOwner(name: string, args: Record<string, unknown>, provider: Cha
   if (name !== 'ask' && name !== 'sendMessage') return false
   const target = args.target as { chatId?: unknown } | undefined
   return target?.chatId === `private:${provider.ownerUin}`
+}
+
+/**
+ * 取「会话 + 文本」的发送去重键。
+ * @param name 工具名（只认 ask / sendMessage）。
+ * @param args 已校验的工具参数。
+ * @returns 去重键；不是发消息工具、缺少会话或文本时返回 null。
+ */
+function sentTextKey(name: string, args: Record<string, unknown>): string | null {
+  if (name !== 'ask' && name !== 'sendMessage') return null
+  const target = args.target as { chatId?: unknown } | undefined
+  const text = typeof args.text === 'string' ? args.text.trim() : ''
+  if (!text || typeof target?.chatId !== 'string') return null
+  return `${target.chatId}\u0000${text}`
 }
 
 /**
