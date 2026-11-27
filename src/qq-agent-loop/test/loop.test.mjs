@@ -2188,7 +2188,7 @@ test('主人可以立即归档单项或全部已结束任务，群消息不能�
   assert.deepEqual(runtime.snapshot().jobs.map(job => job.id), [second.id, active.id])
   assert.equal((await request('再归档交付报告', { jobId: first.id })).alreadyArchived, true)
   assert.deepEqual(await request('归档', { all: true }), { ok: true, archivedCount: 1 })
-  assert.match(requests[0].system, /只说「归档」时传 all: true/)
+  assert.match(requests[0].system, /只说「删掉」「清除」「清理」时传 all: true/)
 
   const saved = JSON.parse(readFileSync(stateFile, 'utf8'))
   assert.deepEqual(saved.jobs.map(job => job.id), [active.id])

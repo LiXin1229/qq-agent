@@ -1,7 +1,7 @@
 {
   "name": "snowluma-qq-agent",
   "version": "0.1.0",
-  "description": "Luma：把 AI 助手接进 QQ 的 DeepSeek Harness 插件（经 SnowLuma / OneBot v11），当前为骨架阶段",
+  "description": "QQ 助手：接进 QQ 的 DeepSeek Harness 插件",
   "license": "MIT",
   "private": true,
   "type": "module",
