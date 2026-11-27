@@ -105,13 +105,13 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'job',
     description:
-      '创建或更新一个长期任务。不传 id 表示新建（返回新 id）；传 id 表示更新摘要 / 状态等字段。凡是需要跨多轮推进的事，都应该建任务。',
+      '创建或更新长期任务。新建时省略 id。主人修改需求时传原任务 id 和更新后的完整 description。只更新进展时传 id 和 abstract 或 state。',
     parameters: {
       type: 'object',
       properties: {
         id: { type: 'string', description: '要更新的任务 id；新建时不要传' },
         name: { type: 'string', description: '任务名' },
-        description: { type: 'string', description: '完整需求描述' },
+        description: { type: 'string', description: '任务当前的完整需求。传入后整体替换旧描述，包含仍然有效的原要求和本次改动。' },
         abstract: { type: 'string', description: '当前进展摘要，供下一轮快速接上' },
         state: { type: 'string', enum: ['needs_info', 'running', 'done', 'stopped'], description: '任务状态' },
       },
@@ -425,6 +425,7 @@ function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
       returns: {
         ok: true,
         id,
+        ...(args.description !== undefined ? { description: updated.job.description } : {}),
         ...(closedCount > 0 ? { closed: updated.closed } : {}),
       },
       jobId: id,
@@ -604,7 +605,9 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
     if (decision === 'revise') {
       subscription.trigger.planConfirmation = 'revision'
       runtime.store.updateJob(jobId, { abstract: '主人要求调整方案，等待修改后的方案确认' })
-      return { jobId, returns: { ok: true, jobId, planDecision: decision } }
+      return { jobId, returns: { ok: true, jobId, planDecision: decision,
+        description: runtime.store.job(jobId)?.description,
+        triggerAction: '如果主人明确修改了任务需求，先用 job 更新原任务的完整 description，再用 ask 确认调整后的方案。' } }
     }
     if (decision === 'approve' && subscription.trigger.planConfirmation === 'revision') {
       return fail('主人已要求修改，请先提交新方案供确认')

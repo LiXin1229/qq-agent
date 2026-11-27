@@ -157,7 +157,7 @@ test('复杂任务先发方案并等待主人确认，改方案后旧回复不�
   const first = '我先核对各群，再逐个发送公告。按这个方案开始吗？'
   const revised = '先整理三份草稿给你审核。按这个方案开始吗？'
 
-  await run('帮我给多个群分发公告', [reply(call('job', { name: '分发公告', state: 'needs_info' }),
+  await run('帮我给多个群分发公告', [reply(call('job', { name: '分发公告', description: '给多个群分发公告', state: 'needs_info' }),
     send, dsh, plan(first), send)])
   const job = store.job('job-1')
   const [original] = store.subscriptions()
@@ -172,7 +172,10 @@ test('复杂任务先发方案并等待主人确认，改方案后旧回复不�
   assert.equal(job.state, 'needs_info')
   assert.equal(submitted, 0)
 
-  await run('先写草稿，发群前我看一下', [reply(decide(original.id, 'revise'), dsh, plan(revised))], [original.id])
+  const description = '给多个群分发公告，先写草稿，发群前由主人审核'
+  await run('先写草稿，发群前我看一下', [reply(decide(original.id, 'revise'),
+    call('job', { id: job.id, description }), dsh, plan(revised))], [original.id])
+  assert.equal(job.description, description)
   const replacement = store.subscriptions().at(-1)
   assert.equal(original.status, 'ended')
   assert.equal(replacement.trigger.planConfirmation, 'pending')
@@ -183,6 +186,7 @@ test('复杂任务先发方案并等待主人确认，改方案后旧回复不�
 
   await run('按新方案开始', [reply(decide(replacement.id, 'approve'), dsh), say('')], [replacement.id])
   assert.equal(job.state, 'running')
+  assert.equal(job.description, description)
   assert.equal(replacement.status, 'ended')
   assert.equal(submitted, 1)
 
