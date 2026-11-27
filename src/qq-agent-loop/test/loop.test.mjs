@@ -1186,7 +1186,11 @@ test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正�
         const content = messages[0].content
         prompts.push(content)
         if (content.some(block => block.type === 'image') || content[0].text.includes('@我：是')) {
-          yield { type: 'tool-call-delta', index: 0, id: 'trigger', name: 'triggerSubscription', argumentsDelta: '{"id":"sub-1"}' }
+          const hits = 1 + content[0].text.split('\n').filter(line =>
+            line.startsWith('{') && line.includes('"src":"backfill"') && line.includes('"atBot":true')).length
+          for (let index = 0; index < hits; index++) {
+            yield { type: 'tool-call-delta', index, id: 'trigger-' + index, name: 'triggerSubscription', argumentsDelta: '{"id":"sub-1"}' }
+          }
           yield { type: 'finish', reason: { kind: 'tool-calls' } }
         }
       },
@@ -1206,14 +1210,12 @@ test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正�
     assert.deepEqual(detailRequests, [51, 54])
     assert.deepEqual(downloads, ['/homework'])
     assert.equal(offlineExtractions, 1)
-    assert.equal(prompts.length, 4)
+    assert.equal(prompts.length, 1)
     assert.equal(prompts[0][2].attachment.attachmentId, 'homework')
-    for (const content of prompts.slice(1, 3)) {
-      assert.match(content[0].text, /消息段：at/)
-      assert.match(content[0].text, /@我：是/)
-      assert.equal(content.length, 1)
-    }
-    assert.match(prompts[3][1].text, /图片未能读取/)
+    const offlineItems = prompts[0][0].text.split('\n').filter(line => line.startsWith('{')).map(line => JSON.parse(line))
+    assert.deepEqual(offlineItems.map(item => item.rec.mid), ['51', '52', '53', '54'])
+    assert.ok(offlineItems.slice(1, 3).every(item => item.rec.atBot && item.rec.segs.includes('at')))
+    assert.ok(prompts[0].some(block => block.text?.includes('图片未能读取')))
     assert.deepEqual(loop.snapshot().subscriptions.map(item => item.triggeredCount), [3, 0, 0])
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).offline, undefined)
 
@@ -1226,14 +1228,14 @@ test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正�
     const unsubscribe = live.provider.onMessage(rec => loop.handle(rec))
     t.mock.timers.enable({ apis: ['setTimeout'] })
     for (const message of realtime) ingress.onEvent(message)
-    assert.equal(prompts.length, 4)
+    assert.equal(prompts.length, 1)
     t.mock.timers.tick(1000)
     await loop.idle()
     unsubscribe()
     assert.deepEqual(detailRequests, [51, 54, 55])
     assert.deepEqual(downloads, ['/homework', '/homework'])
-    assert.equal(prompts.length, 5)
-    const [prompt, label, image] = prompts[4]
+    assert.equal(prompts.length, 2)
+    const [prompt, label, image] = prompts[1]
     assert.match(prompt.text, /"mid":"56"[^\n]*"atBot":true/)
     assert.match(prompt.text, /"mid":"57"[^\n]*@20002/)
     assert.match(label.text, /QQ 消息 55/)
@@ -1757,7 +1759,7 @@ test('owner chooses a lookback; restart resumes consumption without fetching the
     status: 'active', triggeredCount: 0, createdAt: 0, lastTriggeredAt: null }
   writeFileSync(stateFile, JSON.stringify({ lastOnlineAt: now() - 48 * 3600000, jobs: [], subscriptions: [sub], schedulers: [] }))
   const rec = mock.send(chatId, '20001', 'test')
-  const history = [...Array(99).fill(-25), -2, -1, 1].map((hours, seq) => ({
+  const history = [...Array(99).fill(-25), -3, -1, -1, 1].map((hours, seq) => ({
     ...rec, seq, mid: 'offline-' + seq, at: now() + hours * 3600000, src: 'backfill', bf: 'restart',
   }))
   let pages = 0
@@ -1772,7 +1774,7 @@ test('owner chooses a lookback; restart resumes consumption without fetching the
     loop = createAgentLoop({ ...options, llm: () => script.client })
     await loop.idle()
     assert.equal(pages, 3)
-    assert.match(mock.provider.readMessages('private:10000', 1)[0].text, /约有 101 条/)
+    assert.match(mock.provider.readMessages('private:10000', 1)[0].text, /约有 102 条/)
     const ownerHistory = () => mock.provider.readMessages('private:10000', Infinity)
     const before = ownerHistory().length
     loop.close()
@@ -1785,15 +1787,21 @@ test('owner chooses a lookback; restart resumes consumption without fetching the
     assert.equal(saved.offline.since, now() - 86400000)
     assert.equal(saved.offline.chats[0].pull.done, true)
     assert.equal(saved.offline.chats[0].consumed, 1)
+    assert.deepEqual(saved.pending[0].wake.items.map(item => item.rec.seq), [100, 101])
     assert.ok(saved.offline.chats[0].pull.bytes > 0)
     loop.close()
-    const remaining = scriptedLlm([say('')])
+    const remaining = scriptedLlm([{ text: '', toolCalls: [
+      call('sendMessage', { target: { kind: 'private', chatId: 'private:10000' }, text: '群里有新消息' }, 'notify-owner'),
+      call('sendMessage', { target: { kind: 'group', chatId }, text: '已收到' }, 'reply-group'),
+    ] }, say('')])
     loop = createAgentLoop({ ...options, llm: () => remaining.client })
     await loop.idle()
     assert.equal(remaining.remaining(), 0)
+    assert.equal(ownerHistory().at(-1).text, '【关机期间的订阅提醒】\n群里有新消息')
+    assert.equal(mock.provider.readMessages(chatId, 1)[0].text, '已收到')
     assert.equal(pages, 3)
     assert.equal(JSON.parse(readFileSync(stateFile, 'utf8')).offline, undefined)
-    assert.equal(loop.snapshot().subscriptions[0].triggeredCount, 2)
+    assert.equal(loop.snapshot().subscriptions[0].triggeredCount, 3)
   } finally {
     loop?.close()
     rmSync(dir, { recursive: true, force: true })
@@ -1811,7 +1819,7 @@ test('interrupted history pull resumes at the saved page and includes the time b
     const cursors = []
     const options = { stateFile: join(dir, 'agent.json'), current: () => true, readable: () => true,
       save: () => { saved = structuredClone(request) },
-      consume: async rec => { consumed.push(rec.seq); return true },
+      consume: async records => { consumed.push(records.map(rec => rec.seq)); return true },
       fetch: async (_, seq, count) => {
         cursors.push(seq)
         if (seq !== undefined) throw new Error('disconnected')
@@ -1826,7 +1834,8 @@ test('interrupted history pull resumes at the saved page and includes the time b
       return Array.from({ length: 6 }, (_, i) => ({ seq: 46 + i, at: 46 + i }))
     } })
     assert.deepEqual(cursors, [undefined, 51, 51])
-    assert.deepEqual(consumed, Array.from({ length: 53 }, (_, i) => 48 + i))
+    assert.deepEqual(consumed.map(batch => batch.length), [20, 20, 13])
+    assert.deepEqual(consumed.flat(), Array.from({ length: 53 }, (_, i) => 48 + i))
     clearOfflineFiles(options.stateFile, saved)
   } finally {
     rmSync(dir, { recursive: true, force: true })
@@ -1853,7 +1862,11 @@ test('small offline backlogs are consumed silently through the inclusive thresho
       if (count === 2 && id === chatId) return [{ ...rec, at: now() - 6000, mid: 'late', src: 'backfill', bf: 'restart' }]
       return []
     }
-    const loop = createAgentLoop({ stateFile, readOfflineFeed, provider: mock.provider, now, llm: () => ({ chat: async () => say('') }),
+    const windowFile = join(dir, 'windows.json')
+    if (count === 2) writeFileSync(windowFile, JSON.stringify({ conversations: { [chatId]: 0 } }))
+    let wakes = 0
+    const loop = createAgentLoop({ stateFile, windowFile, readOfflineFeed, provider: mock.provider, now,
+      llm: () => ({ async chat() { wakes++; return say('') } }),
       offlinePage: async (_, end = count + 1, size) => [ { ...rec, mid: 'before', at: now() - 6000 },
         ...Array.from({length: count}, (_, i) => ({ ...rec, mid: String(i), at: now() - 1000 }))
       ].map((r, seq) => ({ ...r, seq, src: 'backfill', bf: 'restart' })).slice(Math.max(0, end - size), end) })
@@ -1861,6 +1874,7 @@ test('small offline backlogs are consumed silently through the inclusive thresho
       await loop.idle()
       assert.equal(mock.provider.readMessages('private:10000', Infinity).length, before)
       assert.equal(loop.snapshot().subscriptions[0].triggeredCount, count === 2 ? 3 : count)
+      assert.equal(wakes, count === 2 ? 3 : Math.ceil(count / 20))
     } finally {
       loop.close()
       rmSync(dir, { recursive: true, force: true })

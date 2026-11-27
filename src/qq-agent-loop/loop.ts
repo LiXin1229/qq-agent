@@ -91,6 +91,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const matchedSubscriptionIds = new Set(options.resume?.matchedSubscriptionIds ??
     (judging ? previouslyMatchedSubscriptions(options.resume?.messages ?? [], candidates) : []))
   const alreadyTriggered = wake.kind === 'batch' && wake.items.some(item => item.kind === 'subscription')
+  const offlineSubscription = (judging || wake.kind === 'subscription') && wake.rec.src === 'backfill'
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
   const cancelledPlans = new Set<string>()
   let askingPlan = false
@@ -328,7 +329,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           outcome = { returns: result, jobId: null }
         } else {
           outcome = await runTool(call.name, call.args, {
-            provider, store, now, jobId, dshOwner: Boolean(options.dshTool),
+            provider, store, now, jobId, offlineSubscription, dshOwner: Boolean(options.dshTool),
             alive: options.alive, isOwnerWake: isCurrentOwnerWake,
             canResolvePlan: subscription => isCurrentOwnerWake() && wake.kind === 'master' &&
               subscription.trigger.type === 'reply' && [wake, ...(wake.followups ?? [])].some(({ rec, subscriptionIds }) =>

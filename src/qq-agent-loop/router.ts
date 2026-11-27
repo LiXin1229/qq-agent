@@ -29,7 +29,7 @@ export interface RouterOptions {
 /** 消息路由器。 */
 export interface Router {
   /** 处理一条刚落库的消息。 */
-  handle(rec: FeedRecord): void
+  handle(rec: FeedRecord, dispatch?: RouterOptions['dispatch']): void
 }
 
 /**
@@ -38,10 +38,10 @@ export interface Router {
  * @returns 路由器实例。
  */
 export function createRouter(options: RouterOptions): Router {
-  const { provider, store, now, dispatch, log } = options
+  const { provider, store, now, log } = options
 
   return {
-    handle(rec) {
+    handle(rec, dispatch = options.dispatch) {
       if (!shouldHandle(provider, rec)) {
         log('skip', `跳过 ${rec.chatId} 的消息（${rec.nick}）：非实时 / 已撤回 / 机器人自己 / 空内容`)
         return

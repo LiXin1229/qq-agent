@@ -15,6 +15,7 @@ import { CHAT_ID, GROUP_CHAT_ID, queryTime } from './tool-validation.js'
 export interface ToolRuntime {
   /** QQ 抽象（发消息 / 查会话 / 读历史）。 */
   provider: ChatProvider
+  offlineSubscription?: boolean
   /** 实体仓库（任务 / 订阅）。 */
   store: EntityStore
   /** 时钟。 */
@@ -439,6 +440,15 @@ function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
   return { returns: { ok: true, id: job.id }, jobId: job.id }
 }
 
+function sendToolText(runtime: ToolRuntime, target: SendTarget, text: string) {
+  const prefix = '【关机期间的订阅提醒】'
+  if (runtime.offlineSubscription && target.kind === 'private' &&
+      target.chatId === `private:${runtime.provider.ownerUin}` && !text.startsWith(prefix)) {
+    text = `${prefix}\n${text}`
+  }
+  return runtime.provider.sendMessage(target, text)
+}
+
 /**
  * 发一条消息。
  * @param args 见 TOOL_SCHEMAS。
@@ -452,7 +462,7 @@ async function sendMessage(args: Record<string, unknown>, runtime: ToolRuntime):
   }
   const text = asText(args.text)
   if (!text) return fail('text 不能为空')
-  const sent = await runtime.provider.sendMessage(target, text)
+  const sent = await sendToolText(runtime, target, text)
   if (!sent.ok) return fail(`发送失败：${target.chatId} 不存在或不可发`)
   return { returns: { ok: true, mid: sent.mid }, jobId: runtime.jobId }
 }
@@ -487,7 +497,7 @@ export async function ask(args: Record<string, unknown>, runtime: ToolRuntime): 
     return fail('已有方案在等待回复，请先处理该回复')
   }
 
-  const sent = await runtime.provider.sendMessage(target, question)
+  const sent = await sendToolText(runtime, target, question)
   if (!sent.ok || !sent.mid) return fail(`提问发送失败：${target.chatId}`)
 
   if (runtime.alive?.() === false || runtime.store.jobEnded(jobId)) return fail('任务已结束')

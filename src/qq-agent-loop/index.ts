@@ -23,7 +23,7 @@ import { createDshJobs } from './dsh-jobs.js'
 import type { DshResult, DshSessionPort } from './dsh-port.js'
 import { isJobTerminal } from './store.js'
 import { createTaskFiles } from './task-files.js'
-import type { AgentEvent, AgentEventKind, AgentSnapshot, WakeCause } from './types.js'
+import type { AgentEvent, AgentEventKind, AgentSnapshot, SubscriptionWake, WakeCause } from './types.js'
 
 // 目录外部只从这里导入：运行时工厂 + HTTP 路由 + 关键类型。
 export { createMessageWindows } from './message-windows.js'
@@ -166,10 +166,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
    * @param wake 唤醒来源。
    * @returns 无。
    */
-  let routingOffline = false
   let routing: PendingWake[] | null = null
   function dispatch(wake: WakeCause): void {
-    const entry = { wake, started: false, offline: routingOffline }
+    const entry = { wake, started: false }
     pending.push(entry)
     if (routing) {
       routing.push(entry)
@@ -226,7 +225,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             return subscriptionIds.length ? [{ ...item, subscriptionIds }] : []
           })
           const first = wake.items[0]
-          if (!first) return
+          if (!first) {
+            completed = true
+            return
+          }
           wake.rec = first.rec
         }
         const request = recoveryState.offline
@@ -520,9 +522,25 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
       return processOffline(request, {
         ...history,
-        async consume(rec) {
-          routingOffline = true
-          try { handle(rec) } finally { routingOffline = false }
+        individual: chatId => windows?.settings(chatId).seconds === 0,
+        async consume(records) {
+          if (pending.some(entry => entry.offline)) return false
+          const items: SubscriptionWake[] = []
+          for (const rec of records) {
+            if (!accept(rec)) continue
+            router.handle(rec, wake => {
+              if (wake.kind === 'judge' || wake.kind === 'subscription') items.push(wake)
+            })
+          }
+          const first = items[0]
+          if (first) {
+            const wake: WakeCause = items.length === 1 ? first : { kind: 'batch', rec: first.rec, items }
+            const entry = { wake, started: false, offline: true }
+            pending.push(entry)
+            // Commit seen IDs, keyword hits and their pending actions together before execution.
+            save()
+            enqueue(entry)
+          }
           await queue.idle()
           return !pending.some(entry => entry.offline)
         },

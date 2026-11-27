@@ -40,6 +40,8 @@ export function newOfflineRequest(until: number, chatIds: string[]): OfflineRequ
 }
 
 export const AUTO_OFFLINE_LIMIT = 100
+const MAX_BATCH_MESSAGES = 20
+const MAX_BATCH_SPAN_MS = 2 * 60 * 60 * 1000
 
 export const rangeTool: ToolSchema = {
   name: 'setOfflineRange',
@@ -175,7 +177,8 @@ export function backlogRecords(stateFile: string | undefined, request: OfflineRe
 export async function processOffline(
   request: OfflineRequest,
   options: OfflineOptions & {
-    consume(rec: FeedRecord): Promise<boolean>
+    individual?(chatId: string): boolean
+    consume(records: FeedRecord[]): Promise<boolean>
   },
 ): Promise<boolean> {
   const { since } = request
@@ -187,8 +190,15 @@ export async function processOffline(
     records = records.filter((rec) => rec.at >= since)
     records.sort((a, b) => a.at - b.at || (a.seq ?? 0) - (b.seq ?? 0))
     while (chat.consumed < records.length && options.readable(chat.chatId)) {
-      if (!options.current() || !(await options.consume(records[chat.consumed]!)) || !options.current()) return false
-      chat.consumed++
+      if (!options.current()) return false
+      const start = chat.consumed
+      let end = start + 1
+      if (!options.individual?.(chat.chatId)) {
+        const until = records[start]!.at + MAX_BATCH_SPAN_MS
+        while (end < records.length && end - start < MAX_BATCH_MESSAGES && records[end]!.at < until) end++
+      }
+      if (!(await options.consume(records.slice(start, end))) || !options.current()) return false
+      chat.consumed = end
       options.save()
     }
   }
