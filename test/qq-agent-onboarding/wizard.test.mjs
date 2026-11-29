@@ -178,19 +178,17 @@ function fakeStorage(initial = {}) {
   }
 }
 
-test('目录可用、已启动且已同意：第 1 步才能进下一步', () => {
-  assert.equal(canLeaveLaunchStep(true, true, true), true)
-  assert.equal(canLeaveLaunchStep(true, true, false), false)
-  assert.equal(canLeaveLaunchStep(true, false, true), false)
-  assert.equal(canLeaveLaunchStep(false, true, true), false)
+test('目录可用且已启动：第 1 步可以点击下一步来检查控制台', () => {
+  assert.equal(canLeaveLaunchStep(true, true), true)
+  assert.equal(canLeaveLaunchStep(true, false), false)
+  assert.equal(canLeaveLaunchStep(false, true), false)
 })
 
-test('启动按钮：目录可用、已同意、未运行、不在启动中才可点', () => {
-  assert.equal(canStartSnowLuma(true, false, false, true), true)
-  assert.equal(canStartSnowLuma(true, false, false, false), false)
-  assert.equal(canStartSnowLuma(false, false, false, true), false)
-  assert.equal(canStartSnowLuma(true, true, false, true), false)
-  assert.equal(canStartSnowLuma(true, false, true, true), false)
+test('启动按钮：目录可用、未运行且不在启动中才可点', () => {
+  assert.equal(canStartSnowLuma(true, false, false), true)
+  assert.equal(canStartSnowLuma(false, false, false), false)
+  assert.equal(canStartSnowLuma(true, true, false), false)
+  assert.equal(canStartSnowLuma(true, false, true), false)
 })
 
 test('协议同意：只认记录过的 1', () => {

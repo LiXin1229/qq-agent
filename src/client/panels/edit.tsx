@@ -6,7 +6,7 @@ import * as React from 'react'
 import { checkSnowLumaDir, DOWNLOAD_PAGE } from '../api'
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
 import { BackGlyph } from '../ui'
-import { AttachItems, SnowLumaDirItems } from '../components/snowluma-setup'
+import { AttachItems, SnowLumaConsentItem, SnowLumaDirItems } from '../components/snowluma-setup'
 import { ToastView, useToast } from '../components/toast'
 import { describeGatewayCheck, isGatewayInstalled } from '../utils/wizard-gateway'
 import type { GatewayDirCheck } from '../utils/wizard-gateway'
@@ -192,18 +192,19 @@ export function EditPanel(props: EditPanelProps): React.ReactElement {
 
       <ol className="luma-wiz-list">
         {isDir ? (
-          <SnowLumaDirItems
-            dir={props.draft.snowluma.dir}
-            installed={installed}
-            dirHint={dirHint}
-            checking={pending === 'check'}
-            onDir={props.onDir}
-            onCheck={() => void doCheck()}
-            onOpenGuide={setGuideOpen}
-            downloadPage={downloadPage}
-            consented={consented}
-            onConsent={doConsent}
-          />
+          <>
+            <SnowLumaDirItems
+              dir={props.draft.snowluma.dir}
+              installed={installed}
+              dirHint={dirHint}
+              checking={pending === 'check'}
+              onDir={props.onDir}
+              onCheck={() => void doCheck()}
+              onOpenGuide={setGuideOpen}
+              downloadPage={downloadPage}
+            />
+            <SnowLumaConsentItem consented={consented} onConsent={doConsent} />
+          </>
         ) : (
           <AttachItems
             running={running}

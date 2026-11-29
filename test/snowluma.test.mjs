@@ -58,6 +58,7 @@ async function startFakeWebui(options = {}) {
     unloaded: [],
     refreshed: [],
     logins: 0,
+    agreementRequired: false,
     offline: false,
   }
   const server = http.createServer((req, res) => {
@@ -78,6 +79,11 @@ async function startFakeWebui(options = {}) {
       }
       if (path === '/api/login') {
         state.logins += 1
+        if (state.agreementRequired) {
+          res.statusCode = 403
+          res.end(JSON.stringify({ success: false, message: '请先阅读并同意用户协议与隐私政策' }))
+          return
+        }
         const ok = JSON.parse(body || '{}').password === password
         res.statusCode = ok ? 200 : 401
         res.end(JSON.stringify(ok ? { success: true, token: 'fake-token' } : { success: false, message: '密码不对' }))
@@ -634,6 +640,31 @@ test('状态轮询不登录；密码错误后也不反复尝试', async () => {
     const second = await call(host.routes, '/luma/api/snowluma/processes')
     assert.equal(second.ok, false)
     assert.equal(webui.state.logins, 1, '密码错误后不该反复尝试登录')
+  } finally {
+    host.dispose()
+    webui.close()
+  }
+})
+
+test('在 SnowLuma 控制台确认协议后可以直接重试读取进程', async () => {
+  const webui = await startFakeWebui()
+  webui.state.agreementRequired = true
+  useDataDir({
+    botQQ: BOT_UIN,
+    snowluma: { dir: snowlumaDir, webuiPort: webui.port, webuiPassword: WEBUI_PASSWORD },
+  })
+  const host = await mountHost()
+  try {
+    const first = await call(host.routes, '/luma/api/snowluma/processes')
+    assert.equal(first.ok, false)
+    assert.match(first.message, /在 SnowLuma 控制台阅读并同意/)
+    assert.equal(webui.state.logins, 1)
+
+    webui.state.agreementRequired = false
+    const second = await call(host.routes, '/luma/api/snowluma/processes')
+    assert.equal(second.ok, true)
+    assert.deepEqual(second.list, [])
+    assert.equal(webui.state.logins, 2)
   } finally {
     host.dispose()
     webui.close()

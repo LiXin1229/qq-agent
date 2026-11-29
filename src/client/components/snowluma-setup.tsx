@@ -12,7 +12,7 @@ import { HelpTip } from './help-tip'
 import downloadImage from '../../../imgs/下载SnowLuma发布版指引图.png'
 import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 
-/** 「下载 / 目录 / 协议」三块的输入。 */
+/** 「下载 / 目录」两块的输入。 */
 export interface SnowLumaDirItemsProps {
   /** 输入框里的目录。 */
   dir: string
@@ -30,22 +30,16 @@ export interface SnowLumaDirItemsProps {
   onOpenGuide: (src: string) => void
   /** SnowLuma 下载页地址。 */
   downloadPage: string
-  /** 是否已同意协议。 */
-  consented: boolean
-  /** 用户勾选协议后回调（组件不自己记住，调用方负责落盘）。 */
-  onConsent: () => void
 }
 
 /**
- * 目录配置三块：下载、填写目录、同意协议。
+ * 目录配置包含下载、填写目录两块。
  * @param props 见 SnowLumaDirItemsProps。
- * @returns 三个 <li>。
+ * @returns 两个 <li>。
  */
 export function SnowLumaDirItems(props: SnowLumaDirItemsProps): React.ReactElement {
   /** 是否点过下载页链接：点过就把「下载」标为完成。 */
   const [downloaded, setDownloaded] = React.useState(false)
-  /** 协议勾选框：必须用户自己点，勾选后才回调。 */
-  const [agreed, setAgreed] = React.useState(false)
 
   return (
     <>
@@ -100,42 +94,47 @@ export function SnowLumaDirItems(props: SnowLumaDirItemsProps): React.ReactEleme
           {props.dirHint ? props.dirHint.text : '\u00A0'}
         </p>
       </li>
-      <li className={props.consented ? 'done' : ''}>
-        <b>
-          同意协议
-          <HelpTip>阅读并同意下面的协议后再启动</HelpTip>
-        </b>
-        <div className={`luma-wiz-consent${props.consented ? ' done' : ''}`}>
-          <div className="luma-wiz-consent-text">
-            <b>使用前请阅读</b>
-            <ul>
-              <li>SnowLuma 属于第三方 QQ 网关，使用非官方客户端存在账号被限制的风险，建议只用小号</li>
-              <li>插件只给助手号注入，不会登录、操作你的大号</li>
-              <li>协议与风险由你本人阅读并判断，勾选同意表示你已知悉</li>
-            </ul>
-          </div>
-          {props.consented ? (
-            <p className="luma-wiz-note ok">✓ 已同意</p>
-          ) : (
-            <div className="luma-inline">
-              <label className="luma-check">
-                <input
-                  type="checkbox"
-                  checked={agreed}
-                  onChange={(event) => {
-                    if (event.target.checked) {
-                      setAgreed(true)
-                      props.onConsent()
-                    }
-                  }}
-                />
-                <span>我已阅读并同意上述说明</span>
-              </label>
-            </div>
-          )}
-        </div>
-      </li>
     </>
+  )
+}
+
+/** 修改目录页的插件使用说明。 */
+export function SnowLumaConsentItem(props: { consented: boolean; onConsent: () => void }): React.ReactElement {
+  return (
+    <li className={props.consented ? 'done' : ''}>
+      <b>
+        同意协议
+        <HelpTip>阅读并同意下面的协议后再启动</HelpTip>
+      </b>
+      <div className={`luma-wiz-consent${props.consented ? ' done' : ''}`}>
+        <div className="luma-wiz-consent-text">
+          <b>使用前请阅读</b>
+          <ul>
+            <li>SnowLuma 属于第三方 QQ 网关，使用非官方客户端存在账号被限制的风险，建议只用小号</li>
+            <li>插件只给助手号注入，不会登录、操作你的大号</li>
+            <li>协议与风险由你本人阅读并判断，勾选同意表示你已知悉</li>
+          </ul>
+        </div>
+        {props.consented ? (
+          <p className="luma-wiz-note ok">✓ 已同意</p>
+        ) : (
+          <div className="luma-inline">
+            <label className="luma-check">
+              <input
+                type="checkbox"
+                checked={props.consented}
+                onChange={(event) => {
+                  if (event.target.checked) {
+                    props.onConsent()
+                  }
+                }}
+              />
+              <span>我已阅读并同意上述说明</span>
+            </label>
+          </div>
+        )}
+      </div>
+    </li>
   )
 }
 

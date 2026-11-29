@@ -14,13 +14,7 @@ import { ToastView, useToast } from '../components/toast'
 import { checkQQ } from '../utils/wizard-validate'
 import type { GatewayDirCheck } from '../utils/wizard-gateway'
 import { describeGatewayCheck, isGatewayInstalled } from '../utils/wizard-gateway'
-import {
-  canLeaveLaunchStep,
-  canStartSnowLuma,
-  getConsentStorage,
-  readConsent,
-  rememberConsent,
-} from '../utils/wizard-start'
+import { canLeaveLaunchStep, canStartSnowLuma } from '../utils/wizard-start'
 import { isKnownQQ } from '../utils/wizard-attach'
 
 /** 三个步骤的标题，顺序就是向导的推进顺序。 */
@@ -83,7 +77,6 @@ function readStep(): number {
  */
 export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [step, setStep] = React.useState<number>(readStep)
-  const [consented, setConsented] = React.useState<boolean>(() => readConsent(getConsentStorage()))
   /** 进程列表；null = 还没读过。 */
   const [processes, setProcesses] = React.useState<SnowLumaProcess[] | null>(null)
   /** 进程列表旁边的一句话（出错原因 / 空列表提示）。 */
@@ -112,13 +105,15 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   /** 当前目录的检查提示；没检查或输入已改时为 null。 */
   const dirHint = describeGatewayCheck(dir, dirCheck)
   const running = sl?.running === true
+  const webuiUrl = sl?.webui.url.replace('127.0.0.1', 'localhost').replace(/\/$/, '') || 'http://localhost:5099'
   const attach = sl?.attach
   /** 助理号是否已接入并核对通过（内核还没暴露 onebot 状态，先用最近一次接入结论）。 */
   const verified = attach?.ok === true
   const downloadPage = props.status?.downloadPage || DOWNLOAD_PAGE
 
-  /** 当前步骤能不能点「下一步」：由前一阶段的真实状态决定，不能跳步。 */
-  const canNext = step === 0 ? canLeaveLaunchStep(installed, running, consented) : step === 1 ? verified : true
+  /** 第 1 步点「下一步」时向控制台核对是否能读取 QQ 进程。 */
+  const checkingConsole = step === 0 && pending === 'processes'
+  const canNext = step === 0 ? canLeaveLaunchStep(installed, running) && !pending : verified
 
   /**
    * 跳到某一步并记进 localStorage（只允许往回跳，往前只能走「下一步」）。
@@ -165,10 +160,6 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
    * @returns 无。
    */
   const doStart = async (): Promise<void> => {
-    if (!consented) {
-      showToast('先勾选并同意上面的协议', true)
-      return
-    }
     setPending('start')
     const saved = await props.onSave()
     if (!saved) {
@@ -183,28 +174,17 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 用户勾选协议复选框：立刻记到本地，下一步才放行。
-   * @returns 无。
-   */
-  const doConsent = (): void => {
-    setConsented(true)
-    rememberConsent(getConsentStorage())
-    showToast('已记录协议')
-  }
-
-  /**
    * 刷新 QQ 进程列表（只读，不注入）。
-   * @returns 无。
+   * @returns 控制台是否成功返回列表。
    */
-  const doListProcesses = async (): Promise<void> => {
+  const doListProcesses = async (): Promise<boolean> => {
     setPending('processes')
     const result = await props.onListProcesses()
     setPending('')
     setProcesses(result.list ?? [])
-    // TODO: 打印进程列表，有时无法取消QQ进程注入
-    console.log(result)
     setProcessNote(result.message || '')
     if (!result.ok && result.message) showToast(result.message, true)
+    return result.ok
   }
 
   /**
@@ -288,10 +268,14 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 点「下一步」：目录检查和启动前都已经保存过配置，这里只推进步骤。
+   * 点「下一步」：先确认控制台可用，再带着进程列表进入第 2 步。
    * @returns 无。
    */
   const next = async (): Promise<void> => {
+    if (step === 0) {
+      if (!(await doListProcesses())) return
+      autoLoaded.current = true
+    }
     go(step + 1)
     props.onRefresh()
   }
@@ -325,8 +309,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   }
 
   /**
-   * 第 1 步内容：准备目录、同意协议并启动 SnowLuma。
-   * @returns 下载 / 目录检查、协议勾选、启动按钮与密码。
+   * 第 1 步内容：准备目录、启动 SnowLuma，再到控制台确认协议。
    */
   const stepLaunch = (
     <>
@@ -343,21 +326,38 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
           onCheck={() => void doCheck()}
           onOpenGuide={setGuideOpen}
           downloadPage={downloadPage}
-          consented={consented}
-          onConsent={doConsent}
         />
         <li className={running ? 'done' : ''}>
-          <b>启动</b>
+          <b>启动 SnowLuma </b>
           <div className="luma-inline">
             <button
               className="luma-btn primary"
-              disabled={!canStartSnowLuma(installed, running, pending === 'start', consented)}
+              disabled={!canStartSnowLuma(installed, running, pending !== '')}
               onClick={() => void doStart()}
             >
               {running ? '已在运行' : pending === 'start' ? '正在启动' : '启动 SnowLuma'}
             </button>
-            <PasswordActions onRead={props.onReadPassword} notify={showToast} />
           </div>
+        </li>
+        <li>
+          <b>阅读并同意协议</b>
+          {running ? (
+            <>
+              <p className="luma-wiz-note">
+                点「显示密码」，打开 SnowLuma 控制台粘贴密码登录。
+                <br />
+                阅读并同意《用户协议》和《隐私政策》后就可以回到这里点「下一步」。
+              </p>
+              <div className="luma-inline">
+                <PasswordActions onRead={props.onReadPassword} notify={showToast} showTip={true} />
+                <a className="luma-btn" href={webuiUrl} target="_blank" rel="noreferrer">
+                  打开 SnowLuma 控制台 ↗
+                </a>
+              </div>
+            </>
+          ) : (
+            <p className="luma-wiz-note">启动 SnowLuma 后，在它的控制台阅读并同意协议。</p>
+          )}
         </li>
       </ol>
     </>
@@ -424,7 +424,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
           <b>自测</b>
           <p className="luma-inline">用助理号给管理员号发一条消息，确认消息能正常收到</p>
           <dl className="luma-rows">
-            <dt>助理号</dt>
+            <dt>助手号</dt>
             <dd>
               <NumberInput readOnly value={botQQ} placeholder="—" />
             </dd>
@@ -514,7 +514,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
         <span className="luma-wiz-spacer" />
         {step < STEPS.length - 1 ? (
           <button className="luma-btn primary" disabled={!canNext || pending === 'save'} onClick={() => void next()}>
-            {pending === 'save' ? '保存中' : '下一步'}
+            {checkingConsole ? '正在检查控制台' : pending === 'save' ? '保存中' : '下一步'}
           </button>
         ) : (
           <button

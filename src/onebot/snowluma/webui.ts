@@ -67,6 +67,9 @@ export interface SnowLumaWebUi {
 /** token 有效期：30 分钟就重新登录一次，避免拿着过期 token 一直 401。 */
 const TOKEN_TTL = 30 * 60_000
 
+const AGREEMENT_REQUIRED = '请先阅读并同意用户协议与隐私政策'
+const AGREEMENT_GUIDANCE = '请在 SnowLuma 控制台阅读并同意《用户协议》和《隐私政策》，完成后重试'
+
 /** 登录失败后的封锁：同一密码、冷却没到之前不再打 /api/login（防止把尝试次数耗光）。 */
 interface LoginBlock {
   /** 触发封锁时的密码：密码换了就自动解除。 */
@@ -87,7 +90,7 @@ export class SnowLumaWebUiError extends Error {
   /**
    * @param message 给主人看的说明。
    * @param options.status HTTP 状态码（0 = 根本没连上）。
-   * @param options.code 分类：no-password / must-change / unauthorized / locked / stale / offline。
+   * @param options.code 分类：no-password / agreement-required / must-change / unauthorized / locked / stale / offline。
    */
   constructor(message: string, options: { status?: number; code?: string } = {}) {
     super(message)
@@ -213,6 +216,11 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
       message?: string
       mustChangePassword?: boolean
     }
+    if (typeof body?.message === 'string' && body.message.includes(AGREEMENT_REQUIRED)) {
+      // 用户可以在控制台确认协议后马上重试，这类响应不属于密码错误。
+      last = { ok: false, message: AGREEMENT_GUIDANCE, code: 'agreement-required' }
+      throw new SnowLumaWebUiError(last.message, { status: response.status, code: last.code })
+    }
     if (body.mustChangePassword) {
       last = { ok: false, message: 'SnowLuma 要求先在它自己的控制台里改一次密码', code: 'must-change' }
       blocked = { password: pw, code: 'must-change', message: last.message, until: Infinity }
@@ -287,6 +295,9 @@ export function createSnowLumaWebUi(options: SnowLumaWebUiOptions): SnowLumaWebU
       })
     }
     const body = (await response.json().catch(() => ({}))) as T & { message?: string }
+    if (typeof body?.message === 'string' && body.message.includes(AGREEMENT_REQUIRED)) {
+      throw new SnowLumaWebUiError(AGREEMENT_GUIDANCE, { status: response.status, code: 'agreement-required' })
+    }
     if (response.status === 401 && auth) {
       // token 过期 / SnowLuma 重启：只清 token，下次操作会重新登录一次
       token = ''

@@ -98,9 +98,9 @@ export function PasswordActions({
         {showTip ? (
           <HelpTip>
             控制台密码由插件自动生成和保存，仅用于登录 SnowLuma 控制台
-            <ul className="luma-tip-list">
+            {/* <ul className="luma-tip-list">
               <li>用户无需关心</li>
-            </ul>
+            </ul> */}
           </HelpTip>
         ) : null}
       </button>
