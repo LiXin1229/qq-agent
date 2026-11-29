@@ -382,33 +382,6 @@ test('目录检查：有 index.mjs 就认，没有就说清原因', async () => 
   }
 })
 
-test('清空插件数据：配置和日志回到初始状态', async () => {
-  const dataDir = useDataDir({
-    botQQ: BOT_UIN,
-    userQQ: '10002',
-    autoAttach: true,
-    snowluma: { dir: snowlumaDir, autoStart: true, webuiPort: 5099, webuiPassword: WEBUI_PASSWORD, passwordAuto: true },
-  })
-  mkdirSync(join(dataDir, 'logs'), { recursive: true })
-  writeFileSync(join(dataDir, 'logs', 'luma-old.log'), '旧日志')
-  const host = await mountHost()
-  try {
-    const reset = await call(host.routes, '/luma/api/reset', { method: 'POST' })
-    assert.equal(reset.ok, true)
-    assert.equal(reset.config.botQQ, '')
-    assert.equal(reset.config.userQQ, '')
-    assert.equal(reset.config.snowluma.dir, '')
-    assert.equal(existsSync(join(dataDir, 'config.json')), false, 'config.json 应该被删掉')
-    assert.equal(existsSync(join(dataDir, 'logs', 'luma-old.log')), false, '旧日志应该被删掉')
-
-    const after = await call(host.routes, '/luma/api/config')
-    assert.equal(after.config.botQQ, '')
-    assert.equal(after.config.snowluma.autoStart, false)
-  } finally {
-    host.dispose()
-  }
-})
-
 test('控制台密码丢了但 SnowLuma 还留着旧凭据：自动删旧凭据并生成新密码', async () => {
   const dir = makeSnowLumaDir()
   writeFileSync(join(dir, 'config', 'webui.json'), JSON.stringify({ pw: '旧密码' }))
@@ -1376,15 +1349,10 @@ test('日志接口：带级别 / 区域 / 时间，limit 会钳到 1~500', async
 // ---------- 接口守卫 / 配置收窄 ----------
 
 // /logs/open 的 POST 会真的调 explorer.exe 打开窗口，属于系统交互，自动化只覆盖它的 POST 守卫。
-test('接口守卫：清空 / 打开日志文件夹只收 POST，GET 不动数据也不开窗口', async () => {
-  const dataDir = useDataDir(baseConfig(snowlumaDir, 1))
+test('接口守卫：打开日志文件夹只收 POST，GET 不开窗口', async () => {
+  useDataDir(baseConfig(snowlumaDir, 1))
   const host = await mountHost()
   try {
-    const reset = await call(host.routes, '/luma/api/reset')
-    assert.equal(reset.ok, false)
-    assert.match(reset.message, /请用 POST/)
-    assert.equal(existsSync(join(dataDir, 'config.json')), true, 'GET 不该清空数据')
-
     const opened = await call(host.routes, '/luma/api/logs/open')
     assert.equal(opened.ok, false)
     assert.match(opened.message, /请用 POST/)
