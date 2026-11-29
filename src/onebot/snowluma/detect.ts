@@ -11,7 +11,8 @@ import { registerSecret } from '../../core/redact.js'
 import type { OneBotEndpoint } from '../types.js'
 
 /** SnowLuma 的下载地址：面板上给主人指路用。 */
-export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest'
+// export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest' // 已失效
+export const DOWNLOAD_PAGE = 'https://github.com/XingYunStar/snowluma/releases'
 
 /** 安装检测结果：字段恒定存在，装没装看 installed。 */
 export interface InstallInfo {

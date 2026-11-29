@@ -22,8 +22,6 @@ import {
   rememberConsent,
 } from '../utils/wizard-start'
 import { isKnownQQ } from '../utils/wizard-attach'
-// 解压后的目录长什么样：点开看大图。
-import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 
 /** 三个步骤的标题，顺序就是向导的推进顺序。 */
 const STEPS = ['启动 SnowLuma', '接入助手 QQ 号', '完成'] as const
@@ -92,8 +90,8 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
   const [processNote, setProcessNote] = React.useState('')
   /** 输入框目录的即时检查结果。 */
   const [dirCheck, setDirCheck] = React.useState<GatewayDirCheck | null>(null)
-  /** 指引图放大层是否打开。 */
-  const [guideOpen, setGuideOpen] = React.useState(false)
+  /** 指引图放大层：打开时存要放大的图片地址，关闭为 null。 */
+  const [guideOpen, setGuideOpen] = React.useState<string | null>(null)
   /** 自测消息是否发送成功：成功后把「自测」这一步标为完成。 */
   const [testOk, setTestOk] = React.useState(false)
   /** 是否点过「发送」自测：尝试过就解锁「完成」，不要求成功。 */
@@ -343,7 +341,7 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
           checking={pending === 'check'}
           onDir={props.onDir}
           onCheck={() => void doCheck()}
-          onOpenGuide={() => setGuideOpen(true)}
+          onOpenGuide={setGuideOpen}
           downloadPage={downloadPage}
           consented={consented}
           onConsent={doConsent}
@@ -540,12 +538,12 @@ export function WizardPanel(props: WizardPanelProps): React.ReactElement {
           aria-label="SnowLuma 目录示例"
           tabIndex={-1}
           autoFocus
-          onClick={() => setGuideOpen(false)}
+          onClick={() => setGuideOpen(null)}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') setGuideOpen(false)
+            if (event.key === 'Escape') setGuideOpen(null)
           }}
         >
-          <img src={guideImage} alt="SnowLuma 目录示例，根目录里能看到 index.mjs" />
+          <img src={guideOpen} alt="SnowLuma 指引图" />
         </div>
       ) : null}
     </div>

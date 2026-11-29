@@ -12,8 +12,6 @@ import { describeGatewayCheck, isGatewayInstalled } from '../utils/wizard-gatewa
 import type { GatewayDirCheck } from '../utils/wizard-gateway'
 import { getConsentStorage, readConsent, rememberConsent } from '../utils/wizard-start'
 import { isKnownQQ } from '../utils/wizard-attach'
-// 解压后的目录长什么样：点开看大图。
-import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 
 /** 修改页展示哪一块。 */
 export type EditMode = 'bot' | 'dir'
@@ -57,8 +55,8 @@ export function EditPanel(props: EditPanelProps): React.ReactElement {
   /** 输入框目录的即时检查结果。 */
   const [dirCheck, setDirCheck] = React.useState<GatewayDirCheck | null>(null)
   const [consented, setConsented] = React.useState<boolean>(() => readConsent(getConsentStorage()))
-  /** 指引图放大层是否打开。 */
-  const [guideOpen, setGuideOpen] = React.useState(false)
+  /** 指引图放大层：打开时存要放大的图片地址，关闭为 null。 */
+  const [guideOpen, setGuideOpen] = React.useState<string | null>(null)
   const { toast, showToast, dismissToast } = useToast()
   /** 进入助手号页时只自动读一次进程列表，避免每次渲染都请求。 */
   const autoLoaded = React.useRef(false)
@@ -201,7 +199,7 @@ export function EditPanel(props: EditPanelProps): React.ReactElement {
             checking={pending === 'check'}
             onDir={props.onDir}
             onCheck={() => void doCheck()}
-            onOpenGuide={() => setGuideOpen(true)}
+            onOpenGuide={setGuideOpen}
             downloadPage={downloadPage}
             consented={consented}
             onConsent={doConsent}
@@ -232,12 +230,12 @@ export function EditPanel(props: EditPanelProps): React.ReactElement {
           aria-label="SnowLuma 目录示例"
           tabIndex={-1}
           autoFocus
-          onClick={() => setGuideOpen(false)}
+          onClick={() => setGuideOpen(null)}
           onKeyDown={(event) => {
-            if (event.key === 'Escape') setGuideOpen(false)
+            if (event.key === 'Escape') setGuideOpen(null)
           }}
         >
-          <img src={guideImage} alt="SnowLuma 目录示例，根目录里能看到 index.mjs" />
+          <img src={guideOpen} alt="SnowLuma 指引图" />
         </div>
       ) : null}
     </div>

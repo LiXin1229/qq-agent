@@ -8,7 +8,8 @@ import type { GatewayCheckHint } from '../utils/wizard-gateway'
 import { TextInput } from '../ui'
 import { canInjectProcess, describeProcess, isKnownQQ } from '../utils/wizard-attach'
 import { HelpTip } from './help-tip'
-// 解压后的目录长什么样：气泡里的缩略图，点开看大图。
+// 两张指引图：下载页长什么样、解压后的目录长什么样。气泡里放缩略图，点开看大图。
+import downloadImage from '../../../imgs/下载SnowLuma发布版指引图.png'
 import guideImage from '../../../imgs/填SnowLuma路径的指引图.png'
 
 /** 「下载 / 目录 / 协议」三块的输入。 */
@@ -25,8 +26,8 @@ export interface SnowLumaDirItemsProps {
   onDir: (value: string) => void
   /** 点「检查」。 */
   onCheck: () => void
-  /** 点缩略图看大图。 */
-  onOpenGuide: () => void
+  /** 点缩略图看大图（传入要放大的图片地址）。 */
+  onOpenGuide: (src: string) => void
   /** SnowLuma 下载页地址。 */
   downloadPage: string
   /** 是否已同意协议。 */
@@ -51,10 +52,19 @@ export function SnowLumaDirItems(props: SnowLumaDirItemsProps): React.ReactEleme
       <li className={downloaded || props.installed ? 'done' : ''}>
         <b>
           下载
-          <HelpTip>
+          {/* <HelpTip>
             下载 Windows x64 版本
             <br />
             比如 SnowLuma-v2.4.1-win-x64.zip
+          </HelpTip> */}
+          <HelpTip>
+            SnowLuma 上游已停止公开分发，只能从存档仓库下载
+            <br />
+            https://github.com/XingYunStar/snowluma/releases
+            <button type="button" className="luma-guide-thumb" onClick={() => props.onOpenGuide(downloadImage)}>
+              <img src={downloadImage} alt="SnowLuma 发布页示例，Assets 里能找到 win-x64.zip" />
+            </button>
+            下载 SnowLuma-v2.4.2-win-x64.zip
           </HelpTip>
         </b>
 
@@ -75,7 +85,7 @@ export function SnowLumaDirItems(props: SnowLumaDirItemsProps): React.ReactEleme
           填写 SnowLuma 目录
           <HelpTip>
             该目录路径建议纯英文，打开该目录里能直接看到 index.mjs
-            <button type="button" className="luma-guide-thumb" onClick={props.onOpenGuide}>
+            <button type="button" className="luma-guide-thumb" onClick={() => props.onOpenGuide(guideImage)}>
               <img src={guideImage} alt="SnowLuma 目录示例，根目录里能看到 index.mjs" />
             </button>
           </HelpTip>

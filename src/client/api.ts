@@ -5,7 +5,8 @@
 export const API = '/luma/api'
 
 /** SnowLuma 下载页兜底地址（后端也会给，接口没回来时用它）。 */
-export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest'
+// export const DOWNLOAD_PAGE = 'https://github.com/SnowLuma/SnowLuma/releases/latest' // 已失效
+export const DOWNLOAD_PAGE = 'https://github.com/XingYunStar/snowluma/releases'
 
 /** 一条日志（宿主侧 LogEntry 的子集）。 */
 export interface LogEntry {
