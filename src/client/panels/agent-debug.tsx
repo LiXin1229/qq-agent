@@ -7,8 +7,16 @@
 
 import * as React from 'react'
 
-import { fetchAgentState, fetchMockChats, fetchMockFeed, resetAgentState, resetMockWorld, sendMockMessage } from '../api'
+import {
+  fetchAgentState,
+  fetchMockChats,
+  fetchMockFeed,
+  resetAgentState,
+  resetMockWorld,
+  sendMockMessage,
+} from '../api'
 import type { AgentEvent, AgentScheduler, AgentStatePayload, AgentSubscription, FeedMessage, MockChat } from '../api'
+import { useConfirm } from '../components/confirm-dialog'
 import { Alert } from '../ui'
 
 /** 每次读取的消息条数（与后端默认值一致）。 */
@@ -102,6 +110,7 @@ function eventLabel(kind: AgentEvent['kind']): string {
  * @returns 会话列表 + 当前会话的聊天窗 + 发送框。
  */
 export function AgentDebugPanel(): React.ReactElement {
+  const { confirm, dialog: confirmDialog } = useConfirm()
   /** 会话列表快照；还没回来时是 null。 */
   const [chats, setChats] = React.useState<MockChat[] | null>(null)
   /** 读会话列表失败的原因。 */
@@ -268,7 +277,12 @@ export function AgentDebugPanel(): React.ReactElement {
    * @returns 无。
    */
   const doReset = async (): Promise<void> => {
-    if (!window.confirm('清空模拟世界里的全部消息和 agent 状态？不影响配置和真实消息数据。')) return
+    const ok = await confirm({
+      title: '重置模拟？',
+      message: '清空模拟世界里的全部消息和 agent 状态？不影响配置和真实消息数据。',
+      confirmText: '重置',
+    })
+    if (!ok) return
     setResetting(true)
     const [mockResult, agentResult] = await Promise.all([resetMockWorld(), resetAgentState()])
     setResetting(false)
@@ -416,9 +430,7 @@ export function AgentDebugPanel(): React.ReactElement {
             </button>
           </span>
         </div>
-        <p className="luma-sub">
-          任务、订阅与定时由 agent 自己维护；活动日志按时间升序，最多保留最近 200 条。
-        </p>
+        <p className="luma-sub">任务、订阅与定时由 agent 自己维护；活动日志按时间升序，最多保留最近 200 条。</p>
         {agentError ? <Alert tone="warn">{agentError}</Alert> : null}
 
         <div className="luma-agent-board">
@@ -512,6 +524,7 @@ export function AgentDebugPanel(): React.ReactElement {
           )}
         </div>
       </div>
+      {confirmDialog}
     </>
   )
 }

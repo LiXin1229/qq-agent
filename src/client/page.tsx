@@ -28,6 +28,7 @@ import { WIZARD_STEP_KEY, WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
 import { ChatGlyph, NavBar } from './ui'
 import type { NavItem } from './ui'
+import { useConfirm } from './components/confirm-dialog'
 import { ToastView, useToast } from './components/toast'
 
 const devMode = process.env.LUMA_DEV_MODE === '1'
@@ -155,6 +156,7 @@ export function LumaPage(): React.ReactElement {
   /** 刚点了「清空数据」，还没等到宿主返回。 */
   const [resettingData, setResettingData] = React.useState(false)
   const { toast, showToast, dismissToast } = useToast()
+  const { confirm, dialog: confirmDialog } = useConfirm()
   const [tab, setTab] = React.useState<ModuleId>(readTab)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
@@ -255,15 +257,20 @@ export function LumaPage(): React.ReactElement {
    * 保存表单里的设置（目录 / 机器人号 / 主人号 / 自动启动）。
    * @returns 是否保存成功。
    */
-  const confirmAccountChange = (patch: Partial<ConfigDraft>): boolean => {
-    const changed = (['userQQ', 'botQQ'] as const).some((key) =>
-      savedConfig?.[key] && patch[key] !== undefined && patch[key]?.trim() !== savedConfig[key],
+  const confirmAccountChange = async (patch: Partial<ConfigDraft>): Promise<boolean> => {
+    const changed = (['userQQ', 'botQQ'] as const).some(
+      (key) => savedConfig?.[key] && patch[key] !== undefined && patch[key]?.trim() !== savedConfig[key],
     )
-    return !changed || window.confirm('更换或清空 QQ 号会取消所有未结束的任务，确定继续？')
+    if (!changed) return true
+    return confirm({
+      title: '更换 QQ 号？',
+      message: '更换或清空 QQ 号会取消所有未结束的任务，确定继续？',
+      confirmText: '继续',
+    })
   }
 
   const save = async (): Promise<boolean> => {
-    if (!confirmAccountChange(draft)) return false
+    if (!(await confirmAccountChange(draft))) return false
     setBusy(true)
     const result = await callApi<{ ok: boolean; config?: ConfigDraft; message?: string }>('/config', {
       method: 'POST',
@@ -333,7 +340,7 @@ export function LumaPage(): React.ReactElement {
    * @returns 接入结果与一句话说明。
    */
   const attachProcess = async (pid: number, uin: string): Promise<{ ok: boolean; message: string }> => {
-    if (!confirmAccountChange({ botQQ: uin })) return { ok: false, message: '已取消变更' }
+    if (!(await confirmAccountChange({ botQQ: uin }))) return { ok: false, message: '已取消变更' }
     setAttaching(true)
     const saved = await callApi<{ ok?: boolean; message?: string; config?: ConfigDraft }>('/config', {
       method: 'POST',
@@ -357,7 +364,7 @@ export function LumaPage(): React.ReactElement {
    * @returns 撤销结果与一句话说明。
    */
   const unloadProcess = async (pid?: number): Promise<{ ok: boolean; message: string }> => {
-    if (!confirmAccountChange({ botQQ: '' })) return { ok: false, message: '已取消变更' }
+    if (!(await confirmAccountChange({ botQQ: '' }))) return { ok: false, message: '已取消变更' }
     setBusy(true)
     const result = await unloadSnowLuma(pid)
     if (result.ok) {
@@ -435,13 +442,13 @@ export function LumaPage(): React.ReactElement {
    * @returns 无。
    */
   const doResetData = async (): Promise<void> => {
-    if (
-      !window.confirm(
+    const ok = await confirm({
+      title: '清空插件数据？',
+      message:
         '会清空插件保存的配置、日志和向导进度，页面重载后回到第一次打开的状态。SnowLuma 本身不会被卸载，确定继续？',
-      )
-    ) {
-      return
-    }
+      confirmText: '清空',
+    })
+    if (!ok) return
     setResettingData(true)
     const result = await resetData()
     setResettingData(false)
@@ -521,7 +528,7 @@ export function LumaPage(): React.ReactElement {
     if (value && botQQ && value === botQQ) {
       return { ok: false, message: '管理员 QQ 号不能和助手号相同' }
     }
-    if (!confirmAccountChange({ userQQ: value })) {
+    if (!(await confirmAccountChange({ userQQ: value }))) {
       setDraft((prev) => ({ ...prev, userQQ: savedConfig?.userQQ ?? '' }))
       return { ok: false, message: '已取消变更' }
     }
@@ -701,6 +708,7 @@ export function LumaPage(): React.ReactElement {
           </div>
         </div>
       </div>
+      {confirmDialog}
       <ToastView toast={toast} onDone={dismissToast} />
     </div>
   )
