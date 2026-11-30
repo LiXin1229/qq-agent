@@ -7,6 +7,7 @@
 import type { Disposable, HttpRequest, HttpResponse, WebServerService } from '../types/host-context.js'
 import { redact } from '../core/redact.js'
 import type { SessionContact } from '../onebot/chat-provider.js'
+import type { AgentSnapshot } from '../qq-agent-loop/index.js'
 import type { FeedRuntime } from '../qq-msg-store/index.js'
 import type { LumaControl } from './control.js'
 
@@ -27,6 +28,8 @@ export interface RegisterRoutesOptions {
   /** 感知层运行时（权限 / 存储 / 回补 / 清除）。 */
   runtime: FeedRuntime
   listSessionContacts(kind: 'group' | 'private'): Promise<SessionContact[]>
+  /** 真实 QQ agent 的现场快照；还没接入时返回 null。 */
+  liveAgent?: () => AgentSnapshot | null
 }
 
 /**
@@ -220,6 +223,13 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
 
   route('/message-windows', () => ({ ok: true, conversations: options.messageWindows?.() ?? {} }))
   route('/status', () => control.status())
+
+  // 真实 QQ agent 的现场（任务 / 订阅 / 定时 / 活动日志）；还没接入时给一句说明。
+  route('/agent/live', () => {
+    const snapshot = options.liveAgent?.()
+    if (!snapshot) return { ok: false, message: '真实 agent 尚未启动：QQ 未接入或总开关关闭' }
+    return { ok: true, ...snapshot }
+  })
 
   route('/agent-enabled', async req => {
     if (req.method !== 'POST') return { ok: false, message: '请使用 POST 修改总开关' }

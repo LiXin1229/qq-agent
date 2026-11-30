@@ -20,6 +20,7 @@ import {
 import type { AttachResult, ConfigDraft, SnowLumaProcess, StatusPayload } from './api'
 import { AccessPanel } from './panels/access'
 import { AgentDebugPanel } from './panels/agent-debug'
+import { AgentManagePanel } from './panels/agent-manage'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
 import { MessagesPanel } from './panels/messages'
@@ -33,7 +34,7 @@ import { ToastView, useToast } from './components/toast'
 const devMode = process.env.LUMA_DEV_MODE === '1'
 
 /** 当前选中的模块。 */
-type ModuleId = 'wizard' | 'connect' | 'chat' | 'sessions' | 'access' | 'messages' | 'agent-debug'
+type ModuleId = 'wizard' | 'connect' | 'chat' | 'sessions' | 'agent' | 'access' | 'messages' | 'agent-debug'
 
 /** 模块列表：顺序就是导航条上的顺序。 */
 const MODULES: readonly (NavItem & { id: ModuleId })[] = [
@@ -41,6 +42,7 @@ const MODULES: readonly (NavItem & { id: ModuleId })[] = [
   { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
   { id: 'sessions', label: '会话管理' },
+  { id: 'agent', label: '任务管理' },
   ...(devMode
     ? ([
         { id: 'access', label: '会话权限' },
@@ -633,6 +635,8 @@ export function LumaPage(): React.ReactElement {
               <MessagesPanel />
             ) : effectiveTab === 'agent-debug' ? (
               <AgentDebugPanel />
+            ) : effectiveTab === 'agent' ? (
+              <AgentManagePanel />
             ) : effectiveTab === 'chat' ? (
               <ChatPanel snowlumaRunning={snowlumaRunning} />
             ) : effectiveTab === 'wizard' ? (

@@ -539,6 +539,14 @@ export function fetchAgentState(): Promise<AgentStatePayload> {
 }
 
 /**
+ * 读真实 QQ 接入的 agent 现场快照（agent 管理页每 2 秒轮询）。
+ * @returns 快照与失败原因；真实 agent 还没启动时 ok=false。
+ */
+export function fetchLiveAgentState(): Promise<AgentStatePayload> {
+  return callApi<AgentStatePayload>('/agent/live')
+}
+
+/**
  * 清空 agent 的任务 / 订阅 / 日志（与「重置模拟」一起用）。
  * @returns 是否成功与失败原因。
  */
