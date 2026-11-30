@@ -28,12 +28,12 @@ QQ 助手 是 DeepSeek Harness 的插件，可以把 DSH 接进 QQ。
 在 PowerShell 中执行下面的命令，把两个占位路径换成实际值：
 
 ```powershell
-& "<DSH Desktop 安装目录>\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add https://gitee.com/isomer1229/qq-agent.git
+& "<DSH Desktop 安装目录>\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add https://github.com/LiXin1229/qq-agent
 ```
 
 比如：
 ```powershell
-& "D:\software\dsh\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add https://gitee.com/isomer1229/qq-agent.git
+& "D:\software\dsh\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add https://github.com/LiXin1229/qq-agent
 ```
 
 随后看到 DSH Desktop 侧栏出现「QQ 助手」入口即安装成功。
