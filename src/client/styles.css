@@ -1487,6 +1487,96 @@
   font: var(--dsw-font-xxs-12);
 }
 
+/* ---------- 确认对话框 ---------- */
+
+/* 遮罩：铺满视口，用 DSH 的蒙层色，浮层在中间 */
+.luma-modal-mask {
+  position: fixed;
+  inset: 0;
+  z-index: 200;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  padding: 24px;
+  background: var(--dsw-alias-bg-mask-1);
+}
+
+/* 浮层：28px 大圆角 + panel 阴影，背景用层 2 */
+.luma-modal {
+  box-sizing: border-box;
+  width: min(400px, 100%);
+  padding: 24px;
+  border-radius: var(--dsw-radius-panel);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: var(--dsw-elevation-panel);
+}
+
+.luma-modal-title {
+  margin: 0;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-m-18);
+}
+
+.luma-modal-body {
+  margin: 8px 0 0;
+  color: var(--dsw-alias-label-secondary);
+  font: var(--dsw-font-s-14);
+  overflow-wrap: anywhere;
+}
+
+.luma-modal-actions {
+  display: flex;
+  justify-content: flex-end;
+  gap: 8px;
+  margin-top: 24px;
+}
+
+/* 按钮：dsh 标准 36px / 12px 圆角；取消是 ghost，确认是唯一主按钮 */
+.luma-modal-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  box-sizing: border-box;
+  height: 36px;
+  padding: 0 14px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-s-14);
+  cursor: pointer;
+}
+
+.luma-modal-btn.primary {
+  background: var(--dsw-alias-button-primary-fill);
+  color: var(--dsw-alias-label-primary-foreground);
+}
+
+.luma-modal-btn:not(.primary):active {
+  background: var(--dsw-alias-interactive-bg-active);
+}
+
+@media (hover: hover) {
+  .luma-modal-btn:not(.primary):hover {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+
+  .luma-modal-btn.primary:hover {
+    background: var(--dsw-alias-button-primary-hover);
+  }
+}
+
+.luma-modal-btn:focus-visible {
+  outline-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-width: var(--dsw-focus-ring-width);
+}
+
+.luma-modal-btn:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
 @media (max-width: 767px) {
   .luma-agent-board {
     grid-template-columns: minmax(0, 1fr);

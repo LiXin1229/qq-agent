@@ -6,6 +6,7 @@ import * as React from 'react'
 
 import type { ConfigDraft, SnowLumaProcess, StatusPayload } from '../api'
 import { Alert, NumberInput, TextInput } from '../ui'
+import { useConfirm } from '../components/confirm-dialog'
 import { HelpTip } from '../components/help-tip'
 import { LogList } from '../components/log-list'
 import { PasswordActions } from '../components/password-actions'
@@ -87,6 +88,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
   /** 密码版本：重置后 +1，让正在显示的密码重新读取。 */
   const [passwordVersion, setPasswordVersion] = React.useState(0)
   const { toast, showToast, dismissToast } = useToast()
+  const { confirm, dialog: confirmDialog } = useConfirm()
   /** 最近一次接入成功，且 SnowLuma 还在运行（停掉后旧结论不能算数）。 */
   const attached = props.snowlumaRunning && status?.snowluma.attach.ok === true
 
@@ -160,7 +162,12 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
    */
   const doResetPassword = async (): Promise<void> => {
     // 重置会无条件重启 SnowLuma，先让用户确认一次
-    if (!window.confirm('重置会重启 SnowLuma，助理号需要重新接入，确定继续？')) return
+    const ok = await confirm({
+      title: '重置控制台密码？',
+      message: '重置会重启 SnowLuma，助理号需要重新接入，确定继续？',
+      confirmText: '重置',
+    })
+    if (!ok) return
     setResetting(true)
     const result = await props.onResetPassword()
     setResetting(false)
@@ -360,6 +367,7 @@ export function ConnectPanel(props: ConnectPanelProps): React.ReactElement {
         <LogList logs={logs} />
       </div>
 
+      {confirmDialog}
       <ToastView toast={toast} onDone={dismissToast} />
     </>
   )
