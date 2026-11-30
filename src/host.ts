@@ -95,7 +95,8 @@ export function apply(ctx: HostContext): void {
     runtime,
     account: () => control.config().config,
     endpoint: () => control.endpoint(),
-    active: () => active && control.config().config.agentEnabled,
+    active: () => active,
+    agentEnabled: () => control.config().config.agentEnabled,
   })
 
   /** 真实和模拟 Agent 复用模型接入，各自管理状态和生命周期。 */
@@ -124,6 +125,7 @@ export function apply(ctx: HostContext): void {
       prefix: PREFIX,
       control,
       runtime,
+      listSessionContacts: liveChat.listSessionContacts,
       messageWindows: () => liveWindows.snapshot(liveChat.provider.listContacts().map(chat => chat.chatId),
         `private:${liveChat.provider.ownerUin}`),
     })

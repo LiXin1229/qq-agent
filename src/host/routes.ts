@@ -6,6 +6,7 @@
 
 import type { Disposable, HttpRequest, HttpResponse, WebServerService } from '../types/host-context.js'
 import { redact } from '../core/redact.js'
+import type { SessionContact } from '../onebot/chat-provider.js'
 import type { FeedRuntime } from '../qq-msg-store/index.js'
 import type { LumaControl } from './control.js'
 
@@ -25,6 +26,7 @@ export interface RegisterRoutesOptions {
   control: LumaControl
   /** 感知层运行时（权限 / 存储 / 回补 / 清除）。 */
   runtime: FeedRuntime
+  listSessionContacts(kind: 'group' | 'private'): Promise<SessionContact[]>
 }
 
 /**
@@ -274,6 +276,8 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   // ---------- 感知层：会话权限 / 回补进度 / 缺口 / 按会话清除 ----------
 
   route('/access', () => ({ ok: true, owner: runtime.access.ownerChatId(), chats: runtime.access.list() }))
+  route('/sessions/groups', async () => ({ ok: true, contacts: await options.listSessionContacts('group') }))
+  route('/sessions/friends', async () => ({ ok: true, contacts: await options.listSessionContacts('private') }))
 
   route('/backfill', () => ({ ok: true, ...runtime.backfillState() }))
 

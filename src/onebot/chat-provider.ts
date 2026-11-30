@@ -12,9 +12,17 @@ interface LiveChatOptions {
   account: () => { botQQ: string; userQQ: string }
   endpoint: () => OneBotEndpoint
   active: () => boolean
+  agentEnabled?: () => boolean
+}
+
+export interface SessionContact {
+  chatId: string
+  name: string
+  nickname?: string
 }
 
 const ACTION_TIMEOUT_MS = 5000
+const SESSION_LIST_TIMEOUT_MS = 15000
 const IMAGE_TIMEOUT_MS = 8000
 const FILE_TIMEOUT_MS = 120000
 
@@ -36,21 +44,22 @@ async function action(endpoint: OneBotEndpoint, name: string, payload: Record<st
 }
 
 /** 连接 Agent 和已授权的真实 QQ 会话，实时事件由消息存储入口分发。 */
-export function createLiveChatProvider({ runtime, account, endpoint, active }: LiveChatOptions) {
+export function createLiveChatProvider({ runtime, account, endpoint, active, agentEnabled = () => true }: LiveChatOptions) {
   const { access, feed } = runtime
   const listeners = new Set<Parameters<ChatProvider['onMessage']>[0]>()
 
   /** 核对 HTTP 动作连接的登录号，并提供一个检查连接配置是否仍有效的函数。 */
-  async function verifyEndpoint(signal?: AbortSignal) {
+  const agentActive = () => active() && agentEnabled()
+  async function verifyEndpoint(signal?: AbortSignal, available = agentActive) {
     const currentAccount = account()
     const target = endpoint()
     /** 在异步校验后重新确认账号和网关配置，防止旧请求使用已更换的连接。 */
     const isCurrent = (): boolean => {
-      if (!active() || account() !== currentAccount) return false
+      if (!available() || account() !== currentAccount) return false
       const current = endpoint()
       return current.httpUrl === target.httpUrl && current.httpToken === target.httpToken
     }
-    if (!active() || !target.httpUrl || !currentAccount.botQQ || !currentAccount.userQQ) {
+    if (!available() || !target.httpUrl || !currentAccount.botQQ || !currentAccount.userQQ) {
       throw new Error('QQ 网关或账号尚未配置')
     }
     const login = await action(target, 'get_login_info', {}, signal) as { user_id?: unknown } | null | undefined
@@ -260,6 +269,22 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
 
   return {
     provider,
+    async listSessionContacts(kind: 'group' | 'private'): Promise<SessionContact[]> {
+      const { target, isCurrent } = await verifyEndpoint(undefined, active)
+      const group = kind === 'group'
+      const data = await action(target, group ? 'get_group_list' : 'get_friend_list', {}, undefined, SESSION_LIST_TIMEOUT_MS)
+      if (!isCurrent()) throw new Error('QQ 连接配置已变更')
+      if (!Array.isArray(data)) throw new Error(group ? 'QQ 网关返回的群列表无效' : 'QQ 网关返回的好友列表无效')
+      return data.flatMap((entry): SessionContact[] => {
+        const id = String((group ? entry?.group_id : entry?.user_id) ?? '')
+        const chatId = `${kind}:${id}`
+        if (targetId(chatId, kind) === null || (!group && id === provider.selfUin)) return []
+        const nickname = typeof entry.nickname === 'string' ? entry.nickname.trim() : ''
+        const label = group ? entry.group_name : entry.remark
+        const name = (typeof label === 'string' ? label.trim() : '') || nickname || id
+        return [{ chatId, name, ...(nickname && nickname !== name ? { nickname } : {}) }]
+      })
+    },
     async historyPage(chatId: string, _seq: number | undefined, count: number, messageId?: number) {
       if (!access.canRead(chatId)) return []
       const { target, isCurrent } = await verifyEndpoint()

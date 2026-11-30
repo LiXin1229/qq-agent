@@ -298,6 +298,22 @@ export function fetchAccess(): Promise<AccessPayload> {
   return callApi<AccessPayload>('/access')
 }
 
+export interface SessionContact {
+  chatId: string
+  name: string
+  nickname?: string
+}
+
+export interface SessionContactsPayload {
+  ok: boolean
+  contacts?: SessionContact[]
+  message?: string
+}
+
+export function fetchSessionContacts(kind: 'group' | 'private'): Promise<SessionContactsPayload> {
+  return callApi<SessionContactsPayload>(kind === 'group' ? '/sessions/groups' : '/sessions/friends')
+}
+
 /**
  * 改某个会话的读 / 写开关；打开读权限会顺带启动历史回补。
  * @param chatId 会话 id（group:123 / private:789）。

@@ -23,6 +23,7 @@ import { AgentDebugPanel } from './panels/agent-debug'
 import { ChatPanel } from './panels/chat'
 import { ConnectPanel } from './panels/connect'
 import { MessagesPanel } from './panels/messages'
+import { SessionsPanel } from './panels/sessions'
 import { WIZARD_STEP_KEY, WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
 import { ChatGlyph, NavBar } from './ui'
@@ -31,18 +32,23 @@ import { ToastView, useToast } from './components/toast'
 
 const devMode = process.env.LUMA_DEV_MODE === '1'
 
+/** 当前选中的模块。 */
+type ModuleId = 'wizard' | 'connect' | 'chat' | 'sessions' | 'access' | 'messages' | 'agent-debug'
+
 /** 模块列表：顺序就是导航条上的顺序。 */
-const MODULES: readonly NavItem[] = [
+const MODULES: readonly (NavItem & { id: ModuleId })[] = [
   { id: 'wizard', label: '向导' },
   { id: 'connect', label: '控制台' },
   { id: 'chat', label: '聊天' },
-  { id: 'access', label: '会话权限' },
-  { id: 'messages', label: '消息调试' },
-  ...(devMode ? [{ id: 'agent-debug', label: 'agent 调试' }] : []),
+  { id: 'sessions', label: '会话管理' },
+  ...(devMode
+    ? ([
+        { id: 'access', label: '会话权限' },
+        { id: 'messages', label: '消息调试' },
+        { id: 'agent-debug', label: 'agent 调试' },
+      ] as const)
+    : []),
 ]
-
-/** 当前选中的模块。 */
-type ModuleId = 'wizard' | 'connect' | 'chat' | 'access' | 'messages' | 'agent-debug'
 
 /** 向导真正点过「完成」后写这个标记；导航栏只在它有值后显示。 */
 const ONBOARDED_KEY = 'luma.onboarded'
@@ -117,16 +123,7 @@ function toneDot(tone: Badge['tone']): string {
 function readTab(): ModuleId {
   try {
     const saved = localStorage.getItem('luma.tab')
-    if (
-      saved === 'wizard' ||
-      saved === 'connect' ||
-      saved === 'chat' ||
-      saved === 'access' ||
-      saved === 'messages' ||
-      (devMode && saved === 'agent-debug')
-    ) {
-      return saved
-    }
+    return MODULES.find((item) => item.id === saved)?.id ?? 'wizard'
   } catch {
     // 隐私模式下读不到 localStorage，按默认模块走
   }
@@ -256,8 +253,8 @@ export function LumaPage(): React.ReactElement {
    * @returns 是否保存成功。
    */
   const confirmAccountChange = (patch: Partial<ConfigDraft>): boolean => {
-    const changed = (['userQQ', 'botQQ'] as const).some((key) =>
-      savedConfig?.[key] && patch[key] !== undefined && patch[key]?.trim() !== savedConfig[key],
+    const changed = (['userQQ', 'botQQ'] as const).some(
+      (key) => savedConfig?.[key] && patch[key] !== undefined && patch[key]?.trim() !== savedConfig[key],
     )
     return !changed || window.confirm('更换或清空 QQ 号会取消所有未结束的任务，确定继续？')
   }
@@ -267,7 +264,8 @@ export function LumaPage(): React.ReactElement {
     setSwitching(true)
     try {
       const result = await callApi<StatusPayload & { message?: string }>('/agent-enabled', {
-        method: 'POST', body: JSON.stringify({ enabled: !status.agentEnabled }),
+        method: 'POST',
+        body: JSON.stringify({ enabled: !status.agentEnabled }),
       })
       if (result.ok) {
         statusRevision.current++
@@ -534,8 +532,7 @@ export function LumaPage(): React.ReactElement {
    * @returns 无。
    */
   const selectTab = (id: string): void => {
-    const next: ModuleId =
-      id === 'wizard' || id === 'chat' || id === 'access' || id === 'messages' || id === 'agent-debug' ? id : 'connect'
+    const next = MODULES.find((item) => item.id === id)?.id ?? 'connect'
     setTab(next)
     try {
       localStorage.setItem('luma.tab', next)
@@ -559,7 +556,7 @@ export function LumaPage(): React.ReactElement {
    */
   const onboarded = completed && !!savedConfig && savedConfig.botQQ.trim() !== '' && savedConfig.userQQ.trim() !== ''
   /** 没走完向导前只能停在向导，其他模块不放行。 */
-  const effectiveTab: ModuleId = onboarded ? (!devMode && tab === 'agent-debug' ? 'connect' : tab) : 'wizard'
+  const effectiveTab: ModuleId = onboarded ? tab : 'wizard'
 
   const badge = badgeOf(status, dirCheck, dir)
   /** QQ 进程接入的真实状态（SnowLuma 停了就不算已接入）。 */
@@ -628,7 +625,9 @@ export function LumaPage(): React.ReactElement {
           ) : null}
 
           <div className="luma-main">
-            {effectiveTab === 'access' ? (
+            {effectiveTab === 'sessions' ? (
+              <SessionsPanel key={botQQ} showToast={showToast} />
+            ) : effectiveTab === 'access' ? (
               <AccessPanel />
             ) : effectiveTab === 'messages' ? (
               <MessagesPanel />

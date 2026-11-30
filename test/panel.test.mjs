@@ -37,6 +37,7 @@ async function loadSource(relativePath) {
 
 const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 const { registerRoutes } = await loadSource('host/routes')
+const { createLiveChatProvider } = await loadSource('onebot/chat-provider')
 
 /** 固定时刻：feed 的日分片与保留期都靠它。 */
 const NOW = 1_700_000_000_000
@@ -124,9 +125,10 @@ function spyLog() {
 /**
  * 造一个只记录注册项的假 webServer，并把路由挂上去。
  * @param {object} runtime 感知层运行时。
+ * @param {Function} [listSessionContacts] 会话列表查询。
  * @returns {{ routes: Map<string, object>, cleanup: Array<Function> }} 路由表与卸载函数。
  */
-function mount(runtime) {
+function mount(runtime, listSessionContacts) {
   const routes = new Map()
   const cleanup = []
   const webServer = {
@@ -146,9 +148,67 @@ function mount(runtime) {
     // 现有的控制面接口在这个用例里不会被调用，给个空壳即可
     control: {},
     runtime,
+    listSessionContacts,
   })
   return { routes, cleanup }
 }
+
+test('会话页读取未授权的群和好友，单个列表失败不影响另一个列表与授权', async (t) => {
+  const history = gateway(0)
+  const runtime = createFeedRuntime({ dataDir: tempDir(), ownerUin: OWNER, selfUin: BOT, fetch: history.fetch })
+  const account = { botQQ: BOT, userQQ: OWNER }
+  let login = BOT
+  let friendsAvailable = true
+  const actions = {
+    get_login_info: () => ({ user_id: Number(login) }),
+    get_group_list: () => [{ group_id: 123, group_name: '测试群' }, { group_id: 'invalid' }],
+    get_friend_list: () =>
+      friendsAvailable
+        ? [
+            { user_id: 456, nickname: '小林', remark: '同事' },
+            { user_id: BOT, nickname: '助手' },
+          ]
+        : null,
+  }
+  t.mock.method(globalThis, 'fetch', async (url) => {
+    const action = new URL(url).pathname.slice(1)
+    const data = actions[action]()
+    return Response.json(data === null ? { retcode: 100, message: '好友列表不可用' } : { retcode: 0, data })
+  })
+  const live = createLiveChatProvider({
+    runtime,
+    account: () => account,
+    endpoint: () => ({ httpUrl: 'http://gateway.invalid' }),
+    active: () => true,
+    agentEnabled: () => false,
+  })
+  const { routes, cleanup } = mount(runtime, live.listSessionContacts)
+  t.after(async () => {
+    cleanup.forEach((dispose) => dispose())
+    await runtime.close()
+  })
+
+  const groupsPath = '/luma/api/sessions/groups'
+  const friendsPath = '/luma/api/sessions/friends'
+  assert.deepEqual(await call(routes, groupsPath), { ok: true, contacts: [{ chatId: 'group:123', name: '测试群' }] })
+  assert.deepEqual(await call(routes, friendsPath), {
+    ok: true,
+    contacts: [{ chatId: 'private:456', name: '同事', nickname: '小林' }],
+  })
+  assert.deepEqual(runtime.access.list(), [])
+  assert.deepEqual(history.calls, [])
+
+  friendsAvailable = false
+  assert.deepEqual(await call(routes, friendsPath), { ok: false, message: '好友列表不可用' })
+  assert.equal((await call(routes, groupsPath)).ok, true)
+  const write = await call(routes, '/luma/api/access/group%3A123', { method: 'PUT', body: { write: true } })
+  assert.equal(write.write, true)
+  assert.equal(write.read, false)
+  assert.equal(write.backfillStarted, false)
+
+  login = OWNER
+  assert.equal((await call(routes, groupsPath)).ok, false)
+})
 
 /**
  * 按路径找路由（精确优先，其次前缀）。

@@ -395,6 +395,11 @@
   font: var(--dsw-font-xs-13);
 }
 
+/* 只有一行字段时：标签列按内容收缩，避免短标签和输入框之间空出 96px */
+.luma-field.auto {
+  grid-template-columns: auto minmax(0, 1fr);
+}
+
 .luma-input {
   box-sizing: border-box;
   width: 100%;
@@ -1048,7 +1053,8 @@
 }
 
 @media (max-width: 640px) {
-  .luma-field {
+  .luma-field,
+  .luma-field.auto {
     grid-template-columns: 1fr;
     gap: 6px;
   }
@@ -1094,6 +1100,38 @@
 
 .luma-perm-name {
   display: grid;
+  gap: 2px;
+  min-width: 0;
+}
+
+/* 会话列表：沿用 QQ 进程列表的材质（内嵌描边 + 分隔线），行内左边信息、右边读写开关 */
+.luma-session-list {
+  margin: 12px 0 0;
+  padding: 0;
+  list-style: none;
+  max-height: 480px;
+  overflow: auto;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-alias-bg-layer-2);
+  box-shadow: inset 0 0 0 var(--dsh-hairline-width, 0.5px) var(--dsw-alias-border-l2);
+}
+
+.luma-session-list li {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  padding: 8px 10px;
+  border-bottom: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l1);
+}
+
+.luma-session-list li:last-child {
+  border-bottom: none;
+}
+
+/* 左侧会话信息：名称 + 类型 / 号码两行 */
+.luma-session-main {
+  display: grid;
+  flex: 1;
   gap: 2px;
   min-width: 0;
 }
@@ -1172,6 +1210,16 @@
   .luma-perm-row {
     grid-template-columns: minmax(0, 1fr) auto;
     row-gap: 8px;
+  }
+
+  /* 窄屏下会话行折成两行：信息占满一行，开关换到下一行 */
+  .luma-session-list li {
+    flex-wrap: wrap;
+    row-gap: 8px;
+  }
+
+  .luma-session-main {
+    flex-basis: 100%;
   }
 
   .luma-gaps li {
