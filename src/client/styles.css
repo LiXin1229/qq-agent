@@ -422,6 +422,13 @@
   border-color: var(--dsw-alias-state-business-primary);
 }
 
+/* 搜索框：隐藏浏览器自带的清除按钮，避免右侧多出一个「×」。 */
+.luma-input[type='search']::-webkit-search-cancel-button,
+.luma-input[type='search']::-webkit-search-decoration {
+  -webkit-appearance: none;
+  appearance: none;
+}
+
 /* 数字输入框：比普通输入框短，避免在网格里撑满整行 */
 .luma-number-input {
   width: 220px;
@@ -1273,7 +1280,7 @@
   background: var(--dsw-specific-sidebar-nav-item-active);
 }
 
-.luma-msg-chat-id {
+.luma-msg-chat-name {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;

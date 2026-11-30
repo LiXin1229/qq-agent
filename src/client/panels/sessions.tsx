@@ -307,21 +307,27 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
           <div className="luma-card">
             <h2>会话</h2>
             <ul className="luma-msg-chats">
-              {chats.map((entry) => (
-                <li key={entry.chatId}>
-                  <button
-                    type="button"
-                    className={`luma-msg-chat${entry.chatId === selected ? ' on' : ''}`}
-                    aria-pressed={entry.chatId === selected}
-                    onClick={() => setSelected(entry.chatId)}
-                  >
-                    <span className="luma-msg-chat-id luma-mono">{entry.chatId}</span>
-                    <span className="luma-msg-chat-kind">
-                      {entry.chatId === owner ? '主人私聊' : kindLabel(entry.chatId)}
-                    </span>
-                  </button>
-                </li>
-              ))}
+              {chats.map((entry) => {
+                const isOwner = entry.chatId === owner
+                const number = entry.chatId.split(':')[1] ?? ''
+                const name = contacts.get(entry.chatId)?.name ?? entry.chatId
+                return (
+                  <li key={entry.chatId}>
+                    <button
+                      type="button"
+                      className={`luma-msg-chat${entry.chatId === selected ? ' on' : ''}`}
+                      aria-pressed={entry.chatId === selected}
+                      title={entry.chatId}
+                      onClick={() => setSelected(entry.chatId)}
+                    >
+                      <span className="luma-msg-chat-name">{name}</span>
+                      <span className="luma-msg-chat-kind">
+                        {isOwner ? '主人私聊' : `${kindLabel(entry.chatId)} · ${number}`}
+                      </span>
+                    </button>
+                  </li>
+                )
+              })}
             </ul>
           </div>
 
