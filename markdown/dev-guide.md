@@ -8,6 +8,26 @@
 
 插件以链接方式安装，DSH 直接读取这个仓库里的构建产物。
 
+## 取消链接安装（改用 GitHub 版本）
+
+先完全退出 Desktop（含托盘），再删掉 node_modules 里的链接：
+
+```powershell
+$p = "$env:USERPROFILE\.dsh\profiles\desktop\node_modules\snowluma-qq-agent"
+$item = Get-Item -LiteralPath $p -Force
+if ($item.LinkType) { $item.Delete() } else { Remove-Item -LiteralPath $p -Recurse -Force }
+```
+
+`LinkType` 有值才是链接，只删链接本身；为空说明已经是 GitHub 版的普通目录（此时没有链接可取消，直接对链接用 `Delete()` 会报「目录不是空的」）。不要对链接用 `Remove-Item -Recurse`，PowerShell 5 下会连带删除链接指向的真实仓库内容。
+
+删完再装 GitHub 版本：
+
+```powershell
+& "<Desktop 安装目录>\resources\runtime\cli\bin\dsh.cmd" plugin --profile desktop add https://github.com/LiXin1229/qq-agent
+```
+
+如果跳过删链接直接 add，会报 `EPERM ... rename 'snowluma-qq-agent_tmp_xxx'`：Windows 不能用重命名覆盖已存在的链接，此时补做上面的删除再 add 即可。
+
 ## 构建命令
 
 | 命令 | 构建方式 | 真实 QQ 网关 | 「agent 调试」 |
