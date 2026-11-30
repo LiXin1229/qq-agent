@@ -188,6 +188,7 @@ export function apply(ctx: HostContext): void {
             messageWindows: liveWindows,
             stateFile: dataDir('agent.json'),
             canRead: (chatId) => runtime.access.canRead(chatId),
+            canWrite: (chatId) => runtime.access.canWrite(chatId),
             dshSessions: createDshSessions(ctx),
           })
           liveAgent = loop

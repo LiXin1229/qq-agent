@@ -271,6 +271,28 @@ test('订阅判定按需查消息，当前订阅命中前无法重复发送旧�
   assert.doesNotMatch(scheduledPrompt, /当前会话的最近消息|可代ppt|别的消息/)
 })
 
+test('会话列表标注只读会话，避免助手误以为能发消息', async () => {
+  const [{ buildUserPrompt }, { createStore }] = await Promise.all([
+    loadModule('qq-agent-loop/prompt'), loadModule('qq-agent-loop/store'),
+  ])
+  const now = () => 1795677796000
+  const provider = {
+    ownerUin: '100', selfUin: '200',
+    listContacts: () => [
+      { kind: 'group', chatId: 'group:1', name: '通知群', uin: null, memberCount: 40, ownerIn: true },
+      { kind: 'group', chatId: 'group:2', name: '闲聊群', uin: null, memberCount: 8, ownerIn: false },
+    ],
+    readMessages: () => [],
+  }
+  const wake = { kind: 'scheduler', schedulerId: 'sch-1', jobId: null, triggerAction: '检查群消息' }
+  const build = canWrite => buildUserPrompt({ provider, store: createStore(now), wake, now: now(), canWrite })
+  const prompt = build(chatId => chatId === 'group:1')
+  assert.match(prompt, /group:1 · 群聊 · 40 人 · 主人在群 · 可发：通知群/)
+  assert.match(prompt, /group:2 · 群聊 · 8 人 · 只读（不能发消息）：闲聊群/)
+  // 不传 canWrite 时不标注，模拟世界和旧调用方保持原样
+  assert.doesNotMatch(build(undefined), /可发|只读/)
+})
+
 test('同一次唤醒里重复发送相同内容只发一次', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1795677796000

@@ -72,6 +72,8 @@ export interface AgentLoopOptions {
   recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
   /** 开始执行前确认该唤醒的消息仍可读。 */
   canRead?: (chatId: string) => boolean
+  /** 该会话现在能不能发消息；提示词用它标注只读会话。 */
+  canWrite?: (chatId: string) => boolean
   /** 只有真实 QQ 入口接入宿主 DSH 会话。 */
   dshSessions?: DshSessionPort
   /** 固定轮数覆盖，用于直接控制执行预算的调用方。 */

@@ -38,6 +38,8 @@ export interface LoopOptions {
   store: EntityStore
   files?: TaskFiles
   canRead?: (chatId: string) => boolean
+  /** 该会话现在能不能发消息；提示词用它标注只读会话。 */
+  canWrite?: (chatId: string) => boolean
   /** 取模型客户端（每次现取，宿主服务可能后注册）。 */
   llm: () => LlmClient
   /** 时钟。 */
@@ -101,7 +103,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const parameterErrors = new Set<string>()
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = [
-    { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
+    { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool), canWrite: options.canWrite }) }] },
     ...(options.resume?.messages.slice(1) ?? []),
   ]
   /** 当前归属任务：工具没指定 jobId 时用它记账。 */
