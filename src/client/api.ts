@@ -314,6 +314,10 @@ export function fetchSessionContacts(kind: 'group' | 'private'): Promise<Session
   return callApi<SessionContactsPayload>(kind === 'group' ? '/sessions/groups' : '/sessions/friends')
 }
 
+export function fetchSessionActivity(): Promise<{ ok: boolean; lastMessageAt?: Record<string, number> }> {
+  return callApi('/sessions/activity')
+}
+
 /**
  * 改某个会话的读 / 写开关；打开读权限会顺带启动历史回补。
  * @param chatId 会话 id（group:123 / private:789）。

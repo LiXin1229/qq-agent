@@ -1,9 +1,9 @@
 import * as React from 'react'
 
-import { fetchAccess, fetchMessages, fetchSessionContacts, setChatAccess } from '../api'
+import { fetchAccess, fetchMessages, fetchSessionActivity, fetchSessionContacts, setChatAccess } from '../api'
 import type { AccessPayload, FeedMessage, SessionContact, SessionContactsPayload } from '../api'
 import type { ToastApi } from '../components/toast'
-import { Alert } from '../ui'
+import { Alert, TextInput } from '../ui'
 
 const PERMISSIONS = [
   { field: 'read', label: '读' },
@@ -15,6 +15,7 @@ const LIMIT = 200
 
 /** 距离底部多少像素内算「贴在底部」：轮询到新消息时继续跟随。 */
 const STICK_PX = 32
+const ACTIVITY_REFRESH_MS = 5000
 
 /**
  * 把毫秒时间戳格式化成 MM-DD HH:mm:ss（消息时间用）。
@@ -42,6 +43,7 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
   const [access, setAccess] = React.useState<AccessPayload | null>(null)
   const [groups, setGroups] = React.useState<SessionContactsPayload | null>(null)
   const [friends, setFriends] = React.useState<SessionContactsPayload | null>(null)
+  const [lastMessageAt, setLastMessageAt] = React.useState<Record<string, number>>({})
   const [refreshVersion, setRefreshVersion] = React.useState(0)
   const [query, setQuery] = React.useState('')
   const [busy, setBusy] = React.useState(false)
@@ -74,10 +76,28 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
     }
   }, [refreshVersion])
 
+  React.useEffect(() => {
+    if (!access?.ok) return undefined
+    let current = true
+    let timer: number | undefined
+    const load = async (): Promise<void> => {
+      const result = await fetchSessionActivity()
+      if (!current) return
+      if (result.ok && result.lastMessageAt) setLastMessageAt(result.lastMessageAt)
+      timer = window.setTimeout(() => void load(), ACTIVITY_REFRESH_MS)
+    }
+    void load()
+    return () => {
+      current = false
+      window.clearTimeout(timer)
+    }
+  }, [access])
+
   const refresh = (): void => {
     setAccess(null)
     setGroups(null)
     setFriends(null)
+    setLastMessageAt({})
     setRefreshVersion((version) => version + 1)
   }
 
@@ -186,11 +206,23 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
     if (!contacts.has(chatId)) contacts.set(chatId, { chatId, name: chatId.split(':')[1] ?? chatId })
   }
   const keyword = query.trim().toLowerCase()
+  const hasPermission = (chatId: string): boolean => {
+    const permission = permissions.get(chatId)
+    return permission?.read === true || permission?.write === true
+  }
+  const activityAt = (chatId: string): number =>
+    permissions.get(chatId)?.read ? (lastMessageAt[chatId] ?? -Infinity) : -Infinity
   const matches = [...contacts.values()]
     .filter(({ chatId, name, nickname }) =>
       [chatId, name, nickname].some((text) => text?.toLowerCase().includes(keyword)),
     )
-    .sort((a, b) => Number(b.chatId === owner) - Number(a.chatId === owner) || a.name.localeCompare(b.name, 'zh-CN'))
+    .sort(
+      (a, b) =>
+        Number(b.chatId === owner) - Number(a.chatId === owner) ||
+        Number(hasPermission(b.chatId)) - Number(hasPermission(a.chatId)) ||
+        activityAt(b.chatId) - activityAt(a.chatId) ||
+        a.name.localeCompare(b.name, 'zh-CN'),
+    )
   const loading = !access || !groups || !friends
 
   return (
@@ -209,13 +241,13 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
         <div className="luma-form">
           <div className="luma-field auto">
             <span>搜索会话</span>
-            <input
+            <TextInput
               type="search"
-              className="luma-input"
-              aria-label="搜索会话"
-              placeholder="搜索群名、好友备注、昵称或号码"
+              ariaLabel="搜索会话"
+              placeholder="搜索群名、好友备注、昵称或QQ号"
               value={query}
-              onChange={(event) => setQuery(event.target.value)}
+              mono={false}
+              onChange={setQuery}
             />
           </div>
         </div>

@@ -342,6 +342,37 @@ test('面板授权：写 access.json、启动回补、进度可见、完成后�
   }
 })
 
+test('会话活跃时间包含待刷盘消息，并随权限撤销和记录清除更新', async (t) => {
+  const runtime = createFeedRuntime({ dataDir: tempDir(), ownerUin: OWNER, selfUin: BOT, now: () => NOW, fetch: gateway(0).fetch })
+  const { routes, cleanup } = mount(runtime)
+  t.after(async () => {
+    cleanup.forEach((dispose) => dispose())
+    await runtime.close()
+  })
+  const activity = () => call(routes, '/luma/api/sessions/activity')
+  const first = 'group:1'
+  const second = 'group:2'
+  runtime.access.grantRead(first)
+  runtime.access.grantRead(second)
+  runtime.ingress.onEvent(ev({ group_id: 1, time: NOW / 1000 + 1 }))
+  runtime.ingress.onEvent(ev({ group_id: 2, time: NOW / 1000 + 2 }))
+  await runtime.feed.flush()
+  assert.deepEqual((await activity()).lastMessageAt, { [first]: NOW + 1000, [second]: NOW + 2000 })
+
+  runtime.ingress.onEvent(ev({ group_id: 1, message_id: 100, time: NOW / 1000 + 3 }))
+  const updated = { [first]: NOW + 3000, [second]: NOW + 2000 }
+  assert.deepEqual((await activity()).lastMessageAt, updated)
+  await runtime.feed.flush()
+  assert.deepEqual((await activity()).lastMessageAt, updated)
+
+  await call(routes, '/luma/api/access/group%3A2', { method: 'PUT', body: { read: false } })
+  assert.equal(runtime.feed.read(second).length, 1)
+  assert.deepEqual((await activity()).lastMessageAt, { [first]: NOW + 3000 })
+
+  await call(routes, '/luma/api/feed/group%3A1', { method: 'DELETE' })
+  assert.deepEqual(await activity(), { ok: true, lastMessageAt: {} })
+})
+
 test('按会话清除：日分片无该会话行、游标缺口一并删、audit 留痕（不经前端确认也执行）', async () => {
   const dir = tempDir()
   const { fetch } = gateway(10)

@@ -137,17 +137,34 @@ export interface TextInputProps {
   readOnly?: boolean
   /** 整块可点（只读展示时点一下进入修改）；传了鼠标就变成手型。 */
   onClick?: () => void
+  /** 是否使用等宽字体：路径类适合，搜索词等普通文本不适合；默认 true。 */
+  mono?: boolean
+  /** 输入类型，默认 text；搜索框传 search 可保留浏览器自带的清除按钮。 */
+  type?: 'text' | 'search'
+  /** 读屏用的名称；外层没有 label 时补一个。 */
+  ariaLabel?: string
 }
 
 /**
- * 文本输入框：比数字输入框宽一些，等宽字体，适合路径这类长文本。
+ * 文本输入框：比数字输入框宽一些，默认等宽字体，适合路径这类长文本。
  * @param props 见 TextInputProps。
  * @returns 输入框。
  */
-export function TextInput({ value, onChange, placeholder, readOnly, onClick }: TextInputProps): React.ReactElement {
+export function TextInput({
+  value,
+  onChange,
+  placeholder,
+  readOnly,
+  onClick,
+  mono = true,
+  type = 'text',
+  ariaLabel,
+}: TextInputProps): React.ReactElement {
   return (
     <input
-      className={`luma-input luma-mono luma-text-input${onClick ? ' luma-clickable' : ''}`}
+      className={`luma-input${mono ? ' luma-mono' : ''} luma-text-input${onClick ? ' luma-clickable' : ''}`}
+      type={type}
+      aria-label={ariaLabel}
       placeholder={placeholder}
       value={value}
       readOnly={readOnly}

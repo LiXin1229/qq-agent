@@ -40,7 +40,7 @@ type ModuleId = 'wizard' | 'connect' | 'chat' | 'sessions' | 'agent' | 'access' 
 const MODULES: readonly (NavItem & { id: ModuleId })[] = [
   { id: 'wizard', label: '向导' },
   { id: 'connect', label: '控制台' },
-  { id: 'chat', label: '聊天' },
+  // { id: 'chat', label: '聊天' }, 暂时隐藏
   { id: 'sessions', label: '会话管理' },
   { id: 'agent', label: '任务管理' },
   ...(devMode

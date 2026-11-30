@@ -56,6 +56,8 @@ export interface Feed {
   appendIfAbsent(recs: FeedRecord[]): number
   /** 按会话读取：只按 chatId 过滤，输出一律按 at 升序。 */
   read(chatId: string, opts?: ReadOptions): FeedRecord[]
+  /** 返回各会话已保存记录的最新消息时间，含待刷盘记录。 */
+  latestMessageTimes(): ReadonlyMap<string, number>
   /** 撤回墓碑：把该会话该 mid 的行改成 recalled:true，原文保留；找不到返回 false。 */
   markRecalled(chatId: string, mid: string): boolean
   /** 按会话清除：重写日分片剔除该会话的行（先写临时文件再改名），返回删除条数。 */
@@ -130,6 +132,10 @@ function parseLine(line: string): FeedRecord | null {
   return null
 }
 
+function recordLatestMessageTime(times: Map<string, number>, chatId: string, at: number): void {
+  if (Number.isFinite(at) && at > (times.get(chatId) ?? -Infinity)) times.set(chatId, at)
+}
+
 /**
  * 打开 feed：确保目录存在、清理超期分片、重放最近两天重建幂等索引。
  * @param options 见 OpenFeedOptions。
@@ -150,6 +156,8 @@ export function openFeed(options: OpenFeedOptions): Feed {
   const buffer: Pending[] = []
   /** 正在写入磁盘的一批（读取时要合并，避免刚 flush 就「消失」）。 */
   const inflight: FeedRecord[] = []
+  /** 已读分片的时间摘要，追加或清除消息后重新计算对应分片。 */
+  const shardMessageTimes = new Map<string, ReadonlyMap<string, number>>()
   /** 读取时遇到的坏行（file#line 去重，重复 read 不重复计数）。 */
   const badKeys = new Set<string>()
   /** 写入途中被撤回的记录，等这批写完再补墓碑。 */
@@ -339,7 +347,9 @@ export function openFeed(options: OpenFeedOptions): Feed {
     const write = async (): Promise<void> => {
       try {
         for (const [day, lines] of byDay) {
-          await appendFile(join(feedDir, `${day}.jsonl`), lines.map((line) => `${line}\n`).join(''), 'utf8')
+          const name = `${day}.jsonl`
+          await appendFile(join(feedDir, name), lines.map((line) => `${line}\n`).join(''), 'utf8')
+            .finally(() => shardMessageTimes.delete(name))
         }
         if (pendingRecall.size > 0) {
           for (const { chatId, mid } of pendingRecall.values()) patchShard(chatId, mid)
@@ -437,6 +447,27 @@ export function openFeed(options: OpenFeedOptions): Feed {
       return opts.limit !== undefined && out.length > opts.limit ? out.slice(-opts.limit) : out
     },
 
+    latestMessageTimes(): ReadonlyMap<string, number> {
+      const times = new Map<string, number>()
+      for (const name of shardNames()) {
+        let shardTimes = shardMessageTimes.get(name)
+        if (shardTimes === undefined) {
+          const lines = readShard(name)
+          const latest = new Map<string, number>()
+          for (const line of lines) {
+            const rec = parseLine(line)
+            if (rec) recordLatestMessageTime(latest, rec.chatId, rec.at)
+          }
+          shardTimes = latest
+          if (lines.length > 0) shardMessageTimes.set(name, shardTimes)
+        }
+        for (const [chatId, at] of shardTimes) recordLatestMessageTime(times, chatId, at)
+      }
+      for (const { chatId, at } of inflight) recordLatestMessageTime(times, chatId, at)
+      for (const { rec } of buffer) recordLatestMessageTime(times, rec.chatId, rec.at)
+      return times
+    },
+
     markRecalled(chatId: string, mid: string): boolean {
       for (const rec of buffer) {
         if (rec.rec.chatId === chatId && rec.rec.mid === mid) {
@@ -508,6 +539,7 @@ export function openFeed(options: OpenFeedOptions): Feed {
           const tmp = `${path}.tmp-${process.pid}-rm`
           writeFileSync(tmp, kept.map((line) => `${line}\n`).join(''), 'utf8')
           renameSync(tmp, path)
+          shardMessageTimes.delete(name)
         } catch (err) {
           log?.warn(`feed 清除 ${chatId} 失败：${name} ${err instanceof Error ? err.message : String(err)}`)
         }

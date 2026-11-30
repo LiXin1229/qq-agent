@@ -288,6 +288,10 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   route('/access', () => ({ ok: true, owner: runtime.access.ownerChatId(), chats: runtime.access.list() }))
   route('/sessions/groups', async () => ({ ok: true, contacts: await options.listSessionContacts('group') }))
   route('/sessions/friends', async () => ({ ok: true, contacts: await options.listSessionContacts('private') }))
+  route('/sessions/activity', () => ({
+    ok: true,
+    lastMessageAt: Object.fromEntries([...runtime.feed.latestMessageTimes()].filter(([chatId]) => runtime.access.canRead(chatId))),
+  }))
 
   route('/backfill', () => ({ ok: true, ...runtime.backfillState() }))
 
