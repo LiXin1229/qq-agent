@@ -52,6 +52,8 @@ const MAX_EVENTS = 200
 
 /** agent 运行时创建参数。 */
 export interface AgentLoopOptions {
+  enabled?: boolean
+  stillAvailable?: (rec: FeedRecord) => boolean
   /** QQ 抽象（mock 或真实网关）。 */
   provider: ChatProvider
   /** 取模型客户端；每次唤醒现取，宿主服务可能后注册。 */
@@ -79,6 +81,7 @@ export interface AgentLoopOptions {
 
 /** agent 运行时。 */
 export interface AgentLoop {
+  setEnabled(enabled: boolean): void
   /** 处理一条刚落库的消息（由 mock / 网关回调）。 */
   handle(rec: FeedRecord): void
   /** 当前现场快照（面板轮询用）。 */
@@ -100,12 +103,15 @@ export interface AgentLoop {
  */
 export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   const now = options.now ?? Date.now
-  const { lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, archive, archiveDue, archiveJobs, restored } =
+  let enabled = options.enabled ?? true
+  let lifecycle = new AbortController()
+  const { arriving, lastOnlineAt, hasSeen, recoveryState, store, pending, save, accept, archive, archiveDue, archiveJobs, restored } =
     openAgentState(options.stateFile, now)
   const files = options.stateFile ? createTaskFiles(options.stateFile, save, now) : undefined
   const windows = options.messageWindows ?? (options.windowFile ? createMessageWindows(options.windowFile, now) : undefined)
   const buffers = new Map<string, { entry: PendingWake; timer: ReturnType<typeof setTimeout> }>()
   const ownerChatId = () => `private:${options.provider.ownerUin}`
+  const incoming = new WeakSet<FeedRecord>()
   function startWindow(chatId: string, entry: PendingWake, delay: number, fromIncomingMessage = false) {
     const timer = setTimeout(() => {
       buffers.delete(chatId)
@@ -139,12 +145,16 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     options.log?.(`[${kind}] ${text}`)
   }
 
-  const dsh = options.dshSessions && createDshJobs({
-    port: options.dshSessions, provider: options.provider, store, now, save, error: text => log('error', text),
+  // 已送达主人的 DSH 追问跨暂停保留原答复句柄。
+  const foreground: NonNullable<Parameters<typeof createDshJobs>[0]['foreground']> = new Map()
+  const connectDsh = () => options.dshSessions && createDshJobs({
+    foreground, port: options.dshSessions, provider: options.provider, store, now, save, error: text => log('error', text),
     files, archivedJob: archive.job,
     isWaiting: jobId => pending.some(entry => !entry.started && entry.dshCall?.jobId === jobId),
     complete: completeDsh,
   })
+
+  let dsh = enabled ? connectDsh() : undefined
 
   /** DSH 的状态、工具结果和可恢复的唤醒由同一次 save 提交。 */
   function completeDsh(jobId: string, sessionId: string | undefined, result: DshResult): (() => void) | undefined {
@@ -185,8 +195,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       if (gen !== generation) return
       const dshCall = entry.dshCall
       if (dshCall && !dshCall.returns) return
-      entry.started = !entry.offline && !dshCall
-      save()
+      // 在产生副作用前才标记 started，等待模型时可安全恢复。
       let completed = false
       let replyPending = true
       let processingWake = wake
@@ -267,6 +276,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
           ? [processingWake, ...(processingWake.followups ?? [])].map(item => item.rec).filter(rec =>
             !rec.recalled && rec.src === 'live' && rec.uid === options.provider.ownerUin && rec.chatId === ownerChatId())
           : []
+        const currentDsh = dsh
         completed = await runWake(
           {
             provider: options.provider,
@@ -282,9 +292,10 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             now,
             maxRounds: options.maxRounds,
             ownerRoundBudget: options.ownerRoundBudget?.(),
+            signal: lifecycle.signal,
             checkpoint: save,
-            dshTool: dsh && dshMessages.length ? (args, jobId, suspend, requirements) =>
-              dsh.execute(args, jobId, dshMessages, () => gen === generation, suspend, requirements) : undefined,
+            dshTool: currentDsh && dshMessages.length ? (args, jobId, suspend, requirements) =>
+              currentDsh.execute(args, jobId, dshMessages, () => gen === generation, suspend, requirements) : undefined,
             suspendDsh(messages, call, parameterRetryUsed) {
               entry.wake = processingWake
               entry.resume = { messages, jobId: call.jobId, parameterRetryUsed }
@@ -292,17 +303,17 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               entry.started = false
             },
             resume,
-            beforeEffects: entry.offline || dshCall ? () => {
+            beforeEffects: () => {
               if (!entry.started) {
                 entry.started = true
                 save()
               }
-            } : undefined,
-            afterTools: entry.offline ? resume => {
+            },
+            afterTools: resume => {
               entry.resume = resume
               entry.started = false
               save()
-            } : undefined,
+            },
             chooseRange: ownerReply ? args => {
               if (recoveryState.offline !== request || request.since !== null) return { ok: false, error: '请求已处理' }
               const since = resolveRange(args, offlineStart(request), request.until, latestOwnerRecord.at)
@@ -414,6 +425,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   }
 
   function handle(rec: FeedRecord): void {
+    const fromIncoming = incoming.has(rec)
     if (!accept(rec)) return
     const entries: PendingWake[] = []
     routing = entries
@@ -436,13 +448,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       const delay = OWNER_QUIET_SECONDS * 1000
       entry.readyAt = now() + delay
       save()
-      startWindow(rec.chatId, entry, Math.max(0, entry.readyAt - now()), true)
+      startWindow(rec.chatId, entry, Math.max(0, entry.readyAt - now()), fromIncoming)
       return
     }
     const items = entries.map(entry => entry.wake).filter(wake => wake.kind === 'judge' || wake.kind === 'subscription')
     if (!windows || !items.length || rec.src === 'backfill') {
       save()
-      for (const entry of entries) enqueue(entry, true)
+      for (const entry of entries) enqueue(entry, fromIncoming)
       return
     }
     // Replace this record's routed wakes with one durable batch before checkpointing seen IDs.
@@ -468,7 +480,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
   let closed = false
   let recovering = restored
-  const arriving: FeedRecord[] = []
+
   let offlineWork: Promise<void> = Promise.resolve()
   let runningOffline: typeof recoveryState.offline
   function offlineStart(request: NonNullable<typeof recoveryState.offline>) {
@@ -479,7 +491,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const fetch = options.offlinePage
     if (!request || !fetch || closed || request === runningOffline) return
     runningOffline = request
-    const current = () => !closed && recoveryState.offline === request
+    const gen = generation
+    const current = () => !closed && gen === generation && recoveryState.offline === request
     const readable = (chatId: string) => options.canRead?.(chatId) ?? true
     const history = { fetch, current, save, stateFile: options.stateFile, readable }
     const runRequest = async () => {
@@ -564,7 +577,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
         .flatMap(sub => sub.scope.map(scope => scope.chatId)).filter(id => options.canRead?.(id) ?? true)
       if (!chats.length) return
       recoveryState.offline = newOfflineRequest(restartedAt, [...new Set(chats)])
-      recoveryState.offline.from = Math.min(lastOnlineAt, restartedAt)
+      recoveryState.offline.from = Math.min(recoveryState.pausedAt ?? lastOnlineAt, restartedAt)
       save()
     }
     // Older pending prompts have no recorded disconnect time.
@@ -579,44 +592,89 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       log('error', `历史任务归档失败：${error instanceof Error ? error.message : String(error)}`)
     }
   }
-  const restartedAt = now()
-  maintainArchive()
-  const recoveryGeneration = generation
-  const recovery = restored ? recoverAgent({
-    pending, arriving, store, restartedAt, handle, log, save, notifyOwner,
-    enqueue(entry) {
-      if (windows && entry.wake.kind === 'master' && entry.readyAt !== undefined && entry.readyAt > now()) {
-        startWindow(entry.wake.rec.chatId, entry, entry.readyAt - now())
-      } else enqueue(entry)
-    },
-    idle: queue.idle,
-    alive: () => !closed && generation === recoveryGeneration,
-    historySinceShutdown: options.recoveryMessages,
-    resume() {
-      recovering = false
-      resumeOffline()
+  let restartedAt = now()
+  let recovery = Promise.resolve()
+  function startProcessing(recover: boolean): Promise<void> {
+    restartedAt = now()
+    maintainArchive()
+    recovering = recover
+    if (!recover) {
       schedulerRunner.start()
-      dsh?.restore()
-    },
-  }).catch((error) => {
-    log('error', `恢复未完成，定时保持暂停：${String(error)}`)
-  }) : Promise.resolve(schedulerRunner.start())
+      return Promise.resolve()
+    }
+    const gen = generation
+    return recoverAgent({
+      pending, arriving, store, restartedAt, log, save, notifyOwner,
+      handle(rec) {
+        if (options.canRead?.(rec.chatId) !== false && options.stillAvailable?.(rec) !== false) handle(rec)
+      },
+      enqueue(entry) {
+        const fromIncoming = entry.wake.kind === 'master' && incoming.has(entry.wake.rec)
+        if (windows && entry.wake.kind === 'master' && entry.readyAt !== undefined && entry.readyAt > now()) {
+          startWindow(entry.wake.rec.chatId, entry, entry.readyAt - now(), fromIncoming)
+        } else enqueue(entry, fromIncoming)
+      },
+      idle: queue.idle,
+      alive: () => !closed && generation === gen,
+      historySinceShutdown: options.recoveryMessages,
+      resume() {
+        recovering = false
+        resumeOffline()
+        if (recoveryState.pausedAt !== undefined) {
+          delete recoveryState.pausedAt
+          save()
+        }
+        schedulerRunner.start()
+        dsh?.restore()
+      },
+    }).catch(error => log('error', `恢复未完成，定时保持暂停：${String(error)}`))
+  }
+  if (enabled) recovery = startProcessing(restored)
+  else recoveryState.pausedAt ??= lastOnlineAt
   const archiveTimer = archive.available ? setInterval(() => {
-    if (!recovering && queue.size() === 0) maintainArchive()
+    if (enabled && !recovering && queue.size() === 0) maintainArchive()
   }, 60_000) : undefined
   archiveTimer?.unref()
 
   return {
     handle(rec) {
       if (closed) return
-      if (recovering) arriving.push(rec)
-      else handle(rec)
+      incoming.add(rec)
+      if (!enabled || recovering) {
+        arriving.push(rec)
+        save()
+      } else handle(rec)
+    },
+    setEnabled(next) {
+      if (closed || enabled === next) return
+      enabled = next
+      generation += 1
+      if (!enabled) {
+        recoveryState.pausedAt ??= now()
+        lifecycle.abort()
+        clearWindows()
+        schedulerRunner.stop()
+        dsh?.close(true)
+        save()
+        return
+      }
+      lifecycle = new AbortController()
+      dsh = connectDsh()
+      recovering = true
+      const gen = generation
+      // 等上一代回补退出，避免同时修改同一份离线进度。
+      recovery = offlineWork.then(() => {
+        if (!closed && gen === generation) {
+          return startProcessing(true)
+        }
+      })
     },
     close() {
       if (closed) return
       clearWindows()
       save()
       closed = true
+      lifecycle.abort()
       clearInterval(archiveTimer)
       generation += 1
       dsh?.close()
@@ -651,7 +709,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       }
       save()
       clearOfflineFiles(options.stateFile, discardedRequest)
-      schedulerRunner.start()
+      if (enabled) schedulerRunner.start()
       log('stop', 'QQ 账号已变更，旧任务已取消')
     },
 
@@ -671,12 +729,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       save()
       clearOfflineFiles(options.stateFile, discardedRequest)
       events = []
-      schedulerRunner.start()
+      if (enabled) schedulerRunner.start()
       log('stop', '已重置 agent 状态（任务 / 订阅 / 定时 / 日志）')
     },
 
     tickSchedulers() {
-      if (!recovering && !closed) {
+      if (enabled && !recovering && !closed) {
         if (queue.size() === 0) maintainArchive()
         schedulerRunner.tick()
       }

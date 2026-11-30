@@ -55,7 +55,7 @@ export function apply(ctx: HostContext): void {
   const control = createControl(logger, () => {
     accountChanged = true
     liveAgent?.cancelForAccountChange()
-  })
+  }, enabled => liveAgent?.setEnabled(enabled))
   let dispatchLive: ((rec: FeedRecord) => void) | undefined
   let active = true
   const storeLog = logger.child('store')
@@ -95,7 +95,7 @@ export function apply(ctx: HostContext): void {
     runtime,
     account: () => control.config().config,
     endpoint: () => control.endpoint(),
-    active: () => active,
+    active: () => active && control.config().config.agentEnabled,
   })
 
   /** 真实和模拟 Agent 复用模型接入，各自管理状态和生命周期。 */
@@ -175,6 +175,9 @@ export function apply(ctx: HostContext): void {
         if (!liveAgent) {
           const loop = startAgent({
             provider: liveChat.provider,
+            enabled: control.config().config.agentEnabled,
+            stillAvailable: rec => runtime.feed.read(rec.chatId, { fromAt: rec.at, toAt: rec.at })
+              .some(current => current.mid === rec.mid && current.uid === rec.uid && !current.recalled),
             offlinePage: liveChat.historyPage,
             waitForOfflineFeed: () => runtime.idle(),
             readOfflineFeed: chatId => liveChat.provider.readMessages(chatId, Infinity),

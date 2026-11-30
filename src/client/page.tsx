@@ -151,7 +151,9 @@ export function LumaPage(): React.ReactElement {
   const [awaitingSnowLuma, setAwaitingSnowLuma] = React.useState(false)
   /** 刚点了「接入机器人号」，还没等到结果。 */
   const [attaching, setAttaching] = React.useState(false)
-  const { toast, dismissToast } = useToast()
+  const statusRevision = React.useRef(0)
+  const [switching, setSwitching] = React.useState(false)
+  const { toast, showToast, dismissToast } = useToast()
   const [tab, setTab] = React.useState<ModuleId>(readTab)
   /** QQ 头像拉不到时的兜底：显示占位图标。 */
   const [avatarBroken, setAvatarBroken] = React.useState(false)
@@ -185,8 +187,9 @@ export function LumaPage(): React.ReactElement {
    * @returns 无。
    */
   const refresh = React.useCallback(async (): Promise<void> => {
+    const revision = ++statusRevision.current
     const next = await callApi<StatusPayload>('/status')
-    if (next.ok) setStatus(next)
+    if (next.ok && revision === statusRevision.current) setStatus(next)
   }, [])
 
   /**
@@ -257,6 +260,24 @@ export function LumaPage(): React.ReactElement {
       savedConfig?.[key] && patch[key] !== undefined && patch[key]?.trim() !== savedConfig[key],
     )
     return !changed || window.confirm('更换或清空 QQ 号会取消所有未结束的任务，确定继续？')
+  }
+
+  const toggleAgent = async (): Promise<void> => {
+    if (!status || switching) return
+    setSwitching(true)
+    try {
+      const result = await callApi<StatusPayload & { message?: string }>('/agent-enabled', {
+        method: 'POST', body: JSON.stringify({ enabled: !status.agentEnabled }),
+      })
+      if (result.ok) {
+        statusRevision.current++
+        setStatus(result)
+      } else showToast(result.message ?? '总开关保存失败', true)
+    } catch {
+      showToast('无法连接宿主，总开关状态请以刷新结果为准', true)
+    } finally {
+      setSwitching(false)
+    }
   }
 
   const save = async (): Promise<boolean> => {
@@ -589,9 +610,11 @@ export function LumaPage(): React.ReactElement {
               type="button"
               className="luma-switch"
               role="switch"
-              aria-checked="true"
-              disabled
-              title="总开关暂未接入"
+              aria-label="真实 QQ 助手总开关"
+              aria-checked={status?.agentEnabled === true}
+              disabled={switching || typeof status?.agentEnabled !== 'boolean'}
+              onClick={() => void toggleAgent()}
+              title="暂停或恢复 Agent 处理和自测发送，QQ 消息继续记录"
             />
           </div>
         </div>

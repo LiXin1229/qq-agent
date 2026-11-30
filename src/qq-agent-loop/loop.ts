@@ -44,6 +44,7 @@ export interface LoopOptions {
   now: () => number
   /** 这次唤醒是否还有效（面板重置后旧任务会作废）。 */
   checkpoint?: () => void
+  signal?: AbortSignal
   alive: () => boolean
   /** 记录活动日志。 */
   log(kind: AgentEventKind, text: string): void
@@ -116,6 +117,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const imagesUsed = new Map<string, ImageReference>()
 
   async function chat(llm: LlmClient, instructions: string, tools: ToolSchema[], signal?: AbortSignal) {
+    signal = signal && options.signal ? AbortSignal.any([signal, options.signal]) : signal ?? options.signal
     const sources = incomingImages ? [incomingImages, ...queriedImages.values()] : [...queriedImages.values()]
     const currentBlocks = () => sources.flatMap(source => source.current() ? source.blocks : [])
     const blocks = currentBlocks()
@@ -377,13 +379,13 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         return true
       }
 
+      if (!options.alive()) return false
       progress?.record(call, returns)
       if (owner && call.name !== dshTool.name) {
         jobId = owner
         linkImages(jobId)
         store.addToolResult(owner, { name: call.name, params: call.args, returns, at: now() })
       }
-      if (!options.alive()) return false
       options.checkpoint?.()
       const failed = returns.ok === false
       const failureDetail = failed && typeof returns.error === 'string'

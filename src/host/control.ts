@@ -21,6 +21,7 @@ import type { SnowLumaProcess } from '../onebot/snowluma/webui.js'
 
 /** 面板 /status 返回的完整快照（前端 src/client/api.ts 的 StatusPayload 与此对应）。 */
 export interface PanelStatus {
+  agentEnabled: boolean
   ok: true
   botQQ: string
   /** 机器人号的昵称（从进程列表里认到的；还没认到就是空串）。 */
@@ -70,6 +71,7 @@ export interface LumaControl {
   /** 插件卸载时调用：停掉自己启动的 SnowLuma。 */
   stop(): void
   /** 拼一份面板要的完整状态。 */
+  setAgentEnabled(enabled: boolean): PanelStatus
   status(): PanelStatus
   /** 读当前配置（面板 GET /config）。 */
   config(): { ok: true; config: LumaConfig; configFile: string }
@@ -178,10 +180,15 @@ function describeConfigChanges(before: LumaConfig, after: LumaConfig): string {
  * @param logger 插件日志器（内部按区域取 core / snowluma 两个出口）。
  * @returns 控制面实例，状态全部封装在闭包里。
  */
-export function createControl(logger: Logger, onAccountChange?: () => void): LumaControl {
+export function createControl(
+  logger: Logger,
+  onAccountChange?: () => void,
+  onAgentEnabled?: (enabled: boolean) => void,
+): LumaControl {
   const log = logger.child('core')
 
   let cfg: LumaConfig = loadConfig()
+  let agentPauseGeneration = 0
   /** 缓存上一次探测到的「SnowLuma 在运行」（面板状态是同步拼的，探测在后台刷新）。 */
   let snowlumaRunning = false
   /** 正在探测中：同时来几个 /status 只探一次。 */
@@ -299,6 +306,7 @@ export function createControl(logger: Logger, onAccountChange?: () => void): Lum
     void refreshSnowLumaRunning()
     return {
       ok: true,
+      agentEnabled: cfg.agentEnabled,
       botQQ: cfg.botQQ,
       botNickname: snowluma.botNickname,
       snowluma: {
@@ -393,6 +401,9 @@ export function createControl(logger: Logger, onAccountChange?: () => void): Lum
    * @returns 发送结果与一句话说明。
    */
   async function snowlumaTestSend(): Promise<{ ok: boolean; message: string }> {
+    const paused = { ok: false, message: '请开启总开关后重新发送自测' }
+    if (!cfg.agentEnabled) return paused
+    const generation = agentPauseGeneration
     const bot = cfg.botQQ.trim()
     const owner = cfg.userQQ.trim()
     if (!/^\d{5,11}$/.test(bot)) return { ok: false, message: '机器人 QQ 号要 5~11 位纯数字' }
@@ -400,7 +411,9 @@ export function createControl(logger: Logger, onAccountChange?: () => void): Lum
     if (bot === owner) return { ok: false, message: '管理员 QQ 号和机器人 QQ 号不能相同' }
     const inst: InstallInfo = detectInstall(cfg.snowluma.dir)
     if (!inst.installed) return { ok: false, message: inst.reason }
-    if (!(await snowluma.running())) return { ok: false, message: 'SnowLuma 没在运行：先把它启动起来' }
+    const running = await snowluma.running()
+    if (generation !== agentPauseGeneration) return paused
+    if (!running) return { ok: false, message: 'SnowLuma 没在运行：先把它启动起来' }
     const endpoint = snowlumaEndpoint()
     if (!endpoint.httpUrl) {
       return {
@@ -415,7 +428,7 @@ export function createControl(logger: Logger, onAccountChange?: () => void): Lum
         'send_private_msg',
         {
           user_id: Number(owner),
-          message: '【Luma 自测】收到这条消息说明机器人号已经能正常发消息了。',
+          message: '【QQ助手自测】收到这条消息说明助手已经能正常发消息了',
           auto_escape: true,
         },
         5000,
@@ -482,6 +495,15 @@ export function createControl(logger: Logger, onAccountChange?: () => void): Lum
       snowluma.dispose()
     },
     status,
+    setAgentEnabled(enabled) {
+      if (enabled !== cfg.agentEnabled) {
+        cfg = saveConfig({ ...cfg, agentEnabled: enabled })
+        if (!enabled) agentPauseGeneration += 1
+        onAgentEnabled?.(enabled)
+        log.info(enabled ? '真实 QQ Agent 已开启' : '真实 QQ Agent 已暂停')
+      }
+      return status()
+    },
     config(): { ok: true; config: LumaConfig; configFile: string } {
       return { ok: true, config: cfg, configFile: configFile() }
     },

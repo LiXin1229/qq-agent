@@ -49,6 +49,7 @@ export interface AttachResult {
 
 /** /luma/api/status 的响应。 */
 export interface StatusPayload {
+  agentEnabled: boolean
   ok: boolean
   botQQ: string
   /** 机器人号的昵称（宿主从进程列表里认到的；还没认到就是空串）。 */

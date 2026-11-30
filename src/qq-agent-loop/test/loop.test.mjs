@@ -2197,3 +2197,77 @@ test('主人可以立即归档单项或全部已结束任务，群消息不能�
   const records = JSON.parse(readFileSync(join(dir, 'agent-archive.json'), 'utf8'))
   assert.deepEqual(records.map(record => record.id), [first.id, linked.id, schedule.id, second.id])
 })
+
+test('暂停跨重启保留任务、订阅、定时和未处理消息，恢复后只消费一次', async t => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const dir = mkdtempSync(join(tmpdir(), 'qq-agent-pause-'))
+  let clock = 1_700_000_000_000
+  const mock = createMockQQ(() => clock)
+  const script = scriptedLlm([
+    { text: '', toolCalls: [call('job', { name: '等群回复', state: 'running' })] },
+    { text: '', toolCalls: [
+      call('subscription', { title: '群回复', jobId: 'job-1', scope: [{ chatId: 'group:30001', kind: 'group' }],
+        trigger: { type: 'keyword', keywords: ['到了'] }, once: true, triggerAction: '通知主人' }),
+      call('scheduler', { title: '稍后提醒', jobId: 'job-1', trigger: { type: 'once', at: clock + 60000 },
+        triggerAction: '提醒主人' }),
+    ] },
+    say(''), { text: '', toolCalls: [call('sendMessage', { target: { kind: 'private', chatId: 'private:10000' }, text: '恢复后回复' })] }, say(''),
+  ])
+  const options = { provider: mock.provider, now: () => clock, stateFile: join(dir, 'agent.json'), llm: () => script.client }
+  let agent = createAgentLoop(options)
+  t.after(() => { agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  mock.setAgent(rec => agent.handle(rec))
+  mock.send('private:10000', '10000', '等群回复')
+  await agent.idle()
+  const entities = () => {
+    const { jobs, subscriptions, schedulers } = agent.snapshot()
+    return structuredClone({ jobs, subscriptions, schedulers })
+  }
+  const before = entities()
+  assert.equal(before.subscriptions.length, 1)
+  assert.equal(before.schedulers.length, 1)
+  agent.setEnabled(false)
+  clock += 61000
+  agent.tickSchedulers()
+  mock.send('group:30001', '20001', '到了')
+  agent.close()
+  agent = createAgentLoop({ ...options, enabled: false })
+  agent.tickSchedulers()
+  await agent.idle()
+  assert.deepEqual(entities(), before)
+  assert.equal(script.remaining(), 2)
+  agent.setEnabled(true)
+  agent.setEnabled(true)
+  await agent.idle()
+  assert.equal(script.remaining(), 0)
+  assert.equal(agent.snapshot().subscriptions[0].status, 'ended')
+  assert.equal(agent.snapshot().schedulers[0].missedRunAt, before.schedulers[0].nextRunAt)
+  assert.equal(mock.provider.readMessages('private:10000', Infinity).filter(rec => rec.text === '恢复后回复').length, 1)
+})
+
+test('开关快速关开后丢弃旧模型回复，从安全位置继续处理', async t => {
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const mock = createMockQQ(Date.now)
+  const started = Promise.withResolvers()
+  const result = Promise.withResolvers()
+  let calls = 0
+  const agent = createAgentLoop({ provider: mock.provider, llm: () => ({ async chat({ signal }) {
+    if (++calls === 1) { started.resolve(signal); return result.promise }
+    return say('新回复')
+  } }) })
+  t.after(() => agent.close())
+  mock.setAgent(rec => agent.handle(rec))
+  mock.send('private:10000', '10000', '请回复')
+  const signal = await started.promise
+  agent.setEnabled(false)
+  assert.ok(signal.aborted)
+  agent.setEnabled(true)
+  result.resolve(say('旧回复'))
+  await agent.idle()
+  assert.equal(calls, 2)
+  const messages = mock.provider.readMessages('private:10000', Infinity)
+  assert.equal(messages.filter(rec => rec.text === '旧回复').length, 0)
+  assert.equal(messages.filter(rec => rec.text === '新回复').length, 1)
+})

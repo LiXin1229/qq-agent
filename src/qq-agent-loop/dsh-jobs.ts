@@ -48,6 +48,7 @@ export const dshTool: ToolSchema = {
 
 interface DshJobsOptions {
   port: DshSessionPort
+  foreground?: Map<DelegatedJob, ForegroundQuestion>
   provider: ChatProvider
   store: EntityStore
   now: () => number
@@ -68,9 +69,8 @@ const DEFAULT_WORKSPACE = 'default-workspace'
 const ACTIVE_PHASES = new Set<DshJob['phase']>(['submitting', 'running', 'approval', 'question'])
 
 /** QQ Job 管理 DSH 提交、并发、提问和结果投递。 */
-export function createDshJobs({ port, provider, store, now, save, files, archivedJob, error, isWaiting, complete }: DshJobsOptions) {
+export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQuestion>(), port, provider, store, now, save, files, archivedJob, error, isWaiting, complete }: DshJobsOptions) {
   const running = new Map<DelegatedJob, Running>()
-  const foreground = new Map<DelegatedJob, ForegroundQuestion>()
   const acknowledgements = new Map<DelegatedJob, Promise<boolean>>()
   let closed = false
 
@@ -624,11 +624,13 @@ export function createDshJobs({ port, provider, store, now, save, files, archive
     },
 
     /** 关闭桥接监听，保留磁盘上的会话关联供下次启动检查。 */
-    close(): void {
+    close(pausing = false): void {
       closed = true
       offQuestion()
       offApproval()
-      for (const wait of foreground.values()) wait.reject(new Error('QQ Agent 已关闭'))
+      if (!pausing) {
+        for (const wait of foreground.values()) wait.reject(new Error('QQ Agent 已关闭'))
+      }
       for (const operation of running.values()) if (!operation.submitted) operation.abort.abort()
       running.clear()
     },

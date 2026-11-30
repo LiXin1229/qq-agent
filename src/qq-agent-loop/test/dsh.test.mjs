@@ -728,3 +728,21 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   offEvent()
   assert.equal(listeners.size, 0)
 })
+
+test('暂停保留 DSH 正在等待的原问题，恢复后用同一任务回答', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('查项目文档', { action: 'start', task: '查项目文档' })
+  const answers = f.question({ sessionId: 'dsh-1', questions: [{ id: 'doc', question: '看哪份？' }] })
+  await setImmediate()
+  const question = f.sent.at(-1)
+  const job = structuredClone(f.agent.snapshot().jobs[0])
+  const answer = { id: 'doc', selected: [], custom: '开发指南' }
+  f.agent.setEnabled(false)
+  await f.message('开发指南', { action: 'answer', jobId: job.id, answers: [answer] }, { replyTo: question.mid })
+  assert.deepEqual(f.agent.snapshot().jobs[0], job)
+  f.agent.setEnabled(true)
+  await f.agent.idle()
+  assert.deepEqual(await answers, [answer])
+  assert.equal(f.submitted.length, 1)
+})

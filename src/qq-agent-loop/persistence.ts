@@ -26,9 +26,11 @@ export interface PendingWake {
 
 export function openAgentState(file: string | undefined, now: () => number) {
   type Saved = StoredEntities & {
+    pausedAt?: number
     lastOnlineAt?: number
     offline?: OfflineRequest
     missedScheduleClarification?: MissedClarification[]
+    arriving?: FeedRecord[]
     pending: PendingWake[]
     seen: string[]
   }
@@ -40,14 +42,15 @@ export function openAgentState(file: string | undefined, now: () => number) {
   // 旧订阅、定时缺结束时间，最后落盘时间是它们已结束的最晚时间。
   const store = createStore(now, saved, Math.min(lastOnlineAt, at))
   const archive = openArchive(file, store)
-  const recoveryState = { offline: saved?.offline, missedScheduleClarification: saved?.missedScheduleClarification }
+  const recoveryState = { pausedAt: saved?.pausedAt, offline: saved?.offline, missedScheduleClarification: saved?.missedScheduleClarification }
+  const arriving = saved?.arriving ?? []
   const pending = saved?.pending ?? []
   const seen = new Set(saved?.seen)
   function writeState(entities: StoredEntities): void {
     if (file) writeJson(file, {
       ...entities,
-      lastOnlineAt: now(), offline: recoveryState.offline,
-      missedScheduleClarification: recoveryState.missedScheduleClarification, pending, seen: [...seen],
+      lastOnlineAt: now(), pausedAt: recoveryState.pausedAt, offline: recoveryState.offline,
+      missedScheduleClarification: recoveryState.missedScheduleClarification, pending, arriving, seen: [...seen],
     })
   }
 
@@ -100,6 +103,6 @@ export function openAgentState(file: string | undefined, now: () => number) {
     return true
   }
 
-  return { lastOnlineAt, hasSeen: (rec: FeedRecord) => seen.has(recordKey(rec)), recoveryState, store, pending,
+  return { arriving, lastOnlineAt, hasSeen: (rec: FeedRecord) => seen.has(recordKey(rec)), recoveryState, store, pending,
     save, accept, archive, archiveDue, archiveJobs, restored: Boolean(saved) }
 }

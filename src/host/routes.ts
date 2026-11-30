@@ -219,6 +219,15 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
   route('/message-windows', () => ({ ok: true, conversations: options.messageWindows?.() ?? {} }))
   route('/status', () => control.status())
 
+  route('/agent-enabled', async req => {
+    if (req.method !== 'POST') return { ok: false, message: '请使用 POST 修改总开关' }
+    const body = await readBody(req)
+    if (!body || typeof body !== 'object' || !('enabled' in body) || typeof body.enabled !== 'boolean') {
+      return { ok: false, message: 'enabled 必须为布尔值' }
+    }
+    return control.setAgentEnabled(body.enabled)
+  })
+
   route('/config', async (req) => {
     // GET 读配置，POST 存配置（含 token，本机面板自己用）
     if (req.method !== 'POST') return control.config()

@@ -48,13 +48,15 @@ export async function recoverAgent(options: RecoveryOptions): Promise<void> {
     }
   }
   await idle()
+  if (!alive()) return
   const history = await historySinceShutdown?.() ?? []
   if (!alive()) return
   for (const rec of history) arriving.push(rec)
   while (arriving.length && alive()) {
-    const batch = arriving.splice(0).sort((a, b) => a.at - b.at)
-    for (const rec of batch) {
-      if (!alive()) break
+    arriving.sort((a, b) => a.at - b.at)
+    const count = arriving.length
+    for (let index = 0; index < count && alive(); index++) {
+      const rec = arriving.shift()!
       handle(rec)
       await idle()
     }

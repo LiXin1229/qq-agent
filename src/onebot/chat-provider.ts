@@ -72,6 +72,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active }: L
       if (id === null) throw new Error(`投递目标无效：${chatId}`)
       if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
       const { target, isCurrent } = await verifyEndpoint()
+      if (!isCurrent()) throw new Error('QQ 连接配置已变更')
       if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
       const group = kind === 'group'
       const message = formatQQText(text)

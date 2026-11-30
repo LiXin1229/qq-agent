@@ -1011,6 +1011,16 @@ test('自测发送：走 SnowLuma 配置里的 OneBot HTTP 地址，把消息发
   useDataDir(baseConfig(dir, webui.port))
   const host = await mountHost()
   try {
+    const setEnabled = (enabled) => call(host.routes, '/luma/api/agent-enabled', {
+      method: 'POST', body: { enabled },
+    })
+    assert.equal((await setEnabled(false)).agentEnabled, false)
+    const paused = await call(host.routes, '/luma/api/snowluma/test-send', { method: 'POST' })
+    assert.equal(paused.ok, false)
+    assert.match(paused.message, /总开关/)
+    assert.equal(onebot.state.calls.length, 0)
+
+    assert.equal((await setEnabled(true)).agentEnabled, true)
     const result = await call(host.routes, '/luma/api/snowluma/test-send')
     assert.equal(result.ok, true, result.message)
     assert.equal(result.message, '自测消息已发出')
@@ -1020,7 +1030,7 @@ test('自测发送：走 SnowLuma 配置里的 OneBot HTTP 地址，把消息发
     assert.equal(sent.method, 'POST')
     assert.equal(sent.body.user_id, 10002)
     assert.equal(sent.body.auto_escape, true)
-    assert.match(sent.body.message, /【Luma 自测】/)
+    assert.match(sent.body.message, /【QQ助手自测】/)
     assert.equal(sent.headers.authorization, 'Bearer ob-token-xyz')
   } finally {
     host.dispose()
