@@ -57,6 +57,7 @@ export interface LoopOptions {
 const DEFAULT_MAX_ROUNDS = 6
 const FINAL_REPLY_TIMEOUT_MS = 15_000
 const JUDGMENT_TOOLS = new Set(['queryContacts', 'queryMessages', 'queryJobs', 'triggerSubscription'])
+const DSML_TAG = /<\/?[|｜]{2}DSML[|｜]{2}\s*(?:function_calls|calls|invoke|parameter)\b/
 
 type ReadImages = { blocks: ImageContextBlock[]; current: () => boolean }
 
@@ -193,9 +194,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     }
     if (!options.alive()) return false
 
+    const leakedToolMarkup = DSML_TAG.test(reply.text)
+    if (leakedToolMarkup) log('error', '模型正文包含 DSML 工具调用标记，已拦截')
+
     // 没有工具调用：本轮结束
     if (reply.toolCalls.length === 0) {
-      const text = reply.text.trim()
+      const text = leakedToolMarkup ? '这次没有生成可用的答复，请再试一次。' : reply.text.trim()
       // 本次唤醒已经通过 ask / sendMessage 给主人发过同样内容时，不再重复发送
       if (text !== '' && wake.kind === 'master' && !sentToOwner) {
         options.beforeEffects?.()
@@ -208,7 +212,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     // 把 assistant 的文本 + 工具调用原样记进历史，保证 tool 结果有对应调用
     /** assistant 内容块。 */
     const blocks: AgentContentBlock[] = []
-    if (reply.text !== '') blocks.push({ type: 'text', text: reply.text })
+    if (!leakedToolMarkup && reply.text !== '') blocks.push({ type: 'text', text: reply.text })
     for (const call of reply.toolCalls) {
       blocks.push({ type: 'tool-call', id: call.id, name: call.name, arguments: JSON.stringify(call.args) })
     }
@@ -429,7 +433,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     try {
       const final = await chat(options.llm(), `${system}\n\n工具执行已结束。直接给出已有结果，信息不足时说明已查到什么、还有什么没有完成。只依据本次请求及已取得的结果，不要调用工具，也不要把未执行的操作说成已完成。已通过工具给主人发送过的内容无需复述。`,
         [], AbortSignal.timeout(FINAL_REPLY_TIMEOUT_MS))
-      if (!final.toolCalls.length && final.text.trim()) text = final.text.trim()
+      if (DSML_TAG.test(final.text)) log('error', '收尾答复包含 DSML 工具调用标记，已拦截')
+      else if (!final.toolCalls.length && final.text.trim()) text = final.text.trim()
     } catch (error) {
       log('error', `轮数上限后的答复生成失败：${messageOf(error)}`)
     }

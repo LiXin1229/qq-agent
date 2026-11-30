@@ -75,12 +75,13 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'queryMessages',
-    description: '查询指定可读会话的消息，可按关键词或时间范围查正文，返回消息 ID、北京时间和图片数量。查指定分钟的图片时设置 imagesOnly，并用相邻两分钟作为起止时间。',
+    description: '查询指定可读会话中已保存的消息，可按关键词或时间范围查正文，返回消息 ID、北京时间和图片数量。查最早可读的记录时传 order: oldest 和 limit: 1，无需指定时间范围。查指定分钟的图片时设置 imagesOnly，并用相邻两分钟作为起止时间。',
     parameters: {
       type: 'object',
       properties: {
         chatId: CHAT_ID,
-        limit: { type: 'integer', minimum: 1, maximum: 50, description: '取最近多少条，默认 20' },
+        limit: { type: 'integer', minimum: 1, maximum: 50, description: '最多返回多少条，默认 20' },
+        order: { type: 'string', enum: ['latest', 'oldest'], description: 'latest 取最近的记录（默认），oldest 从最早的记录开始取；结果均按时间升序' },
         keyword: { type: 'string', description: '只保留包含该关键词的消息' },
         fromTime: { type: 'string', description: '起始时间（含），例如 2026-11-25T12:33:00+08:00' },
         beforeTime: { type: 'string', description: '结束时间（不含），例如 2026-11-25T12:34:00+08:00' },
@@ -343,15 +344,17 @@ function queryMessages(args: Record<string, unknown>, runtime: ToolRuntime): Too
     return fail('时间范围无效，请使用带时区的 ISO 日期时间，并保证结束晚于开始')
   }
   const imagesOnly = args.imagesOnly === true
+  const oldest = args.order === 'oldest'
   const filtered = keyword !== '' || imagesOnly || fromAt !== undefined || beforeAt !== undefined
   const records = runtime.provider
-    .readMessages(chatId, filtered ? undefined : limit, { fromAt, toAt: beforeAt === undefined ? undefined : beforeAt - 1 })
+    .readMessages(chatId, oldest || filtered ? Infinity : limit + 1, { fromAt, toAt: beforeAt === undefined ? undefined : beforeAt - 1 })
     .filter(record => (!keyword || record.text.includes(keyword)) &&
       (!imagesOnly || (!record.recalled && record.mid !== null && record.segs.includes('image'))))
+  const selected = oldest ? records.slice(0, limit) : records.slice(-limit)
   return ok({
     chatId,
     ...(records.length > limit ? { truncated: true } : {}),
-    messages: records.slice(-limit).map((record) => ({
+    messages: selected.map((record) => ({
       at: record.at,
       atLocal: formatZoned(record.at),
       mid: record.mid,

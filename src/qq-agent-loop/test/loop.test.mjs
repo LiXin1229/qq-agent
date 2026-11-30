@@ -497,6 +497,86 @@ test('主人私聊达到轮数上限时收到任务和最近的工具失败原�
   assert.equal(sent.length, 1)
 })
 
+test('模型正文里的 DSML 工具调用不会作为普通回复或上限总结发出', async () => {
+  const [{ runWake }, { createStore }, { createHostLlm }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'), loadModule('qq-agent-loop/llm'),
+  ])
+  const now = () => 1700000000000
+  const chatId = 'private:100'
+  const wake = { kind: 'master', rec: { chatId, kind: 'private', src: 'live', uid: '100', mid: '1', at: now(),
+    text: '最早能查到哪天？', recalled: false, segs: ['text'] }, subscriptionIds: [] }
+  const sent = []
+  const requests = []
+  let reads = 0
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [],
+    readMessages(target, limit) { if (limit === Infinity) reads += 1; return [] },
+    async sendMessage(target, text) { sent.push(text); return { ok: true, mid: 'sent' } },
+  }
+  const llm = createHostLlm({
+    getModel: () => ({ currentSelection: () => ({ provider: 'test', model: 'test' }) }),
+    getLlm: () => ({ async *stream({ tools }) {
+      requests.push(tools.length > 0)
+      if (requests.length === 2) {
+        yield { type: 'tool-call-delta', index: 0, id: 'lookup', name: 'queryMessages',
+          argumentsDelta: JSON.stringify({ chatId, order: 'oldest', limit: 1 }) }
+        return
+      }
+      yield { type: 'text-delta', text: '<｜｜DS' }
+      yield { type: 'text-delta', text: `ML｜｜ calls>\n<｜｜DSML｜｜ invoke name="queryMessages">\n${chatId}` }
+    } }),
+  })
+  const options = { provider, store: createStore(now), now, maxRounds: 1, llm: () => llm, alive: () => true, log() {} }
+  await runWake(options, wake)
+  await runWake(options, wake)
+  assert.deepEqual(requests, [true, true, false])
+  assert.equal(reads, 1)
+  assert.deepEqual(sent, ['这次没有生成可用的答复，请再试一次。', '这次处理已达到 1 轮上限，后续步骤已暂停。'])
+})
+
+test('queryMessages 可直接查询最早一条已保存的私聊，默认仍取最近的记录', async () => {
+  const [{ runWake }, { createStore }, { createMockQQ }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'), loadModule('mock-qq/index'),
+  ])
+  let at = Date.parse('2026-11-24T12:00:00+08:00')
+  const now = () => at
+  const mock = createMockQQ(now)
+  const chatId = `private:${mock.provider.ownerUin}`
+  const send = text => mock.send(chatId, mock.provider.ownerUin, text)
+  const first = send('较早的消息')
+  at += 60_000
+  const second = send('测试关键词')
+  at += 60_000
+  const third = send('测试关键词')
+  for (let i = 0; i < 205; i += 1) {
+    at += 60_000
+    send('近期消息')
+  }
+  at += 60_000
+  const rec = send('我的私聊最早能查到哪天？')
+  const queries = [
+    { chatId, order: 'oldest', limit: 1 },
+    { chatId, limit: 1 },
+    { chatId, order: 'oldest', limit: 2, keyword: '测试关键词',
+      fromTime: new Date(second.at).toISOString(), beforeTime: new Date(third.at).toISOString() },
+  ]
+  let results
+  let rounds = 0
+  const llm = { async chat({ system, messages }) {
+    if (rounds++ === 0) {
+      assert.match(system, /order: oldest、limit: 1/)
+      return { text: '', toolCalls: queries.map((args, i) => call('queryMessages', args, `query-${i}`)) }
+    }
+    results = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content[0].text))
+    return say(`最早可查的记录是 ${results[0].messages[0].atLocal}。`)
+  } }
+  const options = { provider: mock.provider, store: createStore(now), now, llm: () => llm, alive: () => true, log() {} }
+  assert.equal(await runWake(options, { kind: 'master', rec, subscriptionIds: [] }), true)
+  assert.equal(rounds, 2)
+  assert.deepEqual(results.map(result => result.messages.map(message => message.mid)), [[first.mid], [rec.mid], [second.mid]])
+  assert.deepEqual(results.map(result => result.truncated), [true, true, undefined])
+  assert.equal(mock.provider.readMessages(chatId, 1)[0].text, '最早可查的记录是 2026-11-24 12:00。')
+})
+
 test('S1 回放：建任务 → 等主人确认 → 订阅测试群 → 群里新消息通知主人', async () => {
   const { createMockQQ } = await loadModule('mock-qq/index')
   const { createAgentLoop } = await loadModule('qq-agent-loop/index')
