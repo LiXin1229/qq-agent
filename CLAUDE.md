@@ -24,6 +24,7 @@ DeepSeek Harness（DSH）插件。
 ## 文档
 
 [文档目录](./markdown/)
+  - [下个版本改动](./markdown/next-version.md)
   - [旧文档目录 没有参考价值](./markdown/archive/)
 
 ### 文档和单测

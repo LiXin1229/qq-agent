@@ -21,6 +21,7 @@ export const dshTool: ToolSchema = {
       jobId: { type: 'string', description: '已有 QQ 任务编号，如 job-3。start 或 continue 省略时默认当前任务；start 没有当前任务时会创建一个。' },
       title: { type: 'string', description: 'start 时的简短任务名' },
       task: { type: 'string', description: 'start 或 continue 的具体要求，只传完成主人本次任务所需的信息' },
+      startMessage: { type: 'string', description: 'start 或 continue 时给主人看的简短中文回执，总结本轮要做的事。DSH 确认接收后才发送。' },
       deliverWord: { type: 'boolean', description: '主人要求完成任务并把 Word 文档给他时，在 start 或 continue 传 true。' },
       sourceImage: {
         type: 'object', properties: { chatId: CHAT_ID, mid: { type: 'string' } },
@@ -275,7 +276,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
   }
 
   /** 在 QQ 的唤醒队列外发起或接续一轮 DSH 执行。 */
-  function launch(job: DelegatedJob, location: DshLocation, task: string, word: boolean, source?: GroupFileSource): ToolOutcome {
+  function launch(job: DelegatedJob, location: DshLocation, task: string, word: boolean, source?: GroupFileSource, startMessage = ''): ToolOutcome {
     const operation: Running = { abort: new AbortController(), submitted: false, stopping: false }
     const requestId = `qq-luma-${randomUUID()}`
     running.set(job, operation)
@@ -330,7 +331,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
         if (operation.stopping) port.stop(sessionId, { requestId })
         if (!owned(job) || running.get(job) !== operation) return
         if (job.dsh.phase === 'submitting') update(job, 'running', 'DSH 已接收，正在执行')
-        ack.resolve(!operation.stopping && await notify(job, '任务已开始。'))
+        ack.resolve(!operation.stopping && await notify(job, startMessage || `任务「${job.name}」已提交给 DSH。`))
         await observe(job, operation)
       } catch (cause) {
         if (owned(job) && running.get(job) === operation) await finish(job, operation.stopping
@@ -517,6 +518,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
       alive: () => boolean, suspend: (jobId: string) => void, imageRequirements?: string,
     ): Promise<ToolOutcome> {
       if (!alive() || !messages.length) return fail('仅当前主人的实时私聊可调用 DSH')
+      const startMessage = clip(asText(args.startMessage), 300)
       if (args.action === 'list') return ok(null, { jobs: store.jobs().filter(owned).map(view) })
       const fileAction = args.action === 'files' || args.action === 'sendFile'
       if (!fileAction && args.action !== 'status' && !port.available()) return fail('DSH 宿主会话服务不可用')
@@ -561,7 +563,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
         const delegated = job as DelegatedJob
         const instructions = !waitingForWorkspace && word ? withImageRequirements(task, imageRequirements) : task
         if (!isWaiting(job.id)) suspend(job.id)
-        return launch(delegated, location, instructions, word, source)
+        return launch(delegated, location, instructions, word, source, startMessage)
       }
       if (!owned(job)) return fail('请先用 list 确定 DSH 任务编号')
       switch (args.action) {
@@ -579,7 +581,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
           const word = args.deliverWord === true
           if (word && !files) return fail('任务归档不可用，无法生成并回传 Word')
           suspend(job.id)
-          return launch(job, job.dsh.location, word ? withImageRequirements(task, imageRequirements) : task, word, source)
+          return launch(job, job.dsh.location, word ? withImageRequirements(task, imageRequirements) : task, word, source, startMessage)
         }
         default: return fail('未知 DSH 操作')
       }

@@ -104,13 +104,13 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   assert.equal(f.submitted.length, 0)
   f.calls(
     { id: 'new-job', name: 'job', args: { name: '检查项目', description: '跑测试并复核', state: 'running' } },
-    { id: 'first-dsh', name: 'dshSession', args: { action: 'start', task: '运行项目测试' } },
+    { id: 'first-dsh', name: 'dshSession', args: { action: 'start', task: '运行项目测试', startMessage: '已交给 DSH 跑项目测试。' } },
     { id: 'too-early', name: 'sendMessage', args: { target: { kind: 'private', chatId: 'private:100' }, text: '提前汇报' } },
   )
   await f.message('帮我跑一下项目测试，有需要的话再检查类型')
   assert.equal(f.hasTool, true)
   assert.deepEqual(f.created, [{ cwd: process.cwd(), workspaceId: 'w1' }])
-  assert.deepEqual(f.sent.map(({ text }) => text), ['任务已开始。'])
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已交给 DSH 跑项目测试。'])
   assert.equal(f.agent.snapshot().jobs.length, 1)
   assert.equal(f.agent.snapshot().jobs[0].description, '跑测试并复核')
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
@@ -118,7 +118,7 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   await f.message('在吗？')
   assert.equal(f.sent.at(-1).text, '我还在。')
 
-  f.calls({ id: 'second-dsh', name: 'dshSession', args: { action: 'continue', task: '运行类型检查' } })
+  f.calls({ id: 'second-dsh', name: 'dshSession', args: { action: 'continue', task: '运行类型检查', startMessage: '接下来让 DSH 检查项目类型。' } })
   f.runs[0].resolve({ state: 'done', text: '测试全部通过' })
   await setImmediate()
   await f.agent.idle()
@@ -131,6 +131,7 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   assert.equal(f.agent.snapshot().jobs[0].state, 'running')
   assert.equal(f.submitted[0].sessionId, f.submitted[1].sessionId)
   assert.notEqual(f.submitted[0].requestId, f.submitted[1].requestId)
+  assert.equal(f.sent.at(-1).text, '接下来让 DSH 检查项目类型。')
 
   f.calls({ id: 'finish-job', name: 'job', args: { id: 'job-1', state: 'done' } })
   f.say('项目测试和类型检查均通过。')
