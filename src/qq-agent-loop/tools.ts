@@ -63,7 +63,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'queryContacts',
     description:
-      '查询机器人所在的会话（群聊 / 私聊）。传 chatId 时展开该群成员；传 keyword 时按名字或 chatId 过滤。不知道 chatId 时先用它。',
+      '查询有读权限或写权限的会话及其 canRead、canWrite。无参数时列出全部授权会话，传 keyword 可按名字或 ID 查询（仅写会话只按 ID 匹配）。传 chatId 时仅查询有读权限的群成员。',
     parameters: {
       type: 'object',
       properties: {
@@ -731,6 +731,8 @@ function contactView(contact: Contact): Record<string, unknown> {
     uin: contact.uin,
     memberCount: contact.memberCount,
     ownerIn: contact.ownerIn,
+    canRead: contact.canRead,
+    canWrite: contact.canWrite,
   }
 }
 

@@ -70,8 +70,10 @@ export interface AgentLoopOptions {
   stateFile?: string
   /** Complete authorized message history since the previous session. */
   recoveryMessages?: () => FeedRecord[] | Promise<FeedRecord[]>
-  /** 开始执行前确认该唤醒的消息仍可读。 */
+  /** 查询当前读权限，用于唤醒检查和提示词标注。 */
   canRead?: (chatId: string) => boolean
+  /** 查询当前写权限，用于提示词标注。 */
+  canWrite?: (chatId: string) => boolean
   /** 只有真实 QQ 入口接入宿主 DSH 会话。 */
   dshSessions?: DshSessionPort
   /** 固定轮数覆盖，用于直接控制执行预算的调用方。 */
@@ -288,6 +290,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             archiveJobs: archive.available && !entry.offline ? args =>
               archiveJobs(args, options.provider.ownerUin, options.provider.selfUin) : undefined,
             canRead: options.canRead,
+            canWrite: options.canWrite,
             llm: options.llm,
             now,
             maxRounds: options.maxRounds,
@@ -683,7 +686,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
 
     snapshot() {
       return {
-        messageWindows: windows?.snapshot(options.provider.listContacts().map(c => c.chatId), ownerChatId()),
+        messageWindows: windows?.snapshot(options.provider.listContacts().filter(c => c.canRead !== false).map(c => c.chatId), ownerChatId()),
         busy: queue.size() > 0,
         queue: queue.size(),
         jobs: store.jobs(),

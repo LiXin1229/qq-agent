@@ -29,15 +29,25 @@ export interface LoopOptions {
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
   queryHistory?: (args: Record<string, unknown>) => Record<string, unknown>
   archiveJobs?: (args: Record<string, unknown>) => Record<string, unknown>
-  dshTool?: (args: Record<string, unknown>, jobId: string | null, suspend: (jobId: string) => void,
-    imageRequirements?: string) => Promise<ToolOutcome>
-  suspendDsh?: (messages: AgentMessage[], call: NonNullable<PendingWake['dshCall']>, parameterRetryUsed: boolean) => void
+  dshTool?: (
+    args: Record<string, unknown>,
+    jobId: string | null,
+    suspend: (jobId: string) => void,
+    imageRequirements?: string,
+  ) => Promise<ToolOutcome>
+  suspendDsh?: (
+    messages: AgentMessage[],
+    call: NonNullable<PendingWake['dshCall']>,
+    parameterRetryUsed: boolean,
+  ) => void
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
   store: EntityStore
   files?: TaskFiles
   canRead?: (chatId: string) => boolean
+  /** 查询当前写权限，用于提示词标注。 */
+  canWrite?: (chatId: string) => boolean
   /** 取模型客户端（每次现取，宿主服务可能后注册）。 */
   llm: () => LlmClient
   /** 时钟。 */
@@ -71,28 +81,49 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const { provider, store, now, log, files } = options
   const ownerUin = provider.ownerUin
   const selfUin = provider.selfUin
-  const isCurrentOwnerWake = () => Boolean(ownerUin &&
-    provider.ownerUin === ownerUin && provider.selfUin === selfUin &&
-    wake.kind === 'master' && wake.rec.src === 'live' && !wake.rec.recalled &&
-    wake.rec.chatId === `private:${ownerUin}` && wake.rec.uid === ownerUin)
-  const budget = options.maxRounds === undefined && isCurrentOwnerWake()
-    ? options.ownerRoundBudget ?? DEFAULT_OWNER_ROUND_BUDGET : undefined
+  const isCurrentOwnerWake = () =>
+    Boolean(
+      ownerUin &&
+      provider.ownerUin === ownerUin &&
+      provider.selfUin === selfUin &&
+      wake.kind === 'master' &&
+      wake.rec.src === 'live' &&
+      !wake.rec.recalled &&
+      wake.rec.chatId === `private:${ownerUin}` &&
+      wake.rec.uid === ownerUin,
+    )
+  const budget =
+    options.maxRounds === undefined && isCurrentOwnerWake()
+      ? (options.ownerRoundBudget ?? DEFAULT_OWNER_ROUND_BUDGET)
+      : undefined
   const maxRounds = options.maxRounds ?? budget?.hardRounds ?? DEFAULT_MAX_ROUNDS
   const progress = budget ? createRoundProgress(options.resume?.messages ?? []) : undefined
   const canQueryImages = () => Boolean(provider.readImages && isCurrentOwnerWake())
   const history = Boolean(options.queryHistory && isCurrentOwnerWake())
   const manualArchive = Boolean(options.archiveJobs && isCurrentOwnerWake())
   const system = buildSystemPrompt(Boolean(options.dshTool), canQueryImages(), history, manualArchive)
-  const tools = [...TOOL_SCHEMAS, ...(options.chooseRange ? [rangeTool] : []), ...(options.dshTool ? [dshTool] : []),
-    ...(canQueryImages() ? [readMessageImagesTool] : []), ...(history ? [queryHistoryTool] : []),
-    ...(manualArchive ? [archiveJobsTool] : [])]
-  const schemas = new Map(tools.map(tool => [tool.name, tool]))
+  const tools = [
+    ...TOOL_SCHEMAS,
+    ...(options.chooseRange ? [rangeTool] : []),
+    ...(options.dshTool ? [dshTool] : []),
+    ...(canQueryImages() ? [readMessageImagesTool] : []),
+    ...(history ? [queryHistoryTool] : []),
+    ...(manualArchive ? [archiveJobsTool] : []),
+  ]
+  const schemas = new Map(tools.map((tool) => [tool.name, tool]))
   const judging = wake.kind === 'judge' || wake.kind === 'batch'
-  const candidates = new Set(wake.kind === 'judge' ? wake.subscriptionIds :
-    wake.kind === 'batch' ? wake.items.flatMap(item => item.kind === 'judge' ? item.subscriptionIds : []) : [])
-  const matchedSubscriptionIds = new Set(options.resume?.matchedSubscriptionIds ??
-    (judging ? previouslyMatchedSubscriptions(options.resume?.messages ?? [], candidates) : []))
-  const alreadyTriggered = wake.kind === 'batch' && wake.items.some(item => item.kind === 'subscription')
+  const candidates = new Set(
+    wake.kind === 'judge'
+      ? wake.subscriptionIds
+      : wake.kind === 'batch'
+        ? wake.items.flatMap((item) => (item.kind === 'judge' ? item.subscriptionIds : []))
+        : [],
+  )
+  const matchedSubscriptionIds = new Set(
+    options.resume?.matchedSubscriptionIds ??
+      (judging ? previouslyMatchedSubscriptions(options.resume?.messages ?? [], candidates) : []),
+  )
+  const alreadyTriggered = wake.kind === 'batch' && wake.items.some((item) => item.kind === 'subscription')
   const offlineSubscription = (judging || wake.kind === 'subscription') && wake.rec.src === 'backfill'
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
   const cancelledPlans = new Set<string>()
@@ -101,7 +132,23 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const parameterErrors = new Set<string>()
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = [
-    { role: 'user', content: [{ type: 'text', text: buildUserPrompt({ provider, store, wake, now: now(), dsh: Boolean(options.dshTool) }) }] },
+    {
+      role: 'user',
+      content: [
+        {
+          type: 'text',
+          text: buildUserPrompt({
+            provider,
+            store,
+            wake,
+            now: now(),
+            dsh: Boolean(options.dshTool),
+            canRead: options.canRead,
+            canWrite: options.canWrite,
+          }),
+        },
+      ],
+    },
     ...(options.resume?.messages.slice(1) ?? []),
   ]
   /** 当前归属任务：工具没指定 jobId 时用它记账。 */
@@ -118,20 +165,31 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const imagesUsed = new Map<string, ImageReference>()
 
   async function chat(llm: LlmClient, instructions: string, tools: ToolSchema[], signal?: AbortSignal) {
-    signal = signal && options.signal ? AbortSignal.any([signal, options.signal]) : signal ?? options.signal
+    signal = signal && options.signal ? AbortSignal.any([signal, options.signal]) : (signal ?? options.signal)
     const sources = incomingImages ? [incomingImages, ...queriedImages.values()] : [...queriedImages.values()]
-    const currentBlocks = () => sources.flatMap(source => source.current() ? source.blocks : [])
+    const currentBlocks = () => sources.flatMap((source) => (source.current() ? source.blocks : []))
     const blocks = currentBlocks()
     const textOnly = (): ImageContextBlock[] => [
       { type: 'text', text: '当前模型拒绝接收图片附件，请使用可用的文字识图结果。' },
-      ...currentBlocks().filter(block => block.type === 'text'),
+      ...currentBlocks().filter((block) => block.type === 'text'),
     ]
     try {
-      return await llm.chat({ system: instructions, messages, tools, signal,
-        imageContext: imageInputUnsupported ? textOnly() : blocks.length ? blocks : undefined })
+      return await llm.chat({
+        system: instructions,
+        messages,
+        tools,
+        signal,
+        imageContext: imageInputUnsupported ? textOnly() : blocks.length ? blocks : undefined,
+      })
     } catch (error) {
-      if (imageInputUnsupported || !blocks.some(block => block.type === 'image') || !options.alive() ||
-          signal?.aborted || (error as { code?: string } | null)?.code !== 'UNSUPPORTED_CONTENT') throw error
+      if (
+        imageInputUnsupported ||
+        !blocks.some((block) => block.type === 'image') ||
+        !options.alive() ||
+        signal?.aborted ||
+        (error as { code?: string } | null)?.code !== 'UNSUPPORTED_CONTENT'
+      )
+        throw error
       imageInputUnsupported = true
       return llm.chat({ system: instructions, messages, tools, signal, imageContext: textOnly() })
     }
@@ -141,14 +199,24 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   function linkImages(id: string | null): void {
     const job = id ? store.job(id) : null
     if (!job || !files || !imagesUsed.size || !options.alive()) return
-    try { files.linkImages(job, [...imagesUsed.values()]) }
-    catch { log('error', `任务 ${job.id} 的图片来源保存失败`) }
+    try {
+      files.linkImages(job, [...imagesUsed.values()])
+    } catch {
+      log('error', `任务 ${job.id} 的图片来源保存失败`)
+    }
   }
 
   /** 本轮取图和缓存复用走同一条入口。 */
   async function prepare(sources: ImageInput[], llm: LlmClient, current: () => boolean, refresh = false) {
-    const result = await prepareImageResults(sources, { provider, llm, files, alive: current, canRead: options.canRead, refresh,
-      log: message => log('error', message) })
+    const result = await prepareImageResults(sources, {
+      provider,
+      llm,
+      files,
+      alive: current,
+      canRead: options.canRead,
+      refresh,
+      log: (message) => log('error', message),
+    })
     for (const ref of result.refs) imagesUsed.set(ref.key, ref)
     linkImages(jobId)
     return result
@@ -170,7 +238,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   for (let round = firstRound; round <= maxRounds && !stopReason; round += 1) {
     if (!options.alive()) return false
     log('round', `第 ${round} 轮`)
-    const roundTools = pendingJudgment() ? tools.filter(tool => JUDGMENT_TOOLS.has(tool.name)) : tools
+    const roundTools = pendingJudgment() ? tools.filter((tool) => JUDGMENT_TOOLS.has(tool.name)) : tools
 
     /** 本轮模型回复。 */
     let reply
@@ -181,9 +249,15 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         const sources = wakeImageSources(provider, wake)
         if (sources.length) {
           const blocks = (await prepare(sources, llm, options.alive)).blocks
-          incomingImages = { blocks, current: () => sources.every(({ record }) =>
-            options.canRead?.(record.chatId) !== false &&
-            (record.src === 'backfill' || currentImageMessage(provider, record))) }
+          incomingImages = {
+            blocks,
+            current: () =>
+              sources.every(
+                ({ record }) =>
+                  options.canRead?.(record.chatId) !== false &&
+                  (record.src === 'backfill' || currentImageMessage(provider, record)),
+              ),
+          }
         }
       }
       if (!options.alive()) return false
@@ -220,7 +294,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
 
     // 逐个执行工具
     options.beforeEffects?.()
-    askingPlan ||= reply.toolCalls.some(call => call.name === 'ask' && call.args.confirmPlan === true)
+    askingPlan ||= reply.toolCalls.some((call) => call.name === 'ask' && call.args.confirmPlan === true)
     let freshParameterError = false
     for (const [index, rawCall] of reply.toolCalls.entries()) {
       let call = rawCall
@@ -237,14 +311,18 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         if (!schema) throw new Error(`当前唤醒不可调用工具 ${call.name}，请从本轮提供的工具中选择`)
         if (call.argsError) throw new ToolParameterError('args', call.argsError)
         const requestedId = typeof call.args.jobId === 'string' ? call.args.jobId.trim() : jobId
-        const legacyWorkspaceJob = call.name === dshTool.name && requestedId
-          ? store.job(requestedId)?.dsh : undefined
-        call = { ...call, args: validateToolArgs(schema, call.args, {
-          ownerChatId: isCurrentOwnerWake() ? `private:${ownerUin}` : undefined,
-          jobId, now: now(),
-          legacyWorkspaceJob: legacyWorkspaceJob?.phase === 'workspace' && !legacyWorkspaceJob.sessionId,
-        }) }
-        const triggerId = call.name === 'triggerSubscription' && typeof call.args.id === 'string' ? call.args.id.trim() : ''
+        const legacyWorkspaceJob = call.name === dshTool.name && requestedId ? store.job(requestedId)?.dsh : undefined
+        call = {
+          ...call,
+          args: validateToolArgs(schema, call.args, {
+            ownerChatId: isCurrentOwnerWake() ? `private:${ownerUin}` : undefined,
+            jobId,
+            now: now(),
+            legacyWorkspaceJob: legacyWorkspaceJob?.phase === 'workspace' && !legacyWorkspaceJob.sessionId,
+          }),
+        }
+        const triggerId =
+          call.name === 'triggerSubscription' && typeof call.args.id === 'string' ? call.args.id.trim() : ''
         if (judging && call.name === 'triggerSubscription' && !candidates.has(triggerId)) {
           throw new Error('只能触发本次唤醒中待判定的订阅')
         }
@@ -253,23 +331,40 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         }
         const id = typeof call.args.id === 'string' ? call.args.id.trim() : ''
         const requestedJob = typeof call.args.jobId === 'string' ? call.args.jobId.trim() : ''
-        const affectedJob = call.name === 'job' ? id :
-          (call.name === 'subscription' && id ? store.subscription(id)?.jobId :
-            call.name === 'scheduler' && id ? store.scheduler(id)?.jobId : requestedJob || jobId)
+        const affectedJob =
+          call.name === 'job'
+            ? id
+            : call.name === 'subscription' && id
+              ? store.subscription(id)?.jobId
+              : call.name === 'scheduler' && id
+                ? store.scheduler(id)?.jobId
+                : requestedJob || jobId
         const pendingPlan = pendingPlanConfirmation(store, affectedJob || null)
         const draftJob = call.name === 'job' && (call.args.state === undefined || call.args.state === 'needs_info')
-        const ownerMessage = call.name === 'sendMessage' && isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
+        const ownerMessage =
+          call.name === 'sendMessage' && isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
         const planAsk = call.name === 'ask' && call.args.confirmPlan === true
         const query = call.name.startsWith('query') || call.name === readMessageImagesTool.name
         const status = call.name === dshTool.name && ['list', 'status', 'files'].includes(String(call.args.action))
-        const lookup = (call.name === 'subscription' || call.name === 'scheduler') && id && call.args.status === undefined
-        const planFeedback = call.name === 'triggerSubscription' &&
+        const lookup =
+          (call.name === 'subscription' || call.name === 'scheduler') && id && call.args.status === undefined
+        const planFeedback =
+          call.name === 'triggerSubscription' &&
           (call.args.planDecision === 'revise' || call.args.planDecision === 'cancel')
         if (askingPlan && !planAsk && !query && !draftJob && !ownerMessage && !planFeedback) {
           throw new Error('本轮先向主人确认方案，执行步骤留到确认之后')
         }
-        if (affectedJob && (pendingPlan || cancelledPlans.has(affectedJob)) &&
-            !planAsk && !query && !draftJob && !ownerMessage && !status && !lookup && call.name !== 'triggerSubscription') {
+        if (
+          affectedJob &&
+          (pendingPlan || cancelledPlans.has(affectedJob)) &&
+          !planAsk &&
+          !query &&
+          !draftJob &&
+          !ownerMessage &&
+          !status &&
+          !lookup &&
+          call.name !== 'triggerSubscription'
+        ) {
           throw new Error('该任务尚未取得方案确认，请按主人的回复处理')
         }
         let outcome: ToolOutcome
@@ -278,30 +373,67 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         const sentMid = call.name === 'sendMessage' && sentKey ? sentTexts.get(sentKey) : undefined
         if (sentMid !== undefined) {
           // 模型有时会在同一唤醒里把同一条提醒发两遍：这里只回放上次的 mid，不再真发
-          outcome = { returns: { ok: true, mid: sentMid, duplicate: true,
-            note: '本次唤醒已向该会话发送过相同内容，已跳过重复发送。' }, jobId }
+          outcome = {
+            returns: {
+              ok: true,
+              mid: sentMid,
+              duplicate: true,
+              note: '本次唤醒已向该会话发送过相同内容，已跳过重复发送。',
+            },
+            jobId,
+          }
         } else if (call.name === dshTool.name && options.dshTool) {
-          const wordJob = call.args.deliverWord === true && (call.args.action === 'start' || call.args.action === 'continue')
+          const wordJob =
+            call.args.deliverWord === true && (call.args.action === 'start' || call.args.action === 'continue')
           const source = call.args.sourceImage as { chatId?: unknown; mid?: unknown } | undefined
-          const sourceCurrent = source ? queriedImages.get(JSON.stringify([source.chatId, source.mid]))?.current() : undefined
-          const imageContextCurrent = (!incomingImages || incomingImages.current()) &&
-            [...queriedImages.values()].every(image => image.current())
+          const sourceCurrent = source
+            ? queriedImages.get(JSON.stringify([source.chatId, source.mid]))?.current()
+            : undefined
+          const imageContextCurrent =
+            (!incomingImages || incomingImages.current()) &&
+            [...queriedImages.values()].every((image) => image.current())
           if (wordJob && (source ? !sourceCurrent : imageReadFailed || (imagesUsed.size && !imageContextCurrent))) {
             throw new Error('作业图片未能读取，请向主人确认要求，再提交 Word 任务。')
           }
-          const selected = [...imagesUsed.values()].filter(ref => source
-            ? source.chatId === ref.chatId && source.mid === ref.mid : imagesUsed.size === 1)
-          const requirements = wordJob && files ? selected.flatMap(ref =>
-            currentImageMessage(provider, { ...ref, recalled: false }) ? files.readImage(ref).map(image =>
-              JSON.stringify({ 消息: ref.mid, 图片: image.index, 文字: image.text, 画面: image.description })) : []) : []
-          outcome = await options.dshTool(call.args, jobId, owner => {
-            linkImages(owner)
-            options.suspendDsh?.(messages.slice(), {
-              jobId: owner, callId: call.id, params: call.args,
-              deferredCallIds: reply.toolCalls.slice(index + 1).map(call => call.id),
-            }, parameterRetryUsed)
-            suspended = true
-          }, requirements.length ? requirements.join('\n') : undefined)
+          const selected = [...imagesUsed.values()].filter((ref) =>
+            source ? source.chatId === ref.chatId && source.mid === ref.mid : imagesUsed.size === 1,
+          )
+          const requirements =
+            wordJob && files
+              ? selected.flatMap((ref) =>
+                  currentImageMessage(provider, { ...ref, recalled: false })
+                    ? files
+                        .readImage(ref)
+                        .map((image) =>
+                          JSON.stringify({
+                            消息: ref.mid,
+                            图片: image.index,
+                            文字: image.text,
+                            画面: image.description,
+                          }),
+                        )
+                    : [],
+                )
+              : []
+          outcome = await options.dshTool(
+            call.args,
+            jobId,
+            (owner) => {
+              linkImages(owner)
+              options.suspendDsh?.(
+                messages.slice(),
+                {
+                  jobId: owner,
+                  callId: call.id,
+                  params: call.args,
+                  deferredCallIds: reply.toolCalls.slice(index + 1).map((call) => call.id),
+                },
+                parameterRetryUsed,
+              )
+              suspended = true
+            },
+            requirements.length ? requirements.join('\n') : undefined,
+          )
         } else if (call.name === rangeTool.name && options.chooseRange) {
           outcome = { returns: options.chooseRange(call.args), jobId: null }
         } else if (call.name === queryHistoryTool.name && options.queryHistory && isCurrentOwnerWake()) {
@@ -314,33 +446,53 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           let result: Record<string, unknown>
           if (!canQueryImages() || !llm.prepareImages || !readImages) {
             result = { ok: false, error: '当前会话无法按需读取 QQ 图片' }
-          } else if (typeof chatId !== 'string' || (!chatId.startsWith('group:') && !chatId.startsWith('private:')) ||
-                     typeof mid !== 'string' || !mid) {
+          } else if (
+            typeof chatId !== 'string' ||
+            (!chatId.startsWith('group:') && !chatId.startsWith('private:')) ||
+            typeof mid !== 'string' ||
+            !mid
+          ) {
             result = { ok: false, error: '请提供可读会话的 chatId 和消息 ID' }
           } else {
             const group = chatId.startsWith('group:')
             const sender = group ? undefined : chatId.slice('private:'.length)
-            const record = provider.readMessages(chatId).find(record => record.mid === mid && !record.recalled &&
-              (group || record.uid === sender))
-            const count = record?.segs.filter(type => type === 'image').length
+            const record = provider
+              .readMessages(chatId)
+              .find((record) => record.mid === mid && !record.recalled && (group || record.uid === sender))
+            const count = record?.segs.filter((type) => type === 'image').length
             if (!record || !count) {
               result = { ok: false, error: '找不到可读的含图消息，或消息已撤回' }
             } else {
-              const current = () => options.alive() && canQueryImages() &&
-                options.canRead?.(chatId) !== false && currentImageMessage(provider, record)
-              const prepared = await prepare([{
-                record, label: `${chatId} 的 QQ 消息 ${mid}`, count,
-                read: (limit, maxBytes) => readImages(record, limit, maxBytes, 'ownerQuery'),
-              }], llm, current, refresh === true)
-              const attached = current() ? prepared.blocks.filter(block => block.type === 'image').length : 0
+              const current = () =>
+                options.alive() &&
+                canQueryImages() &&
+                options.canRead?.(chatId) !== false &&
+                currentImageMessage(provider, record)
+              const prepared = await prepare(
+                [
+                  {
+                    record,
+                    label: `${chatId} 的 QQ 消息 ${mid}`,
+                    count,
+                    read: (limit, maxBytes) => readImages(record, limit, maxBytes, 'ownerQuery'),
+                  },
+                ],
+                llm,
+                current,
+                refresh === true,
+              )
+              const attached = current() ? prepared.blocks.filter((block) => block.type === 'image').length : 0
               const cached = current() ? prepared.cached : 0
               if (attached || cached) {
                 const key = JSON.stringify([chatId, mid])
                 queriedImages.set(key, { blocks: prepared.blocks, current })
                 result = { ok: true, chatId, mid, imageCount: count, attached, ...(cached ? { cached } : {}) }
               } else {
-                const details = prepared.blocks.flatMap(block => block.type === 'text' ? [block.text] : [])
-                result = { ok: false, error: current() && details.length ? details.join(' ') : '本轮未能读取这条消息的图片' }
+                const details = prepared.blocks.flatMap((block) => (block.type === 'text' ? [block.text] : []))
+                result = {
+                  ok: false,
+                  error: current() && details.length ? details.join(' ') : '本轮未能读取这条消息的图片',
+                }
               }
             }
           }
@@ -348,16 +500,39 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           outcome = { returns: result, jobId: null }
         } else {
           outcome = await runTool(call.name, call.args, {
-            provider, store, now, jobId, offlineSubscription, dshOwner: Boolean(options.dshTool),
-            alive: options.alive, isOwnerWake: isCurrentOwnerWake,
-            canResolvePlan: subscription => isCurrentOwnerWake() && wake.kind === 'master' &&
-              subscription.trigger.type === 'reply' && [wake, ...(wake.followups ?? [])].some(({ rec, subscriptionIds }) =>
-                subscriptionIds.includes(subscription.id) && !rec.recalled && rec.src === 'live' &&
-                rec.chatId === `private:${ownerUin}` && rec.uid === ownerUin &&
-                (!rec.replyTo || (subscription.trigger.type === 'reply' && rec.replyTo === subscription.trigger.mid))),
-            jobImages: files && canQueryImages() ? job => files.imageLinks(job).flatMap(ref =>
-              imageReference(ownerUin, selfUin, ref).key === ref.key && currentImageMessage(provider, { ...ref, recalled: false })
-                ? [{ chatId: ref.chatId, mid: ref.mid, at: ref.at }] : []) : undefined,
+            provider,
+            store,
+            now,
+            jobId,
+            offlineSubscription,
+            dshOwner: Boolean(options.dshTool),
+            alive: options.alive,
+            isOwnerWake: isCurrentOwnerWake,
+            canResolvePlan: (subscription) =>
+              isCurrentOwnerWake() &&
+              wake.kind === 'master' &&
+              subscription.trigger.type === 'reply' &&
+              [wake, ...(wake.followups ?? [])].some(
+                ({ rec, subscriptionIds }) =>
+                  subscriptionIds.includes(subscription.id) &&
+                  !rec.recalled &&
+                  rec.src === 'live' &&
+                  rec.chatId === `private:${ownerUin}` &&
+                  rec.uid === ownerUin &&
+                  (!rec.replyTo || (subscription.trigger.type === 'reply' && rec.replyTo === subscription.trigger.mid)),
+              ),
+            jobImages:
+              files && canQueryImages()
+                ? (job) =>
+                    files
+                      .imageLinks(job)
+                      .flatMap((ref) =>
+                        imageReference(ownerUin, selfUin, ref).key === ref.key &&
+                        currentImageMessage(provider, { ...ref, recalled: false })
+                          ? [{ chatId: ref.chatId, mid: ref.mid, at: ref.at }]
+                          : [],
+                      )
+                : undefined,
             // 定时唤醒没有来源会话，默认目标回落到主人私聊。
             chatId: wake.kind === 'scheduler' ? `private:${provider.ownerUin}` : wake.rec.chatId,
           })
@@ -371,8 +546,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           const key = `${call.name}:${error.field}`
           if (!parameterErrors.has(key)) freshParameterError = true
           parameterErrors.add(key)
-          returns = { ok: false, code: 'INVALID_TOOL_ARGUMENTS', field: error.field,
-            error: `${error.message}。请修正该字段后再调用。` }
+          returns = {
+            ok: false,
+            code: 'INVALID_TOOL_ARGUMENTS',
+            field: error.field,
+            error: `${error.message}。请修正该字段后再调用。`,
+          }
         } else {
           returns = { ok: false, error: messageOf(error) }
         }
@@ -392,16 +571,25 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       }
       options.checkpoint?.()
       const failed = returns.ok === false
-      const failureDetail = failed && typeof returns.error === 'string'
-        ? redact(returns.error).replace(/\s+/g, ' ').trim().slice(0, 200) : ''
-      const requestedJob = call.name === dshTool.name && typeof call.args.jobId === 'string' ? store.job(call.args.jobId) : null
+      const failureDetail =
+        failed && typeof returns.error === 'string'
+          ? redact(returns.error).replace(/\s+/g, ' ').trim().slice(0, 200)
+          : ''
+      const requestedJob =
+        call.name === dshTool.name && typeof call.args.jobId === 'string' ? store.job(call.args.jobId) : null
       if (failureDetail) lastFailure = { detail: failureDetail, jobId: requestedJob?.id ?? jobId }
-      const description = call.name === dshTool.name
-        ? [String(call.args.action), owner ?? (failed ? requestedJob?.id ?? jobId : null), failureDetail].filter(Boolean).join(' ')
-        : failed ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(call.args)}` : summarize(call.args, returns)
+      const description =
+        call.name === dshTool.name
+          ? [String(call.args.action), owner ?? (failed ? (requestedJob?.id ?? jobId) : null), failureDetail]
+              .filter(Boolean)
+              .join(' ')
+          : failed
+            ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(call.args)}`
+            : summarize(call.args, returns)
       log('tool', `${call.name}${failed ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
-      if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider))) sentToOwner = true
+      if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider)))
+        sentToOwner = true
       // 记下本次唤醒已发到各会话的文本，后续同文本调用直接跳过
       if (returns.ok !== false && sentKey && typeof returns.mid === 'string') sentTexts.set(sentKey, returns.mid)
       messages.push(toolMessage(call.id, returns))
@@ -419,7 +607,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       parameterRetryUsed = true
       log('round', '参数校验失败，保留一轮纠错机会')
     }
-    options.afterTools?.({ messages: messages.slice(), jobId, matchedSubscriptionIds: [...matchedSubscriptionIds], parameterRetryUsed })
+    options.afterTools?.({
+      messages: messages.slice(),
+      jobId,
+      matchedSubscriptionIds: [...matchedSubscriptionIds],
+      parameterRetryUsed,
+    })
   }
 
   log('stop', `${stopReason ?? `达到最大轮数 ${maxRounds}`}，停止`)
@@ -431,8 +624,12 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     if (lastFailure) lines.push(`最近一次工具失败：${lastFailure.detail}`)
     let text = lines.join('\n')
     try {
-      const final = await chat(options.llm(), `${system}\n\n工具执行已结束。直接给出已有结果，信息不足时说明已查到什么、还有什么没有完成。只依据本次请求及已取得的结果，不要调用工具，也不要把未执行的操作说成已完成。已通过工具给主人发送过的内容无需复述。`,
-        [], AbortSignal.timeout(FINAL_REPLY_TIMEOUT_MS))
+      const final = await chat(
+        options.llm(),
+        `${system}\n\n工具执行已结束。直接给出已有结果，信息不足时说明已查到什么、还有什么没有完成。只依据本次请求及已取得的结果，不要调用工具，也不要把未执行的操作说成已完成。已通过工具给主人发送过的内容无需复述。`,
+        [],
+        AbortSignal.timeout(FINAL_REPLY_TIMEOUT_MS),
+      )
       if (DSML_TAG.test(final.text)) log('error', '收尾答复包含 DSML 工具调用标记，已拦截')
       else if (!final.toolCalls.length && final.text.trim()) text = final.text.trim()
     } catch (error) {
@@ -475,18 +672,24 @@ function previouslyMatchedSubscriptions(messages: AgentMessage[], candidates: Re
 function wakeImageSources(provider: ChatProvider, wake: WakeCause): ImageInput[] {
   if (!provider.readImages) return []
   const readImages = provider.readImages.bind(provider)
-  const records = wake.kind === 'master'
-    ? [wake, ...(wake.followups ?? [])].map(({ rec }) => rec).filter(rec =>
-        rec.src === 'live' && rec.chatId === `private:${provider.ownerUin}` && rec.uid === provider.ownerUin)
-    : (wake.kind === 'batch' ? wake.items : wake.kind === 'judge' || wake.kind === 'subscription' ? [wake] : [])
-        .filter(item => {
-          const { rec } = item
-          if (rec.src === 'backfill') return rec.bf === 'restart' || rec.bf === 'reconnect'
-          return item.kind === 'judge' && item.subscriptionIds.length > 0
-        }).map(({ rec }) => rec)
+  const records =
+    wake.kind === 'master'
+      ? [wake, ...(wake.followups ?? [])]
+          .map(({ rec }) => rec)
+          .filter(
+            (rec) =>
+              rec.src === 'live' && rec.chatId === `private:${provider.ownerUin}` && rec.uid === provider.ownerUin,
+          )
+      : (wake.kind === 'batch' ? wake.items : wake.kind === 'judge' || wake.kind === 'subscription' ? [wake] : [])
+          .filter((item) => {
+            const { rec } = item
+            if (rec.src === 'backfill') return rec.bf === 'restart' || rec.bf === 'reconnect'
+            return item.kind === 'judge' && item.subscriptionIds.length > 0
+          })
+          .map(({ rec }) => rec)
   return records.flatMap((rec, index) => {
     if (rec.recalled) return []
-    const count = rec.segs?.filter(type => type === 'image').length ?? 0
+    const count = rec.segs?.filter((type) => type === 'image').length ?? 0
     if (!count) return []
     const label = rec.mid === null ? `本轮第 ${index + 1} 条消息` : `QQ 消息 ${rec.mid}`
     const source = rec.src === 'live' ? 'subscription' : undefined
@@ -533,7 +736,7 @@ function sentTextKey(name: string, args: Record<string, unknown>): string | null
  */
 function initialJobId(store: EntityStore, wake: WakeCause): string | null {
   if (wake.kind === 'batch') {
-    const jobs = new Set(wake.items.map(item => initialJobId(store, item)))
+    const jobs = new Set(wake.items.map((item) => initialJobId(store, item)))
     return jobs.size === 1 ? (jobs.values().next().value ?? null) : null
   }
   if (wake.kind === 'subscription') return wake.jobId

@@ -125,19 +125,21 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
     },
     listContacts() {
       const owner = access.ownerChatId()
-      const chatIds = [owner, ...access.list().filter((entry) => entry.read).map((entry) => entry.chatId)]
-      return chatIds.filter((chatId): chatId is string => Boolean(chatId)).map((chatId) => {
+      const sessions: { chatId: string; read: boolean; write: boolean }[] = access.list().filter(entry => entry.read || entry.write)
+      if (owner) sessions.unshift({ chatId: owner, read: true, write: true })
+      return sessions.map(({ chatId, read, write }) => {
         const kind = chatId.startsWith('group:') ? 'group' : 'private'
         const uin = kind === 'private' ? chatId.slice('private:'.length) : null
-        const name = uin ? readContext(feed, access, chatId, { uid: uin, limit: 1 })[0]?.nick : null
-        return { chatId, kind, name: name || chatId, uin, memberCount: null, ownerIn: chatId === owner }
+        const name = read && uin ? readContext(feed, access, chatId, { uid: uin, limit: 1 })[0]?.nick : null
+        return { chatId, kind, name: name || chatId, uin, memberCount: null, ownerIn: chatId === owner,
+          canRead: read === true, canWrite: write === true }
       })
     },
     async searchContacts(keyword) {
       const contacts = provider.listContacts()
       const matches = (name: string, chatId: string) =>
         name.toLowerCase().includes(keyword) || chatId.includes(keyword)
-      if (!contacts.some(contact => contact.kind === 'group') || /^(?:group:|private:|\d+$)/.test(keyword)) {
+      if (!contacts.some(contact => contact.kind === 'group' && contact.canRead) || /^(?:group:|private:|\d+$)/.test(keyword)) {
         return contacts.filter(contact => matches(contact.name, contact.chatId))
       }
       const { target, isCurrent } = await verifyEndpoint()
@@ -145,19 +147,20 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
       if (!isCurrent()) return []
       if (!Array.isArray(groups)) throw new Error('OneBot 返回的群列表无效')
       const names = new Map(groups.map(group => [`group:${String(group?.group_id)}`, String(group?.group_name ?? '')]))
-      return contacts.flatMap(contact => {
-        if (!access.canRead(contact.chatId)) return []
-        const name = names.get(contact.chatId) || contact.name
+      return provider.listContacts().flatMap(contact => {
+        const name = (contact.canRead ? names.get(contact.chatId) : undefined) || contact.name
         return matches(name, contact.chatId) ? [{ ...contact, name }] : []
       })
     },
     async listMembers(chatId) {
       const id = targetId(chatId, 'group')
-      if (id === null || !access.canRead(chatId)) return null
+      if (id === null) return null
+      if (!access.canRead(chatId)) throw new Error(`会话未开启读权限，无法查看群成员：${chatId}`)
       const { target, isCurrent } = await verifyEndpoint()
-      if (!access.canRead(chatId)) return null
+      if (!access.canRead(chatId)) throw new Error(`会话未开启读权限，无法查看群成员：${chatId}`)
       const data = await action(target, 'get_group_member_list', { group_id: id })
-      if (!isCurrent() || !access.canRead(chatId)) return null
+      if (!isCurrent()) return null
+      if (!access.canRead(chatId)) throw new Error(`会话未开启读权限，无法查看群成员：${chatId}`)
       if (!Array.isArray(data)) throw new Error('OneBot 返回的群成员列表无效')
       return data.flatMap((member) => {
         const uin = String(member?.user_id ?? '')
