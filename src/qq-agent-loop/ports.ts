@@ -49,6 +49,9 @@ export interface Contact {
   memberCount: number | null
   /** master 是否在这个会话里（主人私聊恒为 true）。 */
   ownerIn: boolean
+  /** 会话的读写权限。群成员条目和未提供权限信息的适配层可省略。 */
+  canRead?: boolean
+  canWrite?: boolean
 }
 
 /** ChatProvider：agent-loop 眼里的 QQ。实现方负责保证各方法的返回形状一致。 */
@@ -65,9 +68,9 @@ export interface ChatProvider {
   notifyTyping?(chatId: string, isReplyPending: () => boolean): Promise<void>
   /** 订阅新消息事件；返回退订函数。每条消息回调一次，形状与 feed 落盘记录一致。 */
   onMessage(handler: (rec: FeedRecord) => void): () => void
-  /** 列出机器人所在且可读的会话（群 + 私聊）。 */
+  /** 列出具有读权限或写权限的会话。 */
   listContacts(): Contact[]
-  /** 按名称或 ID 查找可读会话，网关可补充群名。 */
+  /** 按名称或 ID 查找会话，仅有写权限的会话只按 ID 匹配。 */
   searchContacts?(keyword: string): Promise<Contact[]>
   /** 展开某个群的成员；会话不存在或不是群时返回 null。 */
   listMembers(chatId: string): Contact[] | null | Promise<Contact[] | null>

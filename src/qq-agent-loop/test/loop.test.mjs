@@ -271,7 +271,7 @@ test('订阅判定按需查消息，当前订阅命中前无法重复发送旧�
   assert.doesNotMatch(scheduledPrompt, /当前会话的最近消息|可代ppt|别的消息/)
 })
 
-test('会话列表标注只读会话，避免助手误以为能发消息', async () => {
+test('buildUserPrompt 独立标注会话的读权限和写权限', async () => {
   const [{ buildUserPrompt }, { createStore }] = await Promise.all([
     loadModule('qq-agent-loop/prompt'), loadModule('qq-agent-loop/store'),
   ])
@@ -285,12 +285,53 @@ test('会话列表标注只读会话，避免助手误以为能发消息', async
     readMessages: () => [],
   }
   const wake = { kind: 'scheduler', schedulerId: 'sch-1', jobId: null, triggerAction: '检查群消息' }
-  const build = canWrite => buildUserPrompt({ provider, store: createStore(now), wake, now: now(), canWrite })
-  const prompt = build(chatId => chatId === 'group:1')
-  assert.match(prompt, /group:1 · 群聊 · 40 人 · 主人在群 · 可发：通知群/)
-  assert.match(prompt, /group:2 · 群聊 · 8 人 · 只读（不能发消息）：闲聊群/)
-  // 不传 canWrite 时不标注，模拟世界和旧调用方保持原样
-  assert.doesNotMatch(build(undefined), /可发|只读/)
+  const build = (permissions = {}) => buildUserPrompt({ provider, store: createStore(now), wake, now: now(), ...permissions })
+  const canRead = chatId => chatId === 'group:1'
+  const canWrite = chatId => chatId === 'group:2'
+  const prompt = build({ canRead, canWrite })
+  assert.match(prompt, /group:1 · 群聊 · 40 人 · 主人在群 · 可读 · 不可发：通知群/)
+  assert.match(prompt, /group:2 · 群聊 · 8 人 · 不可读 · 可发：闲聊群/)
+  assert.doesNotMatch(build({ canRead }), /可发/)
+  assert.doesNotMatch(build({ canWrite }), /可读/)
+  assert.doesNotMatch(build(), /可读|可发/)
+})
+
+test('会话列表在每次唤醒时把最新读写权限传给模型', async (t) => {
+  const [{ createAgentLoop }, { createMockQQ }] = await Promise.all([
+    loadModule('qq-agent-loop/index'), loadModule('mock-qq/index'),
+  ])
+  let clock = 1_700_000_000_000
+  const now = () => clock
+  const mock = createMockQQ(now)
+  const prompts = []
+  let readableGroup = 'group:30001'
+  let writableGroup = 'group:30001'
+  const agent = createAgentLoop({
+    provider: mock.provider,
+    now,
+    log() {},
+    canRead: chatId => chatId === 'private:10000' || chatId === readableGroup,
+    canWrite: chatId => chatId === 'private:10000' || chatId === writableGroup,
+    llm: () => ({ async chat({ messages }) {
+      prompts.push(messages[0].content[0].text)
+      return say('')
+    } }),
+  })
+  t.after(() => agent.close())
+  mock.setAgent(rec => agent.handle(rec))
+
+  assert.ok(mock.send('private:10000', '10000', '哪些群可以发消息？'))
+  await agent.idle()
+  assert.match(prompts[0], /group:30001 · 群聊[^\n]* · 可读 · 可发：/)
+  assert.match(prompts[0], /group:30002 · 群聊[^\n]* · 不可读 · 不可发：/)
+
+  readableGroup = 'group:30002'
+  writableGroup = 'group:30002'
+  clock += 1_000
+  assert.ok(mock.send('private:10000', '10000', '现在呢？'))
+  await agent.idle()
+  assert.match(prompts[1], /group:30001 · 群聊[^\n]* · 不可读 · 不可发：/)
+  assert.match(prompts[1], /group:30002 · 群聊[^\n]* · 可读 · 可发：/)
 })
 
 test('同一次唤醒里重复发送相同内容只发一次', async () => {
@@ -930,7 +971,66 @@ test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错
   await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
 })
 
-test('真实 QQ 网关的私聊和群聊都收到转换后的纯文本', async (t) => {
+test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员查询明确提示读权限不足', async () => {
+  const [{ createLiveChatProvider }, { runWake }, { createStore }] = await Promise.all([
+    loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+  ])
+  const ownerChat = 'private:8000'
+  const entries = [
+    { chatId: 'group:30001', read: true, write: false },
+    { chatId: 'group:30002', read: true, write: true },
+    { chatId: 'group:30003', read: false, write: true },
+    { chatId: 'private:8001', read: false, write: true },
+    { chatId: 'group:30004', read: false, write: false },
+  ]
+  const access = {
+    ownerChatId: () => ownerChat,
+    list: () => entries,
+    canRead: chatId => chatId === ownerChat || entries.some(entry => entry.chatId === chatId && entry.read),
+    canWrite: chatId => chatId === ownerChat || entries.some(entry => entry.chatId === chatId && entry.write),
+  }
+  const now = () => 1795677796000
+  const { provider } = createLiveChatProvider({
+    runtime: { access, feed: { read(chatId) {
+      assert.equal(chatId, ownerChat, '只允许从历史中读取主人的昵称')
+      return [{ nick: '主人昵称' }]
+    } } },
+    account: () => ({ botQQ: '9999', userQQ: '8000' }),
+    active: () => true,
+    endpoint: () => ({}),
+  })
+  let prompt
+  let results
+  const llm = { async chat({ messages }) {
+    if (messages.length === 1) {
+      prompt = messages[0].content[0].text
+      return { text: '', toolCalls: [
+        call('queryContacts', {}, 'contacts-all'),
+        call('queryContacts', { keyword: 'group:30003' }, 'contacts-id'),
+        call('queryContacts', { chatId: 'group:30003' }, 'contacts-members'),
+      ] }
+    }
+    results = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content[0].text))
+    return say('')
+  } }
+  assert.equal(await runWake({ provider, store: createStore(now), now, alive: () => true, log() {}, llm: () => llm },
+    { kind: 'scheduler', schedulerId: 'sch-1', jobId: null, triggerAction: '检查会话权限' }), true)
+  assert.match(prompt, /private:8000 · 私聊 · 主人 · 可读 · 可发：主人昵称/)
+  assert.match(prompt, /group:30001 · 群聊 · 可读 · 不可发：/)
+  assert.match(prompt, /group:30002 · 群聊 · 可读 · 可发：/)
+  assert.match(prompt, /group:30003 · 群聊 · 不可读 · 可发：group:30003/)
+  assert.match(prompt, /private:8001 · 私聊 · 不可读 · 可发：private:8001/)
+  assert.doesNotMatch(prompt, /group:30004/)
+  assert.deepEqual(results[0].chats.map(({ chatId, canRead, canWrite }) => [chatId, canRead, canWrite]), [
+    [ownerChat, true, true], ['group:30001', true, false], ['group:30002', true, true],
+    ['group:30003', false, true], ['private:8001', false, true],
+  ])
+  assert.deepEqual(results[1].chats, [results[0].chats.find(contact => contact.chatId === 'group:30003')])
+  assert.deepEqual(results[2], { ok: false, error: '会话未开启读权限，无法查看群成员：group:30003' })
+  assert.deepEqual(provider.readMessages('private:8001'), [])
+})
+
+test('真实 QQ 网关的私聊和仅写群聊都收到转换后的纯文本', async (t) => {
   const { createLiveChatProvider } = await loadModule('onebot/chat-provider')
   const account = { botQQ: '9999', userQQ: '8000' }
   const sent = []
@@ -944,7 +1044,7 @@ test('真实 QQ 网关的私聊和群聊都收到转换后的纯文本', async (
     account: () => account,
     endpoint: () => ({ httpUrl: 'https://gateway.test', httpToken: 'test-token' }),
     active: () => true,
-    runtime: { access: { canRead: () => true, canWrite: chatId => chatId !== 'group:30002' },
+    runtime: { access: { canRead: chatId => chatId === 'private:8000', canWrite: chatId => chatId !== 'group:30002' },
       feed: { append() {} } },
   })
   const markdown = [
