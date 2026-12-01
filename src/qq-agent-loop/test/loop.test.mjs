@@ -971,7 +971,7 @@ test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错
   await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
 })
 
-test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员查询明确提示读权限不足', async () => {
+test('真实 QQ 提示词和联系人查询显示全部授权会话的名称，群成员查询仍要求读权限', async (t) => {
   const [{ createLiveChatProvider }, { runWake }, { createStore }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
   ])
@@ -990,14 +990,35 @@ test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员�
     canWrite: chatId => chatId === ownerChat || entries.some(entry => entry.chatId === chatId && entry.write),
   }
   const now = () => 1795677796000
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const path = new URL(input).pathname
+    requests.push(path)
+    const ok = data => Response.json({ status: 'ok', data })
+    switch (path) {
+      case '/get_login_info': return ok({ user_id: 9999 })
+      case '/get_group_list': return ok([
+        { group_id: 30001, group_name: '课程群' },
+        { group_id: 30002, group_name: '讨论群' },
+        { group_id: 30003, group_name: '通知群' },
+        { group_id: 30004, group_name: '未授权群' },
+      ])
+      case '/get_friend_list': return ok([{ user_id: 8000, remark: '', nickname: '' }])
+      case '/get_stranger_info':
+        assert.equal(JSON.parse(options.body).user_id, 8001)
+        return ok({ user_id: 8001, nickname: '私聊联系人' })
+      default: assert.fail(path)
+    }
+  })
   const { provider } = createLiveChatProvider({
     runtime: { access, feed: { read(chatId) {
       assert.equal(chatId, ownerChat, '只允许从历史中读取主人的昵称')
       return [{ nick: '主人昵称' }]
     } } },
-    account: () => ({ botQQ: '9999', userQQ: '8000' }),
+    account: () => account,
     active: () => true,
-    endpoint: () => ({}),
+    endpoint: () => ({ httpUrl: 'https://gateway.test' }),
   })
   let prompt
   let results
@@ -1008,6 +1029,7 @@ test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员�
         call('queryContacts', {}, 'contacts-all'),
         call('queryContacts', { keyword: 'group:30003' }, 'contacts-id'),
         call('queryContacts', { chatId: 'group:30003' }, 'contacts-members'),
+        call('queryContacts', { keyword: '通知群' }, 'contacts-name'),
       ] }
     }
     results = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content[0].text))
@@ -1016,17 +1038,19 @@ test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员�
   assert.equal(await runWake({ provider, store: createStore(now), now, alive: () => true, log() {}, llm: () => llm },
     { kind: 'scheduler', schedulerId: 'sch-1', jobId: null, triggerAction: '检查会话权限' }), true)
   assert.match(prompt, /private:8000 · 私聊 · 主人 · 可读 · 可发：主人昵称/)
-  assert.match(prompt, /group:30001 · 群聊 · 可读 · 不可发：/)
-  assert.match(prompt, /group:30002 · 群聊 · 可读 · 可发：/)
-  assert.match(prompt, /group:30003 · 群聊 · 不可读 · 可发：group:30003/)
-  assert.match(prompt, /private:8001 · 私聊 · 不可读 · 可发：private:8001/)
-  assert.doesNotMatch(prompt, /group:30004/)
-  assert.deepEqual(results[0].chats.map(({ chatId, canRead, canWrite }) => [chatId, canRead, canWrite]), [
-    [ownerChat, true, true], ['group:30001', true, false], ['group:30002', true, true],
-    ['group:30003', false, true], ['private:8001', false, true],
+  assert.match(prompt, /group:30001 · 群聊 · 可读 · 不可发：课程群/)
+  assert.match(prompt, /group:30002 · 群聊 · 可读 · 可发：讨论群/)
+  assert.match(prompt, /group:30003 · 群聊 · 不可读 · 可发：通知群/)
+  assert.match(prompt, /private:8001 · 私聊 · 不可读 · 可发：私聊联系人/)
+  assert.doesNotMatch(prompt, /group:30004|未授权群/)
+  assert.deepEqual(results[0].chats.map(({ chatId, name, canRead, canWrite }) => [chatId, name, canRead, canWrite]), [
+    [ownerChat, '主人昵称', true, true], ['group:30001', '课程群', true, false], ['group:30002', '讨论群', true, true],
+    ['group:30003', '通知群', false, true], ['private:8001', '私聊联系人', false, true],
   ])
   assert.deepEqual(results[1].chats, [results[0].chats.find(contact => contact.chatId === 'group:30003')])
   assert.deepEqual(results[2], { ok: false, error: '会话未开启读权限，无法查看群成员：group:30003' })
+  assert.deepEqual(results[3], results[1])
+  assert.equal(requests.filter(path => path === '/get_group_list').length, 1)
   assert.deepEqual(provider.readMessages('private:8001'), [])
 })
 
@@ -1090,7 +1114,10 @@ test('QQ 私聊的已发送回复进入下一次唤醒历史，自发消息不�
   let accepted = true
   let mid = 41
   t.mock.method(globalThis, 'fetch', async input => {
-    if (new URL(input).pathname === '/get_login_info') return Response.json({ status: 'ok', data: { user_id: 9999 } })
+    const path = new URL(input).pathname
+    if (path === '/get_login_info') return Response.json({ status: 'ok', data: { user_id: 9999 } })
+    if (path === '/get_friend_list') return Response.json({ status: 'ok', data: [] })
+    assert.equal(path, '/send_private_msg')
     return accepted ? Response.json({ status: 'ok', data: { message_id: ++mid } }) :
       Response.json({ status: 'failed', retcode: 100, message: '发送失败' })
   })

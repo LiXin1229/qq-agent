@@ -70,7 +70,9 @@ export interface ChatProvider {
   onMessage(handler: (rec: FeedRecord) => void): () => void
   /** 列出具有读权限或写权限的会话。 */
   listContacts(): Contact[]
-  /** 按名称或 ID 查找会话，仅有写权限的会话只按 ID 匹配。 */
+  /** 为当前有读权限或写权限的会话补全显示名。 */
+  resolveContacts?(): Promise<Contact[]>
+  /** 按名称或 ID 查找会话。 */
   searchContacts?(keyword: string): Promise<Contact[]>
   /** 展开某个群的成员；会话不存在或不是群时返回 null。 */
   listMembers(chatId: string): Contact[] | null | Promise<Contact[] | null>

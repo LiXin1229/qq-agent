@@ -63,7 +63,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   {
     name: 'queryContacts',
     description:
-      '查询有读权限或写权限的会话及其 canRead、canWrite。无参数时列出全部授权会话，传 keyword 可按名字或 ID 查询（仅写会话只按 ID 匹配）。传 chatId 时仅查询有读权限的群成员。',
+      '查询有读权限或写权限的会话，返回会话 ID、名称和 canRead、canWrite。无参数时列出全部授权会话，传 keyword 可按名称或 ID 查询。传 chatId 时仅查询有读权限的群成员。',
     parameters: {
       type: 'object',
       properties: {
@@ -319,10 +319,13 @@ async function queryContacts(args: Record<string, unknown>, runtime: ToolRuntime
     return ok({ chatId, members: members.map(contactView) })
   }
   const keyword = asText(args.keyword).toLowerCase()
-  const chats = keyword && runtime.provider.searchContacts
-    ? await runtime.provider.searchContacts(keyword)
-    : runtime.provider.listContacts()
-      .filter((contact) => !keyword || contact.name.toLowerCase().includes(keyword) || contact.chatId.toLowerCase().includes(keyword))
+  const { provider } = runtime
+  if (!provider.resolveContacts && keyword && provider.searchContacts) {
+    return ok({ chats: (await provider.searchContacts(keyword)).map(contactView) })
+  }
+  const contacts = provider.resolveContacts ? await provider.resolveContacts() : provider.listContacts()
+  const chats = contacts.filter(contact =>
+    !keyword || contact.name.toLowerCase().includes(keyword) || contact.chatId.toLowerCase().includes(keyword))
   return ok({ chats: chats.map(contactView) })
 }
 

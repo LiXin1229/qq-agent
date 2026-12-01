@@ -23,6 +23,8 @@ export interface SessionContact {
 
 const ACTION_TIMEOUT_MS = 5000
 const SESSION_LIST_TIMEOUT_MS = 15000
+const CONTACT_LOOKUP_TIMEOUT_MS = 2500
+const CONTACT_CACHE_MS = 30000
 const IMAGE_TIMEOUT_MS = 8000
 const FILE_TIMEOUT_MS = 120000
 
@@ -41,6 +43,22 @@ async function action(endpoint: OneBotEndpoint, name: string, payload: Record<st
     throw new Error(failText(result))
   }
   return result.data
+}
+
+async function fetchSessionContacts(target: OneBotEndpoint, kind: 'group' | 'private', selfUin: string,
+  timeoutMs: number, signal?: AbortSignal): Promise<SessionContact[]> {
+  const group = kind === 'group'
+  const data = await action(target, group ? 'get_group_list' : 'get_friend_list', {}, signal, timeoutMs)
+  if (!Array.isArray(data)) throw new Error(group ? 'QQ 网关返回的群列表无效' : 'QQ 网关返回的好友列表无效')
+  return data.flatMap((entry): SessionContact[] => {
+    const id = String((group ? entry?.group_id : entry?.user_id) ?? '')
+    const chatId = `${kind}:${id}`
+    if (targetId(chatId, kind) === null || (!group && id === selfUin)) return []
+    const nickname = typeof entry.nickname === 'string' ? entry.nickname.trim() : ''
+    const label = group ? entry.group_name : entry.remark
+    const name = (typeof label === 'string' ? label.trim() : '') || nickname || id
+    return [{ chatId, name, ...(nickname && nickname !== name ? { nickname } : {}) }]
+  })
 }
 
 /** 连接 Agent 和已授权的真实 QQ 会话，实时事件由消息存储入口分发。 */
@@ -66,6 +84,43 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
     if (String(login?.user_id ?? '') !== currentAccount.botQQ) throw new Error('OneBot HTTP 登录号与机器人 QQ 不一致')
     if (!isCurrent()) throw new Error('QQ 连接配置已变更')
     return { target, isCurrent }
+  }
+
+  let contactLookup: {
+    account: ReturnType<LiveChatOptions['account']>
+    target: OneBotEndpoint
+    chatIds: string
+    expiresAt: number
+    names: Promise<Map<string, string>>
+  } | undefined
+
+  async function fetchContactNames(contacts: ReturnType<ChatProvider['listContacts']>) {
+    const signal = AbortSignal.timeout(CONTACT_LOOKUP_TIMEOUT_MS)
+    const names = new Map<string, string>()
+    const verified = await verifyEndpoint(signal).catch(() => undefined)
+    if (!verified) return names
+    const { target, isCurrent } = verified
+    const allowed = new Set(contacts.map(contact => contact.chatId))
+    const kinds = new Set(contacts.map(contact => contact.kind))
+    await Promise.all([...kinds].map(async kind => {
+      const directory = await fetchSessionContacts(target, kind, provider.selfUin, CONTACT_LOOKUP_TIMEOUT_MS, signal)
+        .catch(() => [])
+      for (const { chatId, name } of directory) {
+        if (allowed.has(chatId) && chatId !== `${kind}:${name}`) names.set(chatId, name)
+      }
+    }))
+    if (!isCurrent()) return new Map<string, string>()
+
+    await Promise.all(contacts.map(async ({ chatId, kind, name, uin }) => {
+      if (kind !== 'private' || name !== chatId || names.has(chatId) || !uin || uin === provider.selfUin ||
+          !(access.canRead(chatId) || access.canWrite(chatId)) || signal.aborted) return
+      const info = await action(target, 'get_stranger_info', { user_id: Number(uin) }, signal)
+        .catch(() => null) as { user_id?: unknown; nickname?: unknown } | null
+      if (String(info?.user_id) === uin && typeof info?.nickname === 'string' && info.nickname.trim()) {
+        names.set(chatId, info.nickname.trim())
+      }
+    }))
+    return isCurrent() ? names : new Map<string, string>()
   }
 
   const provider: ChatProvider = {
@@ -135,22 +190,23 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
           canRead: read === true, canWrite: write === true }
       })
     },
-    async searchContacts(keyword) {
+    async resolveContacts() {
       const contacts = provider.listContacts()
-      const matches = (name: string, chatId: string) =>
-        name.toLowerCase().includes(keyword) || chatId.includes(keyword)
-      if (!contacts.some(contact => contact.kind === 'group' && contact.canRead) || /^(?:group:|private:|\d+$)/.test(keyword)) {
-        return contacts.filter(contact => matches(contact.name, contact.chatId))
+      const currentAccount = account()
+      const target = endpoint()
+      if (!agentActive() || !target.httpUrl || contacts.length === 0) return contacts
+      const chatIds = contacts.map(contact => contact.chatId).sort().join(',')
+      if (!contactLookup || contactLookup.account !== currentAccount || contactLookup.chatIds !== chatIds ||
+          contactLookup.target.httpUrl !== target.httpUrl || contactLookup.target.httpToken !== target.httpToken ||
+          contactLookup.expiresAt <= Date.now()) {
+        contactLookup = { account: currentAccount, target, chatIds, expiresAt: Date.now() + CONTACT_CACHE_MS,
+          names: fetchContactNames(contacts) }
       }
-      const { target, isCurrent } = await verifyEndpoint()
-      const groups = await action(target, 'get_group_list', {})
-      if (!isCurrent()) return []
-      if (!Array.isArray(groups)) throw new Error('OneBot 返回的群列表无效')
-      const names = new Map(groups.map(group => [`group:${String(group?.group_id)}`, String(group?.group_name ?? '')]))
-      return provider.listContacts().flatMap(contact => {
-        const name = (contact.canRead ? names.get(contact.chatId) : undefined) || contact.name
-        return matches(name, contact.chatId) ? [{ ...contact, name }] : []
-      })
+      const names = await contactLookup.names
+      const current = endpoint()
+      if (!agentActive() || account() !== currentAccount || current.httpUrl !== target.httpUrl ||
+          current.httpToken !== target.httpToken) return provider.listContacts()
+      return provider.listContacts().map(contact => ({ ...contact, name: names.get(contact.chatId) ?? contact.name }))
     },
     async listMembers(chatId) {
       const id = targetId(chatId, 'group')
@@ -274,19 +330,9 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
     provider,
     async listSessionContacts(kind: 'group' | 'private'): Promise<SessionContact[]> {
       const { target, isCurrent } = await verifyEndpoint(undefined, active)
-      const group = kind === 'group'
-      const data = await action(target, group ? 'get_group_list' : 'get_friend_list', {}, undefined, SESSION_LIST_TIMEOUT_MS)
+      const contacts = await fetchSessionContacts(target, kind, provider.selfUin, SESSION_LIST_TIMEOUT_MS)
       if (!isCurrent()) throw new Error('QQ 连接配置已变更')
-      if (!Array.isArray(data)) throw new Error(group ? 'QQ 网关返回的群列表无效' : 'QQ 网关返回的好友列表无效')
-      return data.flatMap((entry): SessionContact[] => {
-        const id = String((group ? entry?.group_id : entry?.user_id) ?? '')
-        const chatId = `${kind}:${id}`
-        if (targetId(chatId, kind) === null || (!group && id === provider.selfUin)) return []
-        const nickname = typeof entry.nickname === 'string' ? entry.nickname.trim() : ''
-        const label = group ? entry.group_name : entry.remark
-        const name = (typeof label === 'string' ? label.trim() : '') || nickname || id
-        return [{ chatId, name, ...(nickname && nickname !== name ? { nickname } : {}) }]
-      })
+      return contacts
     },
     async historyPage(chatId: string, _seq: number | undefined, count: number, messageId?: number) {
       if (!access.canRead(chatId)) return []

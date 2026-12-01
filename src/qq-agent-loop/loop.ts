@@ -130,6 +130,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   let askingPlan = false
   let parameterRetryUsed = options.resume?.parameterRetryUsed ?? false
   const parameterErrors = new Set<string>()
+  const contacts = provider.resolveContacts ? await provider.resolveContacts() : undefined
+  if (!options.alive()) return false
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = [
     {
@@ -139,6 +141,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           type: 'text',
           text: buildUserPrompt({
             provider,
+            contacts,
             store,
             wake,
             now: now(),

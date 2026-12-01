@@ -3,8 +3,8 @@
 // 每次唤醒都重新拼一份「现场」：会话列表、最近消息、任务、订阅、本条消息、触发来源。
 // 不做跨轮缓存，保证模型看到的状态和仓库里的实体一致（调试时也更容易复现）。
 
-import type { ChatProvider } from './ports.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
+import type { ChatProvider, Contact } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { Subscription, WakeCause } from './types.js'
 import { DEFAULT_TIMEZONE, formatZoned } from './cron.js'
@@ -104,6 +104,7 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
  */
 export function buildUserPrompt(input: {
   provider: ChatProvider
+  contacts?: Contact[]
   store: EntityStore
   wake: WakeCause
   now: number
@@ -132,7 +133,7 @@ export function buildUserPrompt(input: {
     if (quoted.recalled) return { mid: message.replyTo, status: '原消息已撤回' }
     return { mid: quoted.mid, nick: quoted.nick, uid: quoted.uid, text: quoted.text }
   }
-  const contacts = provider.listContacts()
+  const contacts = input.contacts ?? provider.listContacts()
   const lines: string[] = []
 
   lines.push('# 现在（北京时间）', fmtTime(now), '')
