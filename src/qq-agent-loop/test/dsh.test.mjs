@@ -102,6 +102,33 @@ function toolResult(messages, callId) {
   return JSON.parse(message.content[0].text)
 }
 
+test('拒绝把明确的 QQ 转发塞进 DSH 订阅，允许同一任务独立创建两条订阅', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  const common = { jobId: 'job-1', scope: [{ kind: 'private', chatId: 'private:301' }],
+    trigger: { type: 'keyword', keywords: [] } }
+  f.calls({ id: 'create', name: 'job', args: { name: '记录并转发消息', state: 'running' } })
+  f.calls({ id: 'mixed', name: 'subscription', args: { ...common, title: '记录并转发', dshContinue: true,
+    triggerAction: '把私聊消息写入记录.md；把原文原封不动发到测试群（group:300），不改写。' } },
+  { id: 'mixed-tool', name: 'subscription', args: { ...common, title: '记录并通知', dshContinue: true,
+    triggerAction: '写入记录.md，再用 sendMessage 通知目标群。' } })
+  await f.message('收到私聊就记录并转发')
+  assert.match(toolResult(f.requests.at(-1), 'mixed').error, /拆成两条/)
+  assert.match(toolResult(f.requests.at(-1), 'mixed-tool').error, /拆成两条/)
+  assert.deepEqual(f.agent.snapshot().subscriptions, [])
+
+  f.calls({ id: 'write', name: 'subscription', args: { ...common, title: '写入记录', dshContinue: true,
+    triggerAction: '把 private:301 发来的消息追加到记录.md' } },
+  { id: 'forward', name: 'subscription', args: { ...common, title: '发到测试群',
+    triggerAction: '用 sendMessage 把原文发到测试群（group:300）' } })
+  await f.message('将处理动作拆成两条')
+  const [write, forward] = f.agent.snapshot().subscriptions
+  assert.equal(write.jobId, forward.jobId)
+  assert.notEqual(write.id, forward.id)
+  assert.equal(toolResult(f.requests.at(-1), 'write').dshContinue, true)
+  assert.equal(toolResult(f.requests.at(-1), 'forward').dshContinue, undefined)
+})
+
 test('新 DSH 任务可先订阅，初始化期间命中的私聊在初始化成功后续跑', async t => {
   const f = fixture()
   t.after(() => f.agent.close())

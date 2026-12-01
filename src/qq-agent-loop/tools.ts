@@ -226,7 +226,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         once: { type: 'boolean', description: '只触发一次？默认 false' },
         triggerAction: { type: 'string', description: '命中后交给 agent 的下一步指令，例如「通知 master」' },
-        dshContinue: { type: 'boolean', description: '主人在实时私聊明确要求订阅命中后通过 DSH 执行时传 true，须传现有 jobId。新任务可先创建，首次 DSH 成功后自动接上。triggerAction 写主人授权的具体操作。' },
+        dshContinue: { type: 'boolean', description: '主人在实时私聊明确要求订阅命中后通过 DSH 执行时传 true，须传现有 jobId。triggerAction 只写工作区操作。转发或通知 QQ 时，再调用一次 subscription 创建普通订阅，省略 dshContinue。新任务可先创建，首次 DSH 成功后自动接上。' },
       },
       additionalProperties: false,
     },
@@ -587,6 +587,11 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
   let dshContinue: Subscription['dshContinue']
   if (args.dshContinue === true) {
     if (!runtime.isOwnerWake?.() || !runtime.dshOwner) return fail('仅主人实时私聊可设置 DSH 续跑订阅')
+    // 拒绝明确的 QQ 发送指令，避免把转发交给没有 QQ 工具的 DSH 会话。
+    if (/(?:调用|使用|用)\s*[`「“]?sendMessage\b/i.test(triggerAction) ||
+        /(?:发送|转发|发)(?:到|至|给)[^，。；！？\r\n]{0,80}\b(?:group|private):[1-9]\d*\b/i.test(triggerAction)) {
+      return fail('DSH 续跑订阅只能处理工作区操作。请拆成两条：本条仅保留 DSH 动作；另建普通订阅用 sendMessage 发送到 QQ。两条均创建成功后再确认。')
+    }
     const job = runtime.store.job(asText(args.jobId))
     if (!job || !canSeeJob(runtime, job)) return fail('请指定当前账号下的任务 jobId')
     const account = { ownerUin: runtime.provider.ownerUin, botUin: runtime.provider.selfUin }
