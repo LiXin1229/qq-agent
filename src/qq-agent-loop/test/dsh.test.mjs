@@ -102,6 +102,43 @@ function toolResult(messages, callId) {
   return JSON.parse(message.content[0].text)
 }
 
+test('新 DSH 任务可先订阅，初始化期间命中的私聊在初始化成功后续跑', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  f.calls({ id: 'new-job', name: 'job', args: { name: '作业清单', state: 'running' } })
+  f.calls({ id: 'bind', name: 'subscription', args: { title: '私聊新作业', jobId: 'job-1', dshContinue: true,
+    scope: [{ kind: 'private', chatId: 'private:301' }], trigger: { type: 'semantic', instruction: '新作业' },
+    triggerAction: '把后续作业写入作业清单.md' } })
+  f.calls({ id: 'init', name: 'dshSession', args: { action: 'start', jobId: 'job-1', task: '初始化作业清单.md' } })
+  await f.message('从现在开始把私聊作业写进清单')
+  assert.deepEqual(toolResult(f.requests.at(-1), 'bind'), { ok: true, id: 'sub-1', dshContinue: true, awaitingDsh: true })
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, undefined)
+
+  f.calls({ id: 'hit', name: 'triggerSubscription', args: { id: 'sub-1', messageId: '3116' } })
+  await f.group('3116', '数据库课后习题 P116', { kind: 'private', chatId: 'private:301' })
+  assert.equal(toolResult(f.requests.at(-1), 'hit').dshQueued, true)
+  assert.equal(f.submitted.length, 1)
+  f.runs[0].resolve({ state: 'failed', text: '初始化失败' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.submitted.length, 1)
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, undefined)
+
+  await f.message('重试初始化', { action: 'continue', jobId: 'job-1', task: '初始化作业清单.md' })
+  f.runs[1].resolve({ state: 'done', text: '清单已初始化' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, 'dsh-1')
+  assert.equal(f.submitted.length, 3)
+  assert.equal(f.submitted[2].sessionId, 'dsh-1')
+  assert.match(f.submitted[2].text, /数据库课后习题 P116/)
+  f.runs[2].resolve({ state: 'done', text: '数据库 · P116 · 截止未注明' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.sent.at(-1).text, '数据库 · P116 · 截止未注明')
+  assert.equal(f.agent.snapshot().jobs.length, 1)
+})
+
 test('群订阅只续跑主人配置的 DSH 会话，串行处理并在重启后取回原结果', async t => {
   const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-subscription-'))
   const file = join(dir, 'agent.json')
@@ -217,6 +254,54 @@ test('关键词命中直接排队，取消后跳过等待中的 DSH 续跑', asy
   await f.agent.idle()
   assert.equal(f.submitted.length, 2)
   assert.equal(f.agent.snapshot().subscriptions[0].status, 'ended')
+})
+
+test('主人和指定联系人的私聊可续跑 DSH，结果只发给主人', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('用 DSH 创建登记表', { action: 'start', task: '创建登记表' })
+  f.runs[0].resolve({ state: 'done', text: '已创建' })
+  await setImmediate()
+  await f.agent.idle()
+
+  const setup = { jobId: 'job-1', triggerAction: '只更新登记表', dshContinue: true }
+  f.calls(
+    { id: 'private-setup', name: 'subscription', args: { ...setup, title: '私聊资料',
+      scope: [{ kind: 'private', chatId: 'private:100' }, { kind: 'private', chatId: 'private:301' }],
+      trigger: { type: 'semantic', instruction: '收到资料编号' } } },
+    { id: 'keyword-setup', name: 'subscription', args: { ...setup, title: '主人私聊关键词',
+      scope: [{ kind: 'private', chatId: 'private:100' }],
+      trigger: { type: 'keyword', keywords: ['固定登记词'] } } },
+  )
+  await f.message('保存我的私聊订阅')
+  assert.equal(toolResult(f.requests.at(-1), 'private-setup').dshContinue, true)
+
+  const hit = (id, messageId) => ({ id, name: 'triggerSubscription', args: { id: 'sub-1', messageId } })
+  await f.group('3041', '资料编号 1', { kind: 'private', chatId: 'private:302', uid: '302' })
+  assert.equal(f.submitted.length, 1)
+  f.calls(hit('contact-hit', '3042'))
+  await f.group('3042', '资料编号 2', { kind: 'private', chatId: 'private:301' })
+  assert.equal(toolResult(f.requests.at(-1), 'contact-hit').dshQueued, true)
+  assert.equal(f.hasTool, false)
+  assert.match(f.submitted[1].text, /"kind":"private","chatId":"private:301"/)
+
+  f.calls(hit('owner-hit', '3043'))
+  await f.message('资料编号 3', undefined, { mid: '3043' })
+  assert.equal(toolResult(f.requests.at(-1), 'owner-hit').dshQueued, true)
+  await f.message('固定登记词', undefined, { mid: '3044' })
+  assert.deepEqual(f.agent.snapshot().subscriptions.map(sub => sub.triggeredCount), [2, 1])
+  assert.equal(f.submitted.length, 2)
+
+  for (const [index, text] of ['联系人的资料', '主人的资料', '固定登记词'].entries()) {
+    f.runs[index + 1].resolve({ state: 'done', text })
+    await setImmediate()
+    await f.agent.idle()
+  }
+  assert.equal(f.created.length, 1)
+  assert.equal(f.submitted.length, 4)
+  assert.deepEqual(f.sent.slice(1).map(({ target, text }) => [target.chatId, text]), [
+    ['private:100', '联系人的资料'], ['private:100', '主人的资料'], ['private:100', '固定登记词'],
+  ])
 })
 
 test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job 和会话接着跑', async t => {

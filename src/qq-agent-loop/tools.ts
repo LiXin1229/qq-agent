@@ -226,7 +226,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         once: { type: 'boolean', description: '只触发一次？默认 false' },
         triggerAction: { type: 'string', description: '命中后交给 agent 的下一步指令，例如「通知 master」' },
-        dshContinue: { type: 'boolean', description: '仅在主人实时私聊明确要求订阅命中后自动续跑已有 DSH 会话时设为 true。须传现有 jobId，triggerAction 写主人授权的具体操作。' },
+        dshContinue: { type: 'boolean', description: '主人在实时私聊明确要求订阅命中后通过 DSH 执行时传 true，须传现有 jobId。新任务可先创建，首次 DSH 成功后自动接上。triggerAction 写主人授权的具体操作。' },
       },
       additionalProperties: false,
     },
@@ -240,7 +240,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         id: { type: 'string', description: '订阅 id' },
         messageId: { type: 'string', description: 'DSH 续跑订阅的来源消息 ID。同一订阅命中批次内多条消息时，每条分别调用并指定该字段。' },
         observations: { type: 'string', description: 'DSH 续跑订阅的来源图片或附件可辨认的作业内容。只描述当前消息里的资料。' },
-        fileName: { type: 'string', description: 'DSH 续跑需要读取当前来源消息中的群文件时，提供该消息内已确认的完整文件名。' },
+        fileName: { type: 'string', description: 'DSH 续跑需要读取当前群聊或私聊消息中的文件时，提供该消息内已确认的完整文件名。' },
         planDecision: { type: 'string', enum: ['approve', 'revise', 'cancel'],
           description: '仅用于方案确认，主人明确同意、要求调整或取消时选择对应值。指代不清或态度不明时先追问。' },
       },
@@ -587,14 +587,12 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
   let dshContinue: Subscription['dshContinue']
   if (args.dshContinue === true) {
     if (!runtime.isOwnerWake?.() || !runtime.dshOwner) return fail('仅主人实时私聊可设置 DSH 续跑订阅')
-    if (scope.some(item => item.kind !== 'group')) return fail('DSH 续跑订阅需要指定群聊范围')
     const job = runtime.store.job(asText(args.jobId))
-    const binding = job?.dsh
-    if (!job || !canSeeJob(runtime, job) || !binding?.sessionId || !binding.location) {
-      return fail('请指定当前账号下已有 DSH 会话的任务 jobId')
-    }
-    const { ownerUin, botUin, sessionId, location } = binding
-    dshContinue = { ownerUin, botUin, sessionId, location: { ...location } }
+    if (!job || !canSeeJob(runtime, job)) return fail('请指定当前账号下的任务 jobId')
+    const account = { ownerUin: runtime.provider.ownerUin, botUin: runtime.provider.selfUin }
+    const { sessionId, location } = job.dsh ?? {}
+    if (sessionId && !location) return fail('原 DSH 会话缺少工作区信息')
+    dshContinue = sessionId && location ? { ...account, sessionId, location: { ...location } } : account
   }
   const subscription = runtime.store.createSubscription({
     title,
@@ -605,7 +603,8 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     triggerAction,
     dshContinue,
   })
-  return { returns: { ok: true, id: subscription.id, ...(dshContinue ? { dshContinue: true } : {}) }, jobId }
+  return { returns: { ok: true, id: subscription.id,
+    ...(dshContinue ? { dshContinue: true, awaitingDsh: !dshContinue.sessionId } : {}) }, jobId }
 }
 
 /**
@@ -651,7 +650,7 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
 
   if (subscription.dshContinue) {
     const queued = runtime.queueDshSubscription?.(subscription, args)
-    if (!queued || !queued.ok) return fail(queued?.error ?? '只有本次匹配的群消息可以触发 DSH 续跑')
+    if (!queued || !queued.ok) return fail(queued?.error ?? '只有本次匹配的来源消息可以触发 DSH 续跑')
     if (!queued.duplicate) recordSubscriptionHit(runtime, subscription)
     return { returns: { ...queued, dshQueued: true, jobId: subscription.jobId }, jobId: subscription.jobId }
   }

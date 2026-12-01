@@ -130,7 +130,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const alreadyTriggered = wake.kind === 'batch' && wake.items.some((item) => item.kind === 'subscription')
   const offlineSubscription = (judging || wake.kind === 'subscription') && wake.rec.src === 'backfill'
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
-  const judgments = wake.kind === 'batch' ? wake.items.filter(item => item.kind === 'judge') : wake.kind === 'judge' ? [wake] : []
+  const judgments = wake.kind === 'master' ? [wake, ...(wake.followups ?? [])]
+    : wake.kind === 'batch' ? wake.items.filter(item => item.kind === 'judge') : wake.kind === 'judge' ? [wake] : []
   const cancelledPlans = new Set<string>()
   let askingPlan = false
   let parameterRetryUsed = options.resume?.parameterRetryUsed ?? false

@@ -153,7 +153,7 @@ export function AgentStateCard(props: AgentStateCardProps): React.ReactElement {
                     <span className="luma-msg-tag">{subscription.status}</span>
                     {subscription.once ? <span className="luma-msg-tag">一次</span> : null}
                     {subscription.dshContinue && !subscription.dshContinue.revoked ? (
-                      <span className="luma-msg-tag">DSH 自动续跑</span>
+                      <span className="luma-msg-tag">{subscription.dshContinue.sessionId ? 'DSH 自动续跑' : '等待 DSH 初始化'}</span>
                     ) : null}
                   </div>
                   <div className="luma-agent-item-title">{subscription.title}</div>

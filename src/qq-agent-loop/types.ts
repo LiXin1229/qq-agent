@@ -115,7 +115,9 @@ export interface Subscription {
   /** 命中后交给 agent 的下一步指令。 */
   triggerAction: string
   /** 主人私聊设置的 DSH 续跑绑定。动作指令沿用 triggerAction。 */
-  dshContinue?: { ownerUin: string; botUin: string; sessionId: string; location: DshLocation; revoked?: boolean }
+  dshContinue?: { ownerUin: string; botUin: string; revoked?: boolean } & (
+    { sessionId: string; location: DshLocation } | { sessionId?: undefined; location?: undefined }
+  )
   /** 订阅状态。 */
   status: 'active' | 'ended'
   /** 已触发次数。 */
