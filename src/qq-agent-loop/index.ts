@@ -156,6 +156,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     files, archivedJob: archive.job,
     isWaiting: jobId => pending.some(entry => !entry.started && entry.dshCall?.jobId === jobId &&
       (!entry.dshSubscription || !entry.dshCall.returns)),
+    hasQueuedSubscription: jobId => pending.some(entry => {
+      if (!entry.dshSubscription || entry.dshCall?.returns || entry.wake.kind !== 'subscription' || entry.wake.jobId !== jobId) return false
+      const subscription = store.subscription(entry.wake.subscriptionId)
+      return Boolean(subscription && (subscription.status === 'active' || subscription.once) && eligibleDshSubscription(subscription, entry.wake.rec))
+    }),
     complete: completeDsh,
   })
 
@@ -179,10 +184,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const entry = pending.find(entry => entry.dshCall?.jobId === jobId && !entry.dshCall.returns)
     const call = entry?.dshCall
     if (!entry || !call) return
-    const returns = { ok: result.state === 'done', jobId, sessionId, state: result.state, text: result.text,
+    const returns = { ok: result.state === 'done' && result.currentFile?.status !== 'unpublished', jobId, sessionId, state: result.state, text: result.text,
       ...(result.archived?.length ? { artifacts: result.archived } : {}),
       ...(result.skippedArtifacts?.length ? { skippedArtifacts: result.skippedArtifacts } : {}),
       ...(result.wordDelivery ? { wordDelivery: result.wordDelivery } : {}),
+      ...(result.currentFile ? { currentFile: result.currentFile } : {}),
     }
     call.returns = returns
     store.addToolResult(jobId, { name: entry.dshSubscription ? 'dshSubscription' : 'dshSession', params: call.params, returns, at: now() })

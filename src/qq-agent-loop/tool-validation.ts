@@ -1,6 +1,6 @@
 import type { ToolSchema } from './llm.js'
 import { isValidTimeZone, parseCron } from './cron.js'
-import { validInputName } from './task-files.js'
+import { validInputName, validWorkspaceFile } from './task-files.js'
 
 type Fields = Record<string, unknown>
 type Schema = {
@@ -180,6 +180,15 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
     const { action, sourceFile, sourceImage } = normalized
     const submits = action === 'start' || action === 'continue'
     if (submits && !context.legacyWorkspaceJob) nonempty(normalized.task, 'task')
+    if (action === 'bindCurrentFile' && (typeof normalized.workspaceFile !== 'string' || !validWorkspaceFile(normalized.workspaceFile.trim()))) {
+      throw new ToolParameterError('workspaceFile', '应为工作区内的相对文件路径，例如 "作业清单.md"')
+    }
+    if (action !== 'bindCurrentFile' && normalized.workspaceFile !== undefined) {
+      throw new ToolParameterError('workspaceFile', '仅用于 bindCurrentFile')
+    }
+    if (action === 'sendCurrentFile' && normalized.file !== undefined) {
+      throw new ToolParameterError('file', '发送当前版本时请省略，重发指定归档请改用 sendFile')
+    }
     if (sourceImage) nonempty((sourceImage as Fields).mid, 'sourceImage.mid')
     if (sourceFile) {
       if (!submits) throw new ToolParameterError('sourceFile', '仅用于 start 或 continue')

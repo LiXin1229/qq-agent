@@ -1,6 +1,8 @@
 import { createHash, randomUUID } from 'node:crypto'
-import { copyFile, lstat, mkdir, realpath, rename, rm, writeFile } from 'node:fs/promises'
+import { createWriteStream } from 'node:fs'
+import { copyFile, lstat, mkdir, open, realpath, rename, rm, writeFile } from 'node:fs/promises'
 import { basename, dirname, isAbsolute, join, relative, resolve, sep } from 'node:path'
+import { pipeline } from 'node:stream/promises'
 import { existsSync, readJson, writeJson } from '../core/store.js'
 import type { GroupFileSource } from './ports.js'
 import type { Job } from './types.js'
@@ -40,6 +42,10 @@ function childPath(root: string, file: string): string | null {
 export function validInputName(name: string): boolean {
   return name.length > 0 && Buffer.byteLength(name) <= 240 && !/[<>:"/\\|?*\x00-\x1f\x7f]/.test(name) &&
     !/[. ]$/.test(name) && !/^(?:con|prn|aux|nul|com[1-9¹²³]|lpt[1-9¹²³])(?:\.|$)/i.test(name)
+}
+
+export function validWorkspaceFile(path: string): boolean {
+  return path.split('/').every(validInputName)
 }
 
 /** 创建任务子目录，拒绝沿目录联接或符号链接离开根目录。 */
@@ -175,6 +181,46 @@ export function createTaskFiles(stateFile: string, save: () => void, now: () => 
       const oldSize = items.size
       for (const ref of refs) items.set(ref.key, ref)
       if (items.size !== oldSize) writeJson(path, [...items.values()])
+    },
+    /** 用快照实际写入的字节寻址，相同内容始终复用原归档。 */
+    async archiveCurrent(job: Job, cwd: string, path: string, current: () => boolean): Promise<string> {
+      if (!validWorkspaceFile(path)) throw new Error('文件必须使用工作区内的相对路径')
+      const workspace = await realpath(cwd)
+      const source = join(workspace, path)
+      const before = await lstat(source, { bigint: true })
+      if (!before.isFile() || await realpath(source) !== source) throw new Error('工作区文件不可用')
+      const storageId = basename(jobDir(job))
+      const directory = await inputDirectory(base, [...(root === base ? [] : [basename(root)]), 'jobs', storageId, 'artifacts'])
+      const temp = join(directory, `${randomUUID()}.tmp`)
+      const handle = await open(source, 'r')
+      try {
+        const opened = await handle.stat({ bigint: true })
+        if (!opened.isFile() || opened.ino !== before.ino || await realpath(source) !== source) throw new Error('工作区文件不可用')
+        const hash = createHash('sha256')
+        await pipeline(handle.createReadStream({ autoClose: false }), async function* (chunks: AsyncIterable<Buffer>) {
+          for await (const chunk of chunks) {
+            hash.update(chunk)
+            yield chunk
+          }
+        }, createWriteStream(temp, { flags: 'wx' }))
+        const after = await lstat(source, { bigint: true })
+        if (after.dev !== before.dev || after.ino !== before.ino || after.size !== before.size ||
+            after.mtimeNs !== before.mtimeNs || after.ctimeNs !== before.ctimeNs || await realpath(source) !== source || !current()) {
+          throw new Error('发布时工作区文件或任务已变更')
+        }
+        const revision = digest(['current-file', path, hash.digest('hex')]).slice(0, 16)
+        const versionDir = await inputDirectory(directory, [revision])
+        const destination = join(versionDir, basename(path))
+        if (!current()) throw new Error('任务已变更')
+        if (!existsSync(destination)) await rename(temp, destination)
+        if (!(await lstat(destination)).isFile() || await realpath(destination) !== destination) {
+          throw new Error('归档副本不可用')
+        }
+        return `artifacts/${revision}/${basename(path)}`
+      } finally {
+        await handle.close()
+        await rm(temp, { force: true })
+      }
     },
     async archive(job: Job, cwd: string, turn: string, paths: string[], current: () => boolean) {
       const artifacts: string[] = []

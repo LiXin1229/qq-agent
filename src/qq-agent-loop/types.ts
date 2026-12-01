@@ -60,11 +60,19 @@ export interface DshJob {
   result?: string
   /** 已归档的交付物路径，相对于本地任务目录。 */
   artifacts?: string[]
+  currentFile?: CurrentDshFile
   inputFiles?: TaskInputFile[]
   /** 自动回传只处理当前 DSH 轮次明确交付的 Word。 */
   wordDelivery?: WordDelivery
   notification?: string
   question?: { callId?: string; questions: DshQuestion[]; subscriptionId?: string }
+}
+
+/** 由工作区固定路径发布的当前版本，历史归档继续通过 artifacts 寻址。 */
+export interface CurrentDshFile {
+  path: string
+  status: 'ready' | 'updating' | 'unpublished'
+  artifactId?: string
 }
 
 export interface TaskInputFile extends GroupFileSource {

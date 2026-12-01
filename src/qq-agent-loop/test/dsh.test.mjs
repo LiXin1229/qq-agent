@@ -730,6 +730,78 @@ test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也�
   assert.deepEqual(delivered, [{ owner: '100', text: '本轮已完成的报告' }])
 })
 
+test('持续交付文件自动发布续跑后的版本，发送最新内容并保留历史归档', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-current-file-'))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const source = join(cwd, '作业清单.md')
+  const original = '旧'.repeat(73) + 'AB'
+  const latest = '新'.repeat(269)
+  assert.equal(Buffer.byteLength(original), 221)
+  assert.equal(Buffer.byteLength(latest), 807)
+  writeFileSync(source, original)
+  const uploads = []
+  const file = join(dir, 'agent.json')
+  const f = fixture({ file, workspaces: [{ id: 'w1', title: 'default-workspace', path: cwd }],
+    async sendOwnerFile(owner, file, alive) {
+      assert.equal(owner, '100')
+      assert.equal(alive(), true)
+      uploads.push({ id: file.id, text: readFileSync(file.path, 'utf8') })
+    },
+  })
+  t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  const settle = async (index, result) => {
+    f.runs[index].resolve(result)
+    const deadline = Date.now() + 3000
+    while (['running', 'submitting'].includes(f.agent.snapshot().jobs[0].dsh.phase) && Date.now() < deadline) await setTimeout(5)
+    await f.agent.idle()
+  }
+  const tool = async (id, args) => {
+    f.calls({ id, name: 'dshSession', args: { jobId: 'job-1', ...args } })
+    await f.message(id)
+    return toolResult(f.requests.at(-1), id)
+  }
+
+  await f.message('创建作业清单', { action: 'start', task: '创建清单' })
+  await settle(0, { state: 'done', text: '初版已创建', presentedFiles: [source] })
+  const history = f.agent.snapshot().jobs[0].dsh.artifacts[0]
+  const binding = await tool('绑定作业清单', { action: 'bindCurrentFile', workspaceFile: '作业清单.md' })
+  assert.equal(binding.currentFile.status, 'ready')
+  assert.equal((await tool('路径越界', { action: 'bindCurrentFile', workspaceFile: '../agent.json' })).ok, false)
+
+  f.calls({ id: 'setup', name: 'subscription', args: { title: '有作业就更新', jobId: 'job-1', dshContinue: true,
+    scope: [{ kind: 'group', chatId: 'group:300' }], trigger: { type: 'keyword', keywords: ['作业'] }, triggerAction: '更新作业清单.md' } })
+  await f.message('启用作业续跑')
+  await f.group('3001', '新作业 P12')
+  assert.equal(f.agent.snapshot().jobs[0].dsh.currentFile.status, 'updating')
+  assert.match((await tool('更新中发送', { action: 'sendCurrentFile' })).error, /正在更新/)
+  assert.deepEqual(uploads, [])
+
+  writeFileSync(source, latest)
+  await settle(1, { state: 'done', text: '已记录 P12' })
+  const sent = await tool('发送最新版', { action: 'sendCurrentFile' })
+  assert.equal(sent.bytes, 807)
+  assert.equal(sent.text, latest)
+  assert.notEqual(sent.file.id, binding.currentFile.artifactId)
+  assert.deepEqual(uploads.at(-1), { id: sent.file.id, text: latest })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).jobs[0].dsh.currentFile, sent.currentFile)
+  const versionCount = f.agent.snapshot().jobs[0].dsh.artifacts.length
+  await f.group('3002', '作业重发 P12')
+  await settle(2, { state: 'done', text: '文件没有变化' })
+  assert.equal(f.agent.snapshot().jobs[0].dsh.currentFile.artifactId, sent.file.id)
+  assert.equal(f.agent.snapshot().jobs[0].dsh.artifacts.length, versionCount)
+
+  await f.group('3003', '新作业 P13')
+  rmSync(source)
+  await settle(3, { state: 'done', text: '已更新清单' })
+  assert.equal(f.agent.snapshot().jobs[0].dsh.currentFile.status, 'unpublished')
+  assert.match(f.sent.at(-1).text, /最新版发布失败/)
+  assert.match((await tool('发布失败后发送', { action: 'sendCurrentFile' })).error, /尚未发布/)
+  assert.equal(uploads.length, 1)
+  assert.equal((await tool('按原编号重发旧版', { action: 'sendFile', file: history })).sent, true)
+  assert.deepEqual(uploads.at(-1), { id: history, text: original })
+})
+
 test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上传失败可重发', async t => {
   // 最小的 Word 文档，包含 [Content_Types].xml、_rels/.rels 和 word/document.xml。
   const word = Buffer.from('UEsDBBQAAAAIAAAAIVx0JJxTuwAAAD4BAAATAAAAW0NvbnRlbnRfVHlwZXNdLnhtbJWQuQ7CMAyGX6XKiqgRAwNquwArMPACVuq2EbkUuxxvT8o1sDHa//FZrk73SFzcnPVcq0EkrgFYD+SQyxDJZ6ULyaHkMfUQUZ+xJ1guFivQwQt5mcvUoZpqSx2OVordLa/ZBF+rRJZVsXkZJ1atMEZrNErW4eLbH8r8TShz8unhwUSeZYOCpjpcKCXTUnHEJHt0uQ6uIbXQBj26jCgn41+80HVG0zc/tcUUNDEb3ztbfhWHxn/ugOfbmgdQSwMEFAAAAAgAAAAhXGF7L0OJAAAA8gAAAAsAAABfcmVscy8ucmVsc43POw4CIRAG4KsQDrCzWlgYoLLZ1ngBAsMjLo8MGPX2UlisxsJy5p98f0accdU9ltxCrI090pqb5KH3egRoJmDSbSoV80hcoaT7GMlD1eaqPcJ+ng9AW4MrsTXZYiWnxe44uzwr/mMX56LBUzG3hLn/qPi6GLImj13yeyEL9r2eBstBCfh4Ub0AUEsDBBQAAAAIAAAAIVzCgGVReQAAAKEAAAARAAAAd29yZC9kb2N1bWVudC54bWxFzjEOwjAMBdCrVD0ArhgYopCZa4TGtBW1HdlBgduTlIHlWf7Wl+yrSzK/CLkMb9rZXL2OaynZAdi8IkU7SUZut4coxdJWXaCKpqwyo9nGC+1wnqYLUNx4DL66u6RPn7mjnRJuQthqzyGyVVQPPezqYT78FeH/VPgCUEsBAhQAFAAAAAgAAAAhXHQknFO7AAAAPgEAABMAAAAAAAAAAAAAAIABAAAAAFtDb250ZW50X1R5cGVzXS54bWxQSwECFAAUAAAACAAAACFcYXsvQ4kAAADyAAAACwAAAAAAAAAAAAAAgAHsAAAAX3JlbHMvLnJlbHNQSwECFAAUAAAACAAAACFcwoBlUXkAAAChAAAAEQAAAAAAAAAAAAAAgAGeAQAAd29yZC9kb2N1bWVudC54bWxQSwUGAAAAAAMAAwC5AAAARgIAAAAA', 'base64')

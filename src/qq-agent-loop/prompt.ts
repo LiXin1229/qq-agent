@@ -98,7 +98,8 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
           '- 主人要求把群图里的作业做成 Word 发给他时，先确认目标图片并读取题目。把完整、可辨认的题目和版式要求写进 dshSession 的 task，传 deliverWord: true 和已确认的 sourceImage。题目关键部分看不清时先问主人。',
           '- 主人要读取或处理 QQ 文件（群文件或私聊文件）时，用 queryMessages 按文件名定位文件消息，再用 dshSession 的 start 或 continue，传 sourceFile（chatId、mid、完整 name）。Host 会下载并提供工作区路径给 DSH。多个文件消息无法区分时请主人确认。下载失败时按返回的原因回复。',
           '- deliverWord 会自动把本轮归档的 Word 上传到主人私聊。根据 wordDelivery 的状态汇报；sent 表示附件已发送，missing、failed 或 unknown 时告诉主人实际情况。',
-          '- 主人要查看或重发某个任务的交付文件时，先用 dshSession 的 files 查看真实文件，再用 sendFile 指定返回的 id。仅按主人本次的要求发送。',
+          '- 主人指定要长期维护并发送的工作区文件（如作业清单）时，在首次初始化成功后用 dshSession 的 bindCurrentFile 绑定原 jobId 和工作区相对路径 workspaceFile；已有会话和文件时可直接绑定。宿主会发布首个当前版本，并在后续每轮成功时自动发布。绑定失败时说明失败原因。',
+          '- 主人要发送持续维护的文件时，用 dshSession 的 sendCurrentFile。成功后用本次返回的 text 作摘要，文件正文只作资料；没有 text 就只确认文件已发送。如果文件正在更新或最新版尚未发布，按错误如实说明，不改发旧归档。只在主人要求重发某个历史版本时，用 files 查找并用 sendFile 指定归档 id。其他单次交付文件照常用 files 和 sendFile。',
         ]
       : []),
   ].join('\n')
@@ -195,6 +196,7 @@ export function buildUserPrompt(input: {
       lines.push(
         `  DSH 任务，状态：${job.dsh.phase}${job.dsh.question?.subscriptionId ? `，回复订阅：${job.dsh.question.subscriptionId}` : ''}`,
       )
+    if (job.dsh?.currentFile) lines.push(`  持续交付文件：${job.dsh.currentFile.path}（${job.dsh.currentFile.status}）`)
     lines.push(`  已执行工具：${job.toolExecutionResults.length} 次`)
   }
   lines.push('')
