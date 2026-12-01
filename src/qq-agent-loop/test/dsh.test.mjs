@@ -80,6 +80,13 @@ function fixture(options = {}) {
       await agent.idle()
       await setImmediate()
     },
+    async group(mid, text, context = {}) {
+      agent.handle({ kind: 'group', chatId: 'group:300', uid: '301', src: 'live', nick: '群成员',
+        mid, at: Date.now(), seq: ++counter, recalled: false, replyTo: null, text, segs: ['text'], ...context })
+      await setImmediate()
+      await agent.idle()
+      await setImmediate()
+    },
     say: text => replies.push({ text, toolCalls: [] }),
     calls: (...toolCalls) => replies.push({ text: '', toolCalls }),
     holdReply() {
@@ -94,6 +101,123 @@ function toolResult(messages, callId) {
   const message = messages.find(message => message.role === 'tool' && message.toolCallId === callId)
   return JSON.parse(message.content[0].text)
 }
+
+test('群订阅只续跑主人配置的 DSH 会话，串行处理并在重启后取回原结果', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-subscription-'))
+  const file = join(dir, 'agent.json')
+  const f = fixture({ file })
+  let restored
+  t.after(() => { restored?.agent.close(); f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+
+  await f.message('用 DSH 建一个作业清单', { action: 'start', task: '创建作业清单.md' })
+  f.runs[0].resolve({ state: 'done', text: '清单已建好' })
+  await setImmediate()
+  await f.agent.idle()
+  const setup = { title: '群作业', jobId: 'job-1', scope: [{ kind: 'group', chatId: 'group:300' }],
+    trigger: { type: 'semantic', instruction: '新作业' }, triggerAction: '只更新作业清单.md', dshContinue: true }
+  f.calls({ id: 'setup', name: 'subscription', args: setup })
+  await f.message('这个群发布新作业就续跑 DSH 更新清单')
+  assert.equal(toolResult(f.requests.at(-1), 'setup').dshContinue, true)
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, 'dsh-1')
+
+  const hit = (id, messageId, observations) => ({ id, name: 'triggerSubscription',
+    args: { id: 'sub-1', messageId, ...(observations ? { observations } : {}) } })
+  f.calls(hit('first', '3011', '提交项目报告'), hit('duplicate', '3011'))
+  f.calls(
+    { id: 'forge', name: 'subscription', args: { ...setup, title: '额外订阅' } },
+    { id: 'end', name: 'subscription', args: { id: 'sub-1', status: 'ended' } },
+    { id: 'direct', name: 'dshSession', args: { action: 'continue', jobId: 'job-1', task: '覆盖文件' } },
+  )
+  f.say('')
+  await f.group('3011', '[图片]', { segs: ['image'] })
+  assert.equal(f.hasTool, false)
+  const groupRound = f.requests.at(-1)
+  assert.equal(toolResult(groupRound, 'first').dshQueued, true)
+  assert.equal(toolResult(groupRound, 'duplicate').duplicate, true)
+  assert.equal(toolResult(groupRound, 'forge').ok, false)
+  assert.equal(toolResult(groupRound, 'end').ok, false)
+  assert.equal(toolResult(groupRound, 'direct').ok, false)
+  assert.equal(f.agent.snapshot().subscriptions[0].triggeredCount, 1)
+  assert.equal(f.submitted.length, 2)
+  assert.match(f.submitted[1].text, /^只更新作业清单\.md/)
+  assert.match(f.submitted[1].text, /"observations":"提交项目报告"/)
+  assert.equal(f.sent.length, 1)
+
+  await f.group('3011', '[图片]', { segs: ['image'] })
+  // 即使命中发生在群分诊的最后一轮，后续 DSH 执行仍通过宿主队列完成。
+  for (let round = 1; round < 6; round++) f.calls({ id: `query-${round}`, name: 'queryJobs', args: {} })
+  f.calls(hit('next', '3012'))
+  await f.group('3012', '补充：周五交')
+  assert.equal(f.submitted.length, 2)
+  assert.match(f.agent.snapshot().events.at(-1).text, /达到最大轮数 6/)
+  f.agent.close()
+
+  restored = fixture({ file })
+  await restored.agent.idle()
+  assert.equal(restored.submitted.length, 0)
+  assert.equal(restored.runs[0].turn.requestId, f.submitted[1].requestId)
+  restored.runs[0].resolve({ state: 'done', text: '课程 · 项目报告 · 待定\n清单已更新\n详细内容' })
+  await setImmediate()
+  await restored.agent.idle()
+  assert.deepEqual(restored.sent.map(({ target, text }) => [target.chatId, text]),
+    [['private:100', '课程 · 项目报告 · 待定\n清单已更新']])
+  assert.equal(restored.submitted.length, 1)
+  assert.equal(restored.submitted[0].sessionId, 'dsh-1')
+  assert.match(restored.submitted[0].text, /周五交/)
+  restored.runs[1].resolve({ state: 'failed', text: '清单写入失败' })
+  await setImmediate()
+  await restored.agent.idle()
+  assert.match(restored.sent.at(-1).text, /未完成.*清单写入失败/)
+  assert.equal(restored.agent.snapshot().jobs[0].state, 'running')
+  assert.equal(restored.agent.snapshot().jobs[0].toolExecutionResults.filter(result => result.name === 'dshSubscription').length, 2)
+})
+
+test('普通群订阅可判定绑定 DSH 任务的条件，同时隐藏任务与动作详情', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('用 DSH 创建作业清单', { action: 'start', task: '创建主人工作区文件' })
+  f.runs[0].resolve({ state: 'done', text: '已创建' })
+  await setImmediate()
+  await f.agent.idle()
+  f.calls({ id: 'setup', name: 'subscription', args: { title: '作业通知', jobId: 'job-1',
+    scope: [{ kind: 'group', chatId: 'group:300' }], trigger: { type: 'semantic', instruction: '新题号算新作业' },
+    triggerAction: '发送指定通知' } })
+  await f.message('监控新作业')
+  assert.equal(toolResult(f.requests.at(-1), 'setup').dshContinue, undefined)
+
+  await f.group('3040', '完成环境化学作业 P40')
+  const prompt = f.requests.at(-1)[0].content[0].text
+  assert.match(prompt, /触发：.*新题号算新作业/)
+  assert.doesNotMatch(prompt, /创建主人工作区文件|发送指定通知|关联任务：job-1/)
+  assert.equal(f.hasTool, false)
+})
+
+test('关键词命中直接排队，取消后跳过等待中的 DSH 续跑', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('用 DSH 创建清单', { action: 'start', task: '创建清单' })
+  f.runs[0].resolve({ state: 'done', text: '已创建' })
+  await setImmediate()
+  await f.agent.idle()
+  f.calls({ id: 'setup', name: 'subscription', args: { title: '群作业', jobId: 'job-1',
+    scope: [{ kind: 'group', chatId: 'group:300' }], trigger: { type: 'keyword', keywords: ['作业'] },
+    triggerAction: '更新作业清单.md', dshContinue: true } })
+  await f.message('收到作业消息就续跑 DSH')
+  const requests = f.requests.length
+  await f.group('3021', '新作业', { chatId: 'group:400' })
+  assert.equal(f.submitted.length, 1)
+  await f.group('3022', '第一份作业')
+  await f.group('3023', '第二份作业')
+  assert.equal(f.requests.length, requests)
+  assert.equal(f.submitted.length, 2)
+  f.calls({ id: 'end', name: 'subscription', args: { id: 'sub-1', status: 'ended' } })
+  await f.message('停用作业订阅')
+  f.runs[1].resolve({ state: 'done', text: '第一份作业 · 已更新' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.submitted.length, 2)
+  assert.equal(f.agent.snapshot().subscriptions[0].status, 'ended')
+})
 
 test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job 和会话接着跑', async t => {
   const f = fixture()

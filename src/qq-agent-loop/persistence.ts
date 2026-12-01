@@ -11,6 +11,7 @@ import { openArchive } from './archive.js'
 
 export interface PendingWake {
   wake: WakeCause
+  dshSubscription?: { key: string; observations?: string; fileName?: string }
   resume?: { messages: AgentMessage[]; jobId: string | null; matchedSubscriptionIds?: string[]; parameterRetryUsed?: boolean }
   dshCall?: {
     jobId: string

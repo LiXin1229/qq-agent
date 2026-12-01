@@ -493,6 +493,7 @@ export interface AgentSubscription {
     | { type: 'reply'; mid: string; instruction: string }
   once: boolean
   triggerAction: string
+  dshContinue?: { revoked?: boolean }
   status: 'active' | 'ended'
   triggeredCount: number
   lastTriggeredAt: number | null

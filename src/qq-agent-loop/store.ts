@@ -58,6 +58,7 @@ export interface CreateSubscriptionInput {
   trigger: Subscription['trigger']
   once: boolean
   triggerAction: string
+  dshContinue?: Subscription['dshContinue']
 }
 
 /** 新建 Scheduler 的入参（nextRunAt 由调用方算好）。 */
@@ -247,6 +248,7 @@ export function createStore(now: () => number, initial?: StoredEntities, legacyE
         trigger: input.trigger,
         once: input.once,
         triggerAction: input.triggerAction,
+        ...(input.dshContinue ? { dshContinue: input.dshContinue } : {}),
         status: 'active',
         triggeredCount: 0,
         lastTriggeredAt: null,

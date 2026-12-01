@@ -38,6 +38,8 @@ export async function recoverAgent(options: RecoveryOptions): Promise<void> {
   }
   const due: PendingWake[] = []
   for (const entry of [...pending]) {
+    // 由 DSH 队列恢复，已提交的轮次先由宿主按请求 ID 查结果。
+    if (entry.dshSubscription) continue
     if (entry.dshCall && !entry.dshCall.returns) continue
     if (entry.started) {
       log('error', `上次执行被中断，结果待确认（${entry.wake.kind}）`)

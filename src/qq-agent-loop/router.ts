@@ -22,6 +22,7 @@ export interface RouterOptions {
   now: () => number
   /** 把一次唤醒排进队列（由 index 注入，路由不关心并发实现）。 */
   dispatch(wake: WakeCause): void
+  queueDshSubscription?(subscription: Subscription, rec: FeedRecord): boolean
   /** 记录一条活动日志。 */
   log(kind: AgentEventKind, text: string): void
 }
@@ -75,6 +76,10 @@ export function createRouter(options: RouterOptions): Router {
       for (const subscription of liveWatches) {
         if (subscription.trigger.type !== 'keyword') continue
         if (!keywordMatches(subscription, rec.text)) continue
+        if (subscription.dshContinue) {
+          if (options.queueDshSubscription?.(subscription, rec)) fire(subscription)
+          continue
+        }
         fire(subscription)
         log('wake', `订阅 ${subscription.id} 机械命中，唤醒 agent 执行：${subscription.triggerAction}`)
         dispatch({
@@ -111,7 +116,8 @@ export function createRouter(options: RouterOptions): Router {
       store.addToolResult(subscription.jobId, {
         name: 'triggerSubscription',
         params: { id: subscription.id },
-        returns: { ok: true, triggerAction: subscription.triggerAction, jobId: subscription.jobId },
+        returns: { ok: true, jobId: subscription.jobId,
+          ...(subscription.dshContinue ? { dshQueued: true } : { triggerAction: subscription.triggerAction }) },
         at,
       })
     }
@@ -152,7 +158,7 @@ function isMasterPrivate(provider: ChatProvider, rec: FeedRecord): boolean {
  * @param rec 消息。
  * @returns 落在范围里返回 true。
  */
-function inScope(subscription: Subscription, rec: FeedRecord): boolean {
+export function inScope(subscription: Subscription, rec: FeedRecord): boolean {
   return subscription.scope.some((scope) => {
     if (scope.chatId !== rec.chatId) return false
     // senders 为 null / 空数组都表示不限制发送者

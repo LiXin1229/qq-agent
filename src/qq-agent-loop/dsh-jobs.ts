@@ -276,7 +276,8 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
   }
 
   /** 在 QQ 的唤醒队列外发起或接续一轮 DSH 执行。 */
-  function launch(job: DelegatedJob, location: DshLocation, task: string, word: boolean, source?: GroupFileSource, startMessage = ''): ToolOutcome {
+  function launch(job: DelegatedJob, location: DshLocation, task: string, word: boolean, source?: GroupFileSource,
+    startMessage: string | null = '', checkAuthorization?: () => void): ToolOutcome {
     const operation: Running = { abort: new AbortController(), submitted: false, stopping: false }
     const requestId = `qq-luma-${randomUUID()}`
     running.set(job, operation)
@@ -294,6 +295,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
       try {
         let input = ''
         let checkSource: (() => void) | undefined
+        checkAuthorization?.()
         if (source) {
           const kind = source.chatId.startsWith('private:') ? 'private' : 'group'
           const label = kind === 'group' ? '群文件' : '私聊文件'
@@ -326,12 +328,13 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
           : '若主人要求交付独立文件，将文件保存到当前工作区内，并用 present 声明最终交付物以便归档。'
         const prompt = `${task}${input}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。${output}结束时用中文简述结果和需要主人处理的事项。`
         checkSource?.()
+        checkAuthorization?.()
         await port.submit(sessionId, requestId, prompt, operation.abort.signal)
         operation.submitted = true
         if (operation.stopping) port.stop(sessionId, { requestId })
         if (!owned(job) || running.get(job) !== operation) return
         if (job.dsh.phase === 'submitting') update(job, 'running', 'DSH 已接收，正在执行')
-        ack.resolve(!operation.stopping && await notify(job, startMessage || `任务「${job.name}」已提交给 DSH。`))
+        ack.resolve(!operation.stopping && (startMessage === null || await notify(job, startMessage || `任务「${job.name}」已提交给 DSH。`)))
         await observe(job, operation)
       } catch (cause) {
         if (owned(job) && running.get(job) === operation) await finish(job, operation.stopping
@@ -510,6 +513,16 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
         const sub = id ? store.subscription(id) : null
         return sub?.status === 'active' && sub.trigger.type === 'reply' && sub.trigger.mid === message.replyTo
       })
+    },
+
+    /** 由宿主提交已核验的订阅动作。null 表示原会话有轮次在执行。 */
+    continueSubscription(job: Job, task: string, source: GroupFileSource | undefined, checkAuthorization: () => void,
+      onSubmit: () => void): ToolOutcome | null {
+      if (!owned(job) || !job.dsh.sessionId || !job.dsh.location) return fail('原 DSH 会话不可用')
+      if (isWaiting(job.id) || running.has(job) || ACTIVE_PHASES.has(job.dsh.phase)) return null
+      if (!port.available()) return fail('DSH 宿主会话服务不可用')
+      onSubmit()
+      return launch(job, job.dsh.location, task, false, source, null, checkAuthorization)
     },
 
     /** 仅调用方通过主人实时私聊检查之后才给模型提供此工具。 */

@@ -29,6 +29,7 @@ export interface ToolRuntime {
   /** 确认方案只接受当前主人实时私聊中的回复。 */
   isOwnerWake?: () => boolean
   canResolvePlan?: (subscription: Subscription) => boolean
+  queueDshSubscription?: (subscription: Subscription, args: Record<string, unknown>) => { ok: true; duplicate?: boolean } | { ok: false; error: string }
   /** 来自当前主人实时私聊，可查看和更新绑定的 DSH 任务。 */
   dshOwner?: boolean
   /** 主人查任务详情时可见的、当前仍可读的 QQ 图片来源。 */
@@ -225,6 +226,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         once: { type: 'boolean', description: '只触发一次？默认 false' },
         triggerAction: { type: 'string', description: '命中后交给 agent 的下一步指令，例如「通知 master」' },
+        dshContinue: { type: 'boolean', description: '仅在主人实时私聊明确要求订阅命中后自动续跑已有 DSH 会话时设为 true。须传现有 jobId，triggerAction 写主人授权的具体操作。' },
       },
       additionalProperties: false,
     },
@@ -236,6 +238,9 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       properties: {
         id: { type: 'string', description: '订阅 id' },
+        messageId: { type: 'string', description: 'DSH 续跑订阅的来源消息 ID。同一订阅命中批次内多条消息时，每条分别调用并指定该字段。' },
+        observations: { type: 'string', description: 'DSH 续跑订阅的来源图片或附件可辨认的作业内容。只描述当前消息里的资料。' },
+        fileName: { type: 'string', description: 'DSH 续跑需要读取当前来源消息中的群文件时，提供该消息内已确认的完整文件名。' },
         planDecision: { type: 'string', enum: ['approve', 'revise', 'cancel'],
           description: '仅用于方案确认，主人明确同意、要求调整或取消时选择对应值。指代不清或态度不明时先追问。' },
       },
@@ -551,12 +556,15 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     const subscription = runtime.store.subscription(id)
     if (isDshQuestion(runtime, subscription)) return fail('DSH 的提问由 dshSession 管理')
     if (!subscription) return fail(`订阅不存在：${id}`)
+    if (subscription.dshContinue && !runtime.isOwnerWake?.()) return fail('仅主人实时私聊可查询或取消 DSH 续跑订阅')
     // 取消：只允许转向 ended（与定时一致）
     if (args.status !== undefined) {
       if (args.status !== 'ended') return fail('status 目前只支持 ended')
       if (subscription.trigger.type === 'reply' && subscription.trigger.planConfirmation) {
         return fail('待确认的方案须根据主人回复处理')
       }
+      // 一次性订阅命中即结束。显式取消也要撤回尚未提交的 DSH 动作。
+      if (subscription.dshContinue) subscription.dshContinue.revoked = true
       runtime.store.updateSubscription(id, { status: 'ended' })
       return { returns: { ok: true, id, status: 'ended' }, jobId: subscription.jobId ?? runtime.jobId }
     }
@@ -576,6 +584,18 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
   if (jobId && runtime.store.jobEnded(jobId)) {
     return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建订阅`)
   }
+  let dshContinue: Subscription['dshContinue']
+  if (args.dshContinue === true) {
+    if (!runtime.isOwnerWake?.() || !runtime.dshOwner) return fail('仅主人实时私聊可设置 DSH 续跑订阅')
+    if (scope.some(item => item.kind !== 'group')) return fail('DSH 续跑订阅需要指定群聊范围')
+    const job = runtime.store.job(asText(args.jobId))
+    const binding = job?.dsh
+    if (!job || !canSeeJob(runtime, job) || !binding?.sessionId || !binding.location) {
+      return fail('请指定当前账号下已有 DSH 会话的任务 jobId')
+    }
+    const { ownerUin, botUin, sessionId, location } = binding
+    dshContinue = { ownerUin, botUin, sessionId, location: { ...location } }
+  }
   const subscription = runtime.store.createSubscription({
     title,
     jobId,
@@ -583,8 +603,9 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     trigger,
     once: args.once === true,
     triggerAction,
+    dshContinue,
   })
-  return { returns: { ok: true, id: subscription.id }, jobId }
+  return { returns: { ok: true, id: subscription.id, ...(dshContinue ? { dshContinue: true } : {}) }, jobId }
 }
 
 /**
@@ -628,15 +649,25 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
   }
   if (args.planDecision !== undefined) return fail('这条订阅不是方案确认')
 
-  runtime.store.updateSubscription(id, {
-    triggeredCount: subscription.triggeredCount + 1,
-    lastTriggeredAt: runtime.now(),
-    ...(subscription.once ? { status: 'ended' as const } : {}),
-  })
+  if (subscription.dshContinue) {
+    const queued = runtime.queueDshSubscription?.(subscription, args)
+    if (!queued || !queued.ok) return fail(queued?.error ?? '只有本次匹配的群消息可以触发 DSH 续跑')
+    if (!queued.duplicate) recordSubscriptionHit(runtime, subscription)
+    return { returns: { ...queued, dshQueued: true, jobId: subscription.jobId }, jobId: subscription.jobId }
+  }
+  recordSubscriptionHit(runtime, subscription)
   return {
     returns: { ok: true, triggerAction: subscription.triggerAction, jobId: subscription.jobId },
     jobId: subscription.jobId ?? runtime.jobId,
   }
+}
+
+function recordSubscriptionHit(runtime: ToolRuntime, subscription: Subscription): void {
+  runtime.store.updateSubscription(subscription.id, {
+    triggeredCount: subscription.triggeredCount + 1,
+    lastTriggeredAt: runtime.now(),
+    ...(subscription.once ? { status: 'ended' as const } : {}),
+  })
 }
 
 /**

@@ -15,7 +15,8 @@ import { rangeTool } from './offline.js'
 import { TOOL_SCHEMAS, pendingPlanConfirmation, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
 import { dshTool } from './dsh-jobs.js'
 import type { PendingWake } from './persistence.js'
-import type { AgentEventKind, WakeCause } from './types.js'
+import type { AgentEventKind, Subscription, WakeCause } from './types.js'
+import type { FeedRecord } from '../qq-msg-store/index.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
 import { archiveJobsTool, queryHistoryTool } from './archive.js'
 import { createRoundProgress } from './round-progress.js'
@@ -27,6 +28,9 @@ export interface LoopOptions {
   beforeEffects?: () => void
   afterTools?: (resume: NonNullable<PendingWake['resume']>) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
+  queueDshSubscription?: (
+    subscription: Subscription, rec: FeedRecord, materials: Pick<NonNullable<PendingWake['dshSubscription']>, 'observations' | 'fileName'>,
+  ) => { ok: true; duplicate?: boolean } | { ok: false; error: string }
   queryHistory?: (args: Record<string, unknown>) => Record<string, unknown>
   archiveJobs?: (args: Record<string, unknown>) => Record<string, unknown>
   dshTool?: (
@@ -126,6 +130,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const alreadyTriggered = wake.kind === 'batch' && wake.items.some((item) => item.kind === 'subscription')
   const offlineSubscription = (judging || wake.kind === 'subscription') && wake.rec.src === 'backfill'
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
+  const judgments = wake.kind === 'batch' ? wake.items.filter(item => item.kind === 'judge') : wake.kind === 'judge' ? [wake] : []
   const cancelledPlans = new Set<string>()
   let askingPlan = false
   let parameterRetryUsed = options.resume?.parameterRetryUsed ?? false
@@ -511,6 +516,16 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             dshOwner: Boolean(options.dshTool),
             alive: options.alive,
             isOwnerWake: isCurrentOwnerWake,
+            queueDshSubscription: options.queueDshSubscription && ((subscription, args) => {
+              const sources = judgments.filter(item => item.subscriptionIds.includes(subscription.id) &&
+                (args.messageId === undefined || args.messageId === item.rec.mid))
+              if (sources.length !== 1) return { ok: false, error: '请指定本次命中的唯一来源消息 ID' }
+              const { rec } = sources[0]!
+              const observations = typeof args.observations === 'string' && rec.segs?.some(seg => seg === 'image' || seg === 'file')
+                ? args.observations.trim().slice(0, 8000) : undefined
+              const fileName = typeof args.fileName === 'string' ? args.fileName.trim() : undefined
+              return options.queueDshSubscription!(subscription, rec, { observations, fileName })
+            }),
             canResolvePlan: (subscription) =>
               isCurrentOwnerWake() &&
               wake.kind === 'master' &&
