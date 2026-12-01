@@ -8747,7 +8747,7 @@ async function fetchSnowLumaPrivateHistory(endpoint, options) {
 var name = "luma";
 var inject = ["webServer"];
 var PREFIX = "/luma/api";
-var devMode = true;
+var devMode = false;
 function apply(ctx) {
   const logger = createLogger({ dsh: ctx });
   const log = logger.child("core");
