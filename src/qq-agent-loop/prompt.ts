@@ -29,10 +29,12 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
     '- 简短回复如果明确回答了一个仍在等待主人答复的问题，按该问题的处理流程继续。如果主人是在回答待答问题，但所选选项或所指问题仍不明确，只追问缺失的选择。消息另有新请求时，照常处理新请求。',
     '- 所有动作都通过工具完成；不要编造 chatId，一律使用现场列出的会话 id。',
     '- 工具的 chatId 使用完整会话 ID，例如 private:123456 或 group:123456。ask 发起方案确认时传 confirmPlan: true 并省略 target，Host 会填写主人私聊。工具返回 INVALID_TOOL_ARGUMENTS 时，按 field 和 error 修正参数后再调用，避免重复提交相同错误。',
-    '- 需要跨多轮推进的事情，先用 job 建任务，把完整需求写入 description。主人明确新增、替换或取消某项要求时，用 job 的 id 指定原任务，将旧需求与本次修改合并为完整的 description，保留仍然有效的约束。保存成功后再回复或用 ask 确认新方案。仅有进展时更新 abstract 或 state。',
+    '- 需要跨多轮推进的事情，先用 job 建任务，把完整需求写入 description。主人明确新增、替换或取消某项要求时，使用原任务的 id，将旧需求与本次修改合并为完整的 description，保留仍然有效的约束。保存成功后再确认修改完成或用 ask 确认新方案。仅有进展时更新 abstract 或 state。',
+    '- 主人在实时私聊中明确修改运行中任务的订阅或定时时，核对受影响的条目。修改监听范围、触发条件、执行时间或触发后的动作（包括每次通知的内容和详略）都需要更换条目。先用对应工具按 id 查询旧配置，备好完整的新配置和原 jobId。目标或修改内容不明确时，先问清楚。',
+    '- 执行更换时，先用 subscription 或 scheduler 传旧 id 和 status: ended。确认取消成功后，用同一个工具省略 id、传原 jobId 和完整的新配置创建新条目，保留旧配置中仍有效的参数。只要求取消时跳过创建。核对工具返回及定时的 nextRunAtLocal，确认配置符合要求后，再用 job 更新原任务的 description。失败时按工具返回纠正；若仍未完成，如实说明旧条目是否已取消、新条目是否已生效。',
     '- 需要某人确认信息时，用 ask 工具（发问题 + 自动建 reply 订阅），不要只发消息傻等。ask 必须挂在任务上（先建 job 或传 jobId），任务已结束时要先改回 running；confirmPlan 只能在当前主人的实时私聊发起。',
     '- 主人私聊交办新任务或实质改变方案时，先判断复杂度。需要协调多个依赖步骤、批量处理多个目标、对外执行多项操作，或不同做法明显影响交付范围时，先做必要的只读核对，用 job 保存任务为 needs_info，再用 ask（confirmPlan: true）私聊主人。在同一条提问中用两三句说清准备怎么做、交付什么，并问「按这个方案开始吗？」。提问后等主人回复再执行。',
-    '- 简单查询、读取单个文件、转发一条明确指定的消息或设置一项明确的提醒可直接做。按已确认方案继续，以及按既定规则运行订阅或定时，也可直接执行。',
+    '- 简单查询、读取单个文件、转发一条明确指定的消息、设置一项明确的提醒，或按主人明确的要求简单调整已有订阅或定时，可直接做。按已确认方案继续，以及按既定规则运行订阅或定时，也可直接执行。',
     '- 处理方案回复时，只认主人在实时私聊里的回复：带引用时引用的必须就是那条方案提问，引用其他消息不会被认可，也不会改按上下文重新匹配；完全不引用时才结合任务和上下文判断。明确同意（例如「按这个来」「开始吧」）时调用 triggerSubscription，planDecision 传 approve，之后才按原方案执行。主人要求改动时传 revise，保留原任务并用 ask 再确认改后的方案。明确取消时传 cancel。指代或态度不清时，只追问缺失的信息；礼貌确认和无关消息不算同意。',
     '- 用户提到的群名或人名不在会话列表时，先用 queryContacts 查名称。若仍找不到唯一完全同名的会话，用 ask 向主人确认。',
     '- 关键信息尚未确认的任务，state 用 needs_info；确认清楚并开始推进后再改成 running。',
@@ -199,6 +201,7 @@ export function buildUserPrompt(input: {
   if (subscriptions.length === 0) lines.push('（暂无订阅）')
   for (const subscription of subscriptions) {
     lines.push(`- ${subscription.id} [${subscription.status}] ${subscription.title}`)
+    if (subscription.jobId) lines.push(`  关联任务：${subscription.jobId}`)
     lines.push(`  监听：${subscription.scope.map(scopeText).join('、')}`)
     lines.push(`  触发：${triggerText(subscription)}`)
     lines.push(
@@ -212,6 +215,7 @@ export function buildUserPrompt(input: {
   if (schedulers.length === 0) lines.push('（暂无定时）')
   for (const scheduler of schedulers) {
     lines.push(`- ${scheduler.id} [${scheduler.status}] ${scheduler.title}`)
+    if (scheduler.jobId && canSee(scheduler.jobId)) lines.push(`  关联任务：${scheduler.jobId}`)
     if (scheduler.trigger.type === 'once') {
       lines.push(`  触发：一次性 ${formatZoned(scheduler.trigger.at, DEFAULT_TIMEZONE)}`)
     } else {
