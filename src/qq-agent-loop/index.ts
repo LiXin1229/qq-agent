@@ -349,7 +349,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             completed = true
             return
           }
-          resume = { jobId: dshCall.jobId, messages: [
+          resume = { ...resume, jobId: dshCall.jobId, messages: [
             ...resume.messages,
             toolMessage(dshCall.callId, dshCall.returns),
             ...dshCall.deferredCallIds.map(id => toolMessage(id, {
@@ -423,6 +423,8 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             provider: options.provider,
             store,
             files,
+            archivedJob: archive.job,
+            currentFileBusy: currentDsh?.isCurrentFileBusy,
             queryHistory: archive.available ? args => archive.query(args, {
               ownerUin: options.provider.ownerUin, botUin: options.provider.selfUin,
             }) : undefined,
@@ -439,9 +441,9 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             queueDshSubscription,
             dshTool: currentDsh && dshMessages.length ? (args, jobId, suspend, requirements) =>
               currentDsh.execute(args, jobId, dshMessages, () => gen === generation, suspend, requirements) : undefined,
-            suspendDsh(messages, call, parameterRetryUsed) {
+            suspendDsh(messages, call, parameterRetryUsed, attachments) {
               entry.wake = processingWake
-              entry.resume = { messages, jobId: call.jobId, parameterRetryUsed }
+              entry.resume = { messages, jobId: call.jobId, parameterRetryUsed, ...attachments }
               entry.dshCall = call
               entry.started = false
             },

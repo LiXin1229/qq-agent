@@ -14,11 +14,12 @@ import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
 import { TOOL_SCHEMAS, pendingPlanConfirmation, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
 import { dshTool } from './dsh-jobs.js'
-import type { PendingWake } from './persistence.js'
+import type { AttachmentCheckpoint, PendingWake } from './persistence.js'
 import type { AgentEventKind, Subscription, WakeCause } from './types.js'
+import type { AttachmentDeliveries } from './outgoing-attachments.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
-import { archiveJobsTool, queryHistoryTool } from './archive.js'
+import { archiveJobsTool, queryHistoryTool, type ArchivedJob } from './archive.js'
 import { createRoundProgress } from './round-progress.js'
 import { ToolParameterError, validateToolArgs } from './tool-validation.js'
 
@@ -43,12 +44,15 @@ export interface LoopOptions {
     messages: AgentMessage[],
     call: NonNullable<PendingWake['dshCall']>,
     parameterRetryUsed: boolean,
+    attachments: AttachmentCheckpoint,
   ) => void
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
   store: EntityStore
   files?: TaskFiles
+  archivedJob?: (id: string) => ArchivedJob | undefined
+  currentFileBusy?: (id: string) => boolean
   canRead?: (chatId: string) => boolean
   /** 查询当前写权限，用于提示词标注。 */
   canWrite?: (chatId: string) => boolean
@@ -132,6 +136,26 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
   const judgments = wake.kind === 'master' ? [wake, ...(wake.followups ?? [])]
     : wake.kind === 'batch' ? wake.items.filter(item => item.kind === 'judge') : wake.kind === 'judge' ? [wake] : []
+  const attachmentDeliveries: AttachmentDeliveries = new Map(options.resume?.attachmentDeliveries)
+  const attachmentSources: { id: string; record: FeedRecord }[] = []
+  for (const item of wake.kind === 'batch' ? wake.items : [wake]) {
+    if (item.kind === 'subscription') attachmentSources.push({ id: item.subscriptionId, record: item.rec })
+  }
+  const matchingAttachmentSource = (id: string, messageId: unknown) => {
+    const sources = judgments.filter(item => item.subscriptionIds.includes(id) &&
+      (messageId === undefined || item.rec.mid === messageId))
+    return sources.length === 1 ? sources[0]?.rec : undefined
+  }
+  for (const { id, chatId, mid } of options.resume?.attachmentMatches ?? []) {
+    const source = judgments.find(item => item.subscriptionIds.includes(id) && item.rec.chatId === chatId && item.rec.mid === mid)
+    if (source) attachmentSources.push({ id, record: source.rec })
+  }
+  const attachmentCheckpoint = (): AttachmentCheckpoint => ({
+    ...(attachmentDeliveries.size ? { attachmentDeliveries: [...attachmentDeliveries] } : {}),
+    ...(attachmentSources.length ? {
+      attachmentMatches: attachmentSources.map(({ id, record }) => ({ id, chatId: record.chatId, mid: record.mid })),
+    } : {}),
+  })
   const cancelledPlans = new Set<string>()
   let askingPlan = false
   let parameterRetryUsed = options.resume?.parameterRetryUsed ?? false
@@ -351,7 +375,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         const pendingPlan = pendingPlanConfirmation(store, affectedJob || null)
         const draftJob = call.name === 'job' && (call.args.state === undefined || call.args.state === 'needs_info')
         const ownerMessage =
-          call.name === 'sendMessage' && isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
+          call.name === 'sendMessage' && !(call.args.attachments as unknown[] | undefined)?.length &&
+          isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
         const planAsk = call.name === 'ask' && call.args.confirmPlan === true
         const query = call.name.startsWith('query') || call.name === readMessageImagesTool.name
         const status = call.name === dshTool.name && ['list', 'status', 'files'].includes(String(call.args.action))
@@ -438,6 +463,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
                   deferredCallIds: reply.toolCalls.slice(index + 1).map((call) => call.id),
                 },
                 parameterRetryUsed,
+                attachmentCheckpoint(),
               )
               suspended = true
             },
@@ -516,6 +542,25 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             offlineSubscription,
             dshOwner: Boolean(options.dshTool),
             alive: options.alive,
+            canRead: options.canRead,
+            canWrite: options.canWrite,
+            signal: options.signal,
+            files,
+            archivedJob: options.archivedJob,
+            currentFileBusy: options.currentFileBusy,
+            filePlanBlocked: id => Boolean(pendingPlanConfirmation(store, id) || cancelledPlans.has(id)),
+            sentTexts,
+            attachmentDeliveries,
+            canTriggerAttachmentSubscription: (id, mid) => Boolean(matchingAttachmentSource(id, mid)),
+            canDeliverAttachment: (target, { source }) => attachmentSources.some(({ id, record }) => {
+              const subscription = store.subscription(id)
+              const delivery = subscription?.attachmentDelivery
+              if (!subscription || !delivery || delivery.revoked || (subscription.status !== 'active' && !subscription.once) ||
+                  delivery.ownerUin !== provider.ownerUin || delivery.botUin !== provider.selfUin ||
+                  delivery.chatId !== target.chatId || record.recalled || options.canRead?.(record.chatId) === false) return false
+              return 'jobId' in source ? subscription.jobId === source.jobId && currentImageMessage(provider, record)
+                : source.chatId === record.chatId && source.messageId === record.mid
+            }),
             isOwnerWake: isCurrentOwnerWake,
             queueDshSubscription: options.queueDshSubscription && ((subscription, args) => {
               const sources = judgments.filter(item => item.subscriptionIds.includes(subscription.id) &&
@@ -559,7 +604,11 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         returns = outcome.returns
         owner = outcome.jobId
         if (owner && returns.planDecision === 'cancel') cancelledPlans.add(owner)
-        if (judging && triggerId && returns.ok === true) matchedSubscriptionIds.add(triggerId)
+        if (triggerId && returns.ok === true) {
+          if (judging) matchedSubscriptionIds.add(triggerId)
+          const record = matchingAttachmentSource(triggerId, call.args.messageId)
+          if (record && store.subscription(triggerId)?.attachmentDelivery) attachmentSources.push({ id: triggerId, record })
+        }
       } catch (error) {
         if (error instanceof ToolParameterError) {
           const key = `${call.name}:${error.field}`
@@ -631,6 +680,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       jobId,
       matchedSubscriptionIds: [...matchedSubscriptionIds],
       parameterRetryUsed,
+      ...attachmentCheckpoint(),
     })
   }
 
@@ -741,6 +791,7 @@ function sendsToOwner(name: string, args: Record<string, unknown>, provider: Cha
  */
 function sentTextKey(name: string, args: Record<string, unknown>): string | null {
   if (name !== 'ask' && name !== 'sendMessage') return null
+  if (name === 'sendMessage' && Array.isArray(args.attachments) && args.attachments.length) return null
   const target = args.target as { chatId?: unknown } | undefined
   const text = typeof args.text === 'string' ? args.text.trim() : ''
   if (!text || typeof target?.chatId !== 'string') return null

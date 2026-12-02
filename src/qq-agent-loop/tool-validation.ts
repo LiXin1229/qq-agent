@@ -13,6 +13,7 @@ type Schema = {
   minimum?: number
   maximum?: number
   exclusiveMinimum?: number
+  maxItems?: number
   pattern?: string
   description?: string
 }
@@ -46,6 +47,9 @@ function validate(value: unknown, schema: Schema, path: string): void {
     }
   } else if (type === 'array') {
     if (!Array.isArray(value)) throw new ToolParameterError(path, '应为数组', value)
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+      throw new ToolParameterError(path, `应至多包含 ${schema.maxItems} 项`)
+    }
     if (schema.items) value.forEach((entry, index) => validate(entry, schema.items!, `${path}[${index}]`))
   } else if (type === 'number' || type === 'integer') {
     if (typeof value !== 'number' || !(type === 'integer' ? Number.isSafeInteger(value) : Number.isFinite(value))) {
@@ -117,11 +121,39 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
   }
   validate(normalized, schema.parameters, 'args')
   if (normalized.target) target(normalized.target as Fields, 'target')
+  if (normalized.attachmentTarget) target(normalized.attachmentTarget as Fields, 'attachmentTarget')
   if (normalized.replyScope) target(normalized.replyScope as Fields, 'replyScope')
   if (normalized.text !== undefined) nonempty(normalized.text, 'text')
   if (normalized.mid !== undefined) nonempty(normalized.mid, 'mid')
   for (const field of ['id', 'jobId']) {
     if (normalized[field] !== undefined) nonempty(normalized[field], field)
+  }
+  if (name === 'sendMessage') {
+    const attachments = (normalized.attachments ?? []) as { type: string; source: Fields }[]
+    if (!attachments.length) nonempty(normalized.text, 'text')
+    attachments.forEach(({ type, source }, index) => {
+      const path = `attachments[${index}].source`
+      const fields = source.jobId !== undefined ? ['jobId', 'artifactId']
+        : ['chatId', 'messageId', type === 'image' ? 'index' : 'name']
+      for (const field of Object.keys(source)) {
+        if (!fields.includes(field)) throw new ToolParameterError(`${path}.${field}`, '与该附件来源不匹配')
+      }
+      for (const field of fields) {
+        if (field === 'artifactId') {
+          if (source.artifactId !== undefined) nonempty(source.artifactId, `${path}.artifactId`)
+        } else if (source[field] === undefined) {
+          throw new ToolParameterError(`${path}.${field}`, '为必填字段')
+        }
+      }
+      if (source.name !== undefined && !validInputName(source.name as string)) {
+        throw new ToolParameterError(`${path}.name`, '应为消息中显示的完整文件名')
+      }
+      if (source.jobId !== undefined) nonempty(source.jobId, `${path}.jobId`)
+    })
+  }
+  if (name === 'subscription' && normalized.attachmentTarget !== undefined &&
+      (normalized.id !== undefined || normalized.dshContinue === true)) {
+    throw new ToolParameterError('attachmentTarget', '仅用于新建负责发送 QQ 附件的普通订阅')
   }
   if (name === 'ask') {
     if (normalized.jobId === undefined) throw new ToolParameterError('jobId', '为必填字段，请先用 job 创建任务')

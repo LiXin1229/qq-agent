@@ -1479,6 +1479,162 @@ test('主人可读取他人私聊消息里的图片，原图进入模型请求',
   assert.deepEqual(await provider.readImages(photo, 1, 1024, 'ownerQuery'), [])
 })
 
+test('sendMessage 跨会话投递原图和归档文件，并逐项回报及去重', async (t) => {
+  const [{ runWake }, { createStore }, { createLiveChatProvider }, { toFeedRecord }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+    loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'),
+  ])
+  const now = () => 1795581180000
+  const ownerChat = 'private:8000'
+  const group = 'group:30001'
+  const friend = 'private:8100'
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const ownerRec = toFeedRecord({ user_id: 8000, message_id: 31, time: now() / 1000, message: '请发到指定会话' }, ownerChat, null)
+  const rawImage = { message_type: 'private', user_id: 8000, message_id: 32, time: now() / 1000,
+    message: [{ type: 'image', data: {} }, { type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/original' } }] }
+  const image = toFeedRecord(rawImage, ownerChat, null)
+  const document = Buffer.from('QQ 原始文档')
+  const rawDocument = { ...rawImage, message_id: 34, message: [{ type: 'file', data: {
+    file_name: '附件.txt', file_id: 'private-file', file_hash: 'abc', file_size: document.length,
+  } }] }
+  const history = [ownerRec, image, toFeedRecord(rawDocument, ownerChat, null)]
+  const published = []
+  const outgoing = []
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 1])
+  let writable = true
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    if (url.hostname === 'multimedia.nt.qq.com.cn') {
+      if (url.pathname === '/document') return new Response(document)
+      assert.equal(url.pathname, '/original')
+      return new Response(jpeg)
+    }
+    const params = JSON.parse(options.body)
+    const ok = data => Response.json({ retcode: 0, data })
+    switch (url.pathname) {
+      case '/get_login_info': return ok({ user_id: 9999 })
+      case '/get_msg':
+        if (params.message_id === 32) return ok(rawImage)
+        if (params.message_id === 34) return ok(rawDocument)
+        assert.equal(params.message_id, 33)
+        return ok({ ...rawImage, message_type: 'group', message_id: 33, group_id: 30002, user_id: 9000 })
+      case '/get_private_file_url':
+        assert.deepEqual(params, { user_id: 8000, file_id: 'private-file', file_hash: 'abc' })
+        return ok({ url: 'https://multimedia.nt.qq.com.cn/document' })
+      case '/send_group_msg':
+        outgoing.push([url.pathname, params])
+        return ok({ message_id: 99 })
+      case '/upload_group_file':
+        outgoing.push([url.pathname, params])
+        if (params.name === '附件.txt') {
+          assert.deepEqual(readFileSync(new URL(params.file)), document)
+          return ok({ file_id: 'uploaded-document' })
+        }
+        return Response.json({ retcode: 100, wording: '群文件上传失败' })
+      case '/upload_private_file':
+        outgoing.push([url.pathname, params])
+        return ok({ file_id: 'qq-file' })
+      default: assert.fail(url.pathname)
+    }
+  })
+  const canWrite = id => id === ownerChat || id === friend || (id === group && writable)
+  const access = { ownerChatId: () => ownerChat, list: () => [], canRead: id => id !== friend, canWrite }
+  const { provider } = createLiveChatProvider({
+    account: () => account, endpoint: () => ({ httpUrl: 'https://gateway.test' }), active: () => true,
+    runtime: { access, feed: {
+      read(id, { mids } = {}) { return history.filter(row => id === row.chatId && (!mids || mids.has(row.mid))) },
+      append(rows) { published.push(...rows) },
+    } },
+  })
+  const store = createStore(now)
+  const job = store.createJob({ name: '报告' })
+  const artifactId = 'artifacts/1234567890abcdef/report.pdf'
+  job.dsh = { ownerUin: '8000', botUin: '9999', phase: 'done', artifacts: [artifactId],
+    currentFile: { path: 'report.pdf', status: 'ready', artifactId } }
+  const file = { id: artifactId, path: fileURLToPath(import.meta.url), name: 'report.pdf', bytes: 100 }
+  const options = { provider, store, now, alive: () => true, log() {}, canRead: access.canRead, canWrite,
+    files: { artifact: async (selectedJob, id) => selectedJob === job && id === artifactId ? file : null } }
+  const target = { kind: 'group', chatId: group }
+  const attachments = [
+    { type: 'image', source: { chatId: ownerChat, messageId: '32', index: 1 } },
+    { type: 'file', source: { jobId: job.id, artifactId } },
+  ]
+  const mixed = { target, text: '请查收', attachments }
+  const ownerWake = { kind: 'master', rec: ownerRec, subscriptionIds: [] }
+  const run = async (steps, wake = ownerWake, overrides = {}) => {
+    const results = []
+    let step = 0
+    const llm = { async chat({ messages }) {
+      if (step > 0) results.push(JSON.parse(messages.at(-1).content[0].text))
+      const next = steps[step++]
+      if (!next) return say('')
+      return { text: '', toolCalls: [call(next.name ?? 'sendMessage', next.args ?? next, `delivery-${step}`)] }
+    } }
+    assert.equal(await runWake({ ...options, ...overrides, llm: () => llm }, wake), true)
+    return results
+  }
+
+  let checkpoint
+  const [partial, repeated, delivered] = await run([
+    mixed, mixed, { target: { kind: 'private', chatId: friend }, attachments: [{ type: 'file', source: { jobId: job.id } }] },
+  ], ownerWake, { afterTools: state => { checkpoint ??= state } })
+  assert.equal(partial.ok, false)
+  assert.equal(partial.text.status, 'sent')
+  assert.deepEqual(partial.attachments.map(item => item.status), ['sent', 'unconfirmed'])
+  assert.ok(repeated.text.duplicate)
+  assert.ok(repeated.attachments.every(item => item.duplicate))
+  assert.equal(delivered.ok, true)
+  assert.deepEqual(outgoing.map(item => item[0]), ['/send_group_msg', '/upload_group_file', '/upload_private_file'])
+  assert.deepEqual(outgoing[0][1], { group_id: 30001, message: [
+    { type: 'text', data: { text: '请查收' } }, { type: 'image', data: { file: `base64://${jpeg.toString('base64')}` } },
+  ] })
+  assert.equal(outgoing[1][1].group_id, 30001)
+  assert.equal(outgoing[2][1].user_id, 8100)
+  assert.deepEqual(published[0].segs, ['text', 'image'])
+  const [resumed] = await run([mixed], ownerWake, { resume: JSON.parse(JSON.stringify(checkpoint)) })
+  assert.ok(resumed.text.duplicate)
+  assert.ok(resumed.attachments.every(item => item.duplicate))
+  assert.equal(outgoing.length, 3)
+
+  writable = false
+  const [noWrite] = await run([{ target, attachments: [attachments[0]] }])
+  assert.match(noWrite.attachments[0].error, /写权限/)
+  writable = true
+  history[1] = { ...image, recalled: true }
+  const [recalled] = await run([{ target, attachments: [attachments[0]] }])
+  assert.match(recalled.attachments[0].error, /撤回/)
+  assert.equal(outgoing.length, 3)
+
+  const groupPhoto = { ...image, chatId: 'group:30002', kind: 'group', uid: '9000', mid: '33' }
+  const scope = [{ kind: 'group', chatId: groupPhoto.chatId }]
+  const trigger = { type: 'semantic', instruction: '测试投递' }
+  const [configured] = await run([{ name: 'subscription', args: { title: '转发附件', scope, trigger,
+    triggerAction: '转发本条消息的图片', attachmentTarget: target } }])
+  assert.equal(configured.ok, true, configured.error)
+  history.push(groupPhoto)
+  const permitted = { type: 'image', source: { chatId: groupPhoto.chatId, messageId: '33', index: 1 } }
+  const attempts = [
+    { name: 'triggerSubscription', args: { id: configured.id, messageId: '33' } },
+    { target, attachments: [attachments[0]] },
+    { target: { kind: 'private', chatId: friend }, attachments: [permitted] },
+    { target, attachments: [permitted] },
+  ]
+  const [matched, anotherSource, anotherTarget, authorized] = await run(attempts, { kind: 'judge', rec: groupPhoto, subscriptionIds: [configured.id] })
+  assert.equal(matched.ok, true)
+  assert.match(anotherSource.attachments[0].error, /未授权/)
+  assert.match(anotherTarget.attachments[0].error, /未授权/)
+  assert.equal(authorized.ok, true)
+  assert.equal(outgoing.length, 4)
+  assert.deepEqual(outgoing[3][1].message.map(segment => segment.type), ['image'])
+
+  const [forwardedFile] = await run([{ target, attachments: [
+    { type: 'file', source: { chatId: ownerChat, messageId: '34', name: '附件.txt' } },
+  ] }])
+  assert.equal(forwardedFile.ok, true, JSON.stringify(forwardedFile))
+  assert.equal(outgoing.at(-1)[0], '/upload_group_file')
+  assert.throws(() => readFileSync(new URL(outgoing.at(-1)[1].file)), { code: 'ENOENT' })
+})
+
 test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正确的图片会交给模型', async (t) => {
   const [{ createLiveChatProvider }, { createAgentLoop }, { createHostLlm }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/llm'),

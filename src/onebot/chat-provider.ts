@@ -1,4 +1,7 @@
 import { pathToFileURL } from 'node:url'
+import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 import type { ChatProvider } from '../qq-agent-loop/index.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
@@ -6,6 +9,7 @@ import { readGroupFile, readPrivateFile } from './message-files.js'
 import { messageImages, readImage } from './images.js'
 import { formatQQText } from './qq-text.js'
 import type { OneBotEndpoint } from './types.js'
+import type { MessageImage, OutgoingFile, SendTarget } from '../qq-agent-loop/ports.js'
 
 interface LiveChatOptions {
   runtime: FeedRuntime
@@ -123,6 +127,72 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
     return isCurrent() ? names : new Map<string, string>()
   }
 
+  async function deliverMessage(destination: SendTarget, text: string, images: MessageImage[],
+    current: () => boolean = () => true) {
+    const { kind, chatId } = destination
+    const id = targetId(chatId, kind)
+    if (id === null) throw new Error(`投递目标无效：${chatId}`)
+    if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
+    const { target, isCurrent } = await verifyEndpoint()
+    if (!isCurrent()) throw new Error('QQ 连接配置已变更')
+    if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
+    if (!current()) throw new Error('附件来源或本轮发送授权已失效')
+    const group = kind === 'group'
+    const formatted = text ? formatQQText(text) : ''
+    const message = images.length ? [
+      ...(formatted ? [{ type: 'text', data: { text: formatted } }] : []),
+      ...images.map(image => ({ type: 'image', data: { file: `base64://${Buffer.from(image.data).toString('base64')}` } })),
+    ] : formatted
+    const at = Date.now()
+    const data = await action(target, group ? 'send_group_msg' : 'send_private_msg', {
+      [group ? 'group_id' : 'user_id']: id,
+      message,
+      ...(images.length ? {} : { auto_escape: true }),
+    }, undefined, images.length ? FILE_TIMEOUT_MS : ACTION_TIMEOUT_MS) as { message_id?: string | number } | null | undefined
+    const mid = data?.message_id == null ? null : String(data.message_id)
+    // 已确认发送的消息只写入历史，不走实时消息分发。
+    if (isCurrent() && access.canRead(chatId)) {
+      feed.append([{
+        v: 1, chatId, kind, mid, seq: null, at, uid: provider.selfUin, nick: 'Luma', role: '',
+        text: images.length ? [formatted, ...images.map(() => '[图片]')].filter(Boolean).join(' ') : formatted,
+        segs: [...(images.length && !formatted ? [] : ['text']), ...images.map(() => 'image')],
+        atBot: false, replyTo: null, recalled: false, src: 'live', bf: null,
+      }])
+    }
+    return { ok: true, mid }
+  }
+
+  async function deliverFile({ kind, chatId }: SendTarget, file: OutgoingFile, current: () => boolean) {
+    const id = targetId(chatId, kind)
+    if (id === null) throw new Error(`投递目标无效：${chatId}`)
+    const check = () => {
+      if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
+      if (!current()) throw new Error('附件来源或本轮发送授权已失效')
+    }
+    check()
+    const { target, isCurrent } = await verifyEndpoint()
+    let directory: string | undefined
+    try {
+      let path: string
+      if ('path' in file) {
+        path = file.path
+      } else {
+        directory = await mkdtemp(join(tmpdir(), 'luma-qq-upload-'))
+        path = join(directory, 'attachment')
+        await writeFile(path, file.data, { flag: 'wx' })
+      }
+      if (!isCurrent()) throw new Error('QQ 连接配置已变更')
+      check()
+      const group = kind === 'group'
+      await action(target, group ? 'upload_group_file' : 'upload_private_file', {
+        [group ? 'group_id' : 'user_id']: id, file: pathToFileURL(path).href, name: file.name,
+      }, undefined, FILE_TIMEOUT_MS)
+    } finally {
+      if (directory) await rm(join(directory, 'attachment'), { force: true })
+        .then(() => rmdir(directory!)).catch(() => undefined)
+    }
+  }
+
   const provider: ChatProvider = {
     get selfUin() {
       return account().botQQ
@@ -130,42 +200,15 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
     get ownerUin() {
       return account().userQQ
     },
-    async sendMessage(destination, text) {
-      const { kind, chatId } = destination
-      const id = targetId(chatId, kind)
-      if (id === null) throw new Error(`投递目标无效：${chatId}`)
-      if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
-      const { target, isCurrent } = await verifyEndpoint()
-      if (!isCurrent()) throw new Error('QQ 连接配置已变更')
-      if (!access.canWrite(chatId)) throw new Error(`会话未开启写权限：${chatId}`)
-      const group = kind === 'group'
-      const message = formatQQText(text)
-      const at = Date.now()
-      const data = await action(target, group ? 'send_group_msg' : 'send_private_msg', {
-        [group ? 'group_id' : 'user_id']: id,
-        message,
-        auto_escape: true,
-      }) as { message_id?: string | number } | null | undefined
-      const mid = data?.message_id == null ? null : String(data.message_id)
-      // 已确认发送的文本只写入历史，不走实时消息分发。
-      if (isCurrent() && access.canRead(chatId)) {
-        feed.append([{
-          v: 1, chatId, kind, mid, seq: null, at, uid: provider.selfUin, nick: 'Luma', role: '',
-          text: message, segs: ['text'], atBot: false, replyTo: null, recalled: false, src: 'live', bf: null,
-        }])
-      }
-      return { ok: true, mid }
+    sendMessage(destination, text) {
+      return deliverMessage(destination, text, [])
     },
-    async sendOwnerFile(ownerUin, file, current) {
+    sendImages: deliverMessage,
+    sendFile: deliverFile,
+    sendOwnerFile(ownerUin, file, current) {
       const chatId = `private:${ownerUin}`
-      const id = targetId(chatId, 'private')
-      const canSend = () => current() && ownerUin === provider.ownerUin && chatId === access.ownerChatId() && access.canWrite(chatId)
-      if (id === null || !canSend()) throw new Error('当前主人私聊不可投递')
-      const { target, isCurrent } = await verifyEndpoint()
-      if (!isCurrent() || !canSend()) throw new Error('当前主人私聊不可投递')
-      await action(target, 'upload_private_file', {
-        user_id: id, file: pathToFileURL(file.path).href, name: file.name,
-      }, undefined, FILE_TIMEOUT_MS)
+      return deliverFile({ kind: 'private', chatId }, file,
+        () => current() && ownerUin === provider.ownerUin && chatId === access.ownerChatId())
     },
     async notifyTyping(chatId, isReplyPending) {
       const id = targetId(chatId, 'private')
@@ -283,7 +326,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
       check()
       return data
     },
-    async readImages(record, limit, maxBytes, source) {
+    async readImages(record, limit, maxBytes, source, offset = 0) {
       const { chatId, kind, mid } = record
       const id = targetId(chatId, kind)
       if (id === null || !mid || !/^-?\d+$/.test(mid) || !Number.isSafeInteger(Number(mid))) return []
@@ -317,7 +360,7 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
           !(time > 0 && (time === record.at || time === Math.floor(record.at / 1000)))) return []
       }
 
-      const images = await Promise.all(messageImages(message.message ?? message.raw_message).slice(0, limit)
+      const images = await Promise.all(messageImages(message.message ?? message.raw_message).slice(offset, offset + limit)
         .map(image => readImage(image, maxBytes, signal, async file => {
           if (!isCurrent() || !canRead()) return null
           return await action(target, 'get_image', { file }, signal) as { url?: unknown; file?: unknown } | null

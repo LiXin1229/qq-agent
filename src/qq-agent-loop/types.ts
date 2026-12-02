@@ -122,6 +122,8 @@ export interface Subscription {
   once: boolean
   /** 命中后交给 agent 的下一步指令。 */
   triggerAction: string
+  /** 主人在实时私聊中为本订阅指定的附件投递目标。 */
+  attachmentDelivery?: { chatId: string; ownerUin: string; botUin: string; revoked?: boolean }
   /** 主人私聊设置的 DSH 续跑绑定。动作指令沿用 triggerAction。 */
   dshContinue?: { ownerUin: string; botUin: string; revoked?: boolean } & (
     { sessionId: string; location: DshLocation } | { sessionId?: undefined; location?: undefined }

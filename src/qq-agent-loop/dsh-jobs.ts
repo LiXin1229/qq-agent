@@ -522,6 +522,10 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
   }
 
   return {
+    isCurrentFileBusy(id: string): boolean {
+      const job = store.job(id)
+      return owned(job) && currentFileBusy(job)
+    },
     /** 接续旧任务的默认目录回复，保留已有挂起上下文。 */
     async acceptWorkspaceReply(message: FeedRecord): Promise<boolean> {
       if (!port.available()) return false

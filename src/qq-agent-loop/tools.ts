@@ -8,14 +8,28 @@ import type { ChatProvider, Contact, SendTarget } from './ports.js'
 import type { EntityStore } from './store.js'
 import type { ToolSchema } from './llm.js'
 import type { Job, JobState, Scheduler, SchedulerTrigger, Subscription, SubscriptionTrigger, WatchScope } from './types.js'
+import type { ArchivedJob } from './archive.js'
 import { DEFAULT_TIMEZONE, formatZoned, isValidTimeZone, nextCronRun, parseCron } from './cron.js'
 import { CHAT_ID, GROUP_CHAT_ID, queryTime } from './tool-validation.js'
+import { deliverAttachments, type Attachment, type AttachmentDeliveries } from './outgoing-attachments.js'
+import type { TaskFiles } from './task-files.js'
 
 /** 一次工具执行的环境。 */
 export interface ToolRuntime {
   /** QQ 抽象（发消息 / 查会话 / 读历史）。 */
   provider: ChatProvider
   offlineSubscription?: boolean
+  canRead?: (chatId: string) => boolean
+  canWrite?: (chatId: string) => boolean
+  signal?: AbortSignal
+  files?: TaskFiles
+  archivedJob?: (id: string) => ArchivedJob | undefined
+  filePlanBlocked?: (jobId: string) => boolean
+  currentFileBusy?: (jobId: string) => boolean
+  canDeliverAttachment?: (target: SendTarget, attachment: Attachment) => boolean
+  canTriggerAttachmentSubscription?: (subscriptionId: string, messageId: unknown) => boolean
+  attachmentDeliveries?: AttachmentDeliveries
+  sentTexts?: Map<string, string>
   /** 实体仓库（任务 / 订阅）。 */
   store: EntityStore
   /** 时钟。 */
@@ -57,6 +71,17 @@ export const readMessageImagesTool: ToolSchema = {
     required: ['chatId', 'mid'],
     additionalProperties: false,
   },
+}
+
+const sendTargetSchema = {
+  type: 'object',
+  description: '目标 QQ 会话',
+  properties: {
+    kind: { type: 'string', enum: ['group', 'private'] },
+    chatId: CHAT_ID,
+  },
+  required: ['kind', 'chatId'],
+  additionalProperties: false,
 }
 
 /** 给模型看的工具声明列表。 */
@@ -122,23 +147,38 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'sendMessage',
-    description: '往指定会话发一条文字消息。不需要回复时不要调用。',
+    description: '往指定 QQ 会话发送文字、原图或可下载文件。text 或 attachments 至少填写一项。不需要回复时不要调用。',
     parameters: {
       type: 'object',
       properties: {
-        target: {
-          type: 'object',
-          description: '发到哪',
-          properties: {
-            kind: { type: 'string', enum: ['group', 'private'] },
-            chatId: CHAT_ID,
-          },
-          required: ['kind', 'chatId'],
-          additionalProperties: false,
-        },
+        target: sendTargetSchema,
         text: { type: 'string', description: '消息内容' },
+        attachments: {
+          type: 'array', maxItems: 4,
+          description: '最多 4 项。QQ 原图用 chatId、messageId、index，原消息文件用 chatId、messageId、name。任务产物用 jobId、artifactId，可选以内嵌图片或文件发送。发送已发布的持续维护最新版时省略 artifactId。',
+          items: {
+            type: 'object',
+            properties: {
+              type: { type: 'string', enum: ['image', 'file'] },
+              source: {
+                type: 'object',
+                properties: {
+                  chatId: CHAT_ID,
+                  messageId: { type: 'string', pattern: '^-?\\d+$', description: '来源 QQ 消息 ID' },
+                  index: { type: 'integer', minimum: 0, description: '原消息中的图片序号，从 0 开始，只数图片' },
+                  name: { type: 'string', description: '原消息显示的完整文件名' },
+                  jobId: { type: 'string', description: '已归档文件所在任务 ID' },
+                  artifactId: { type: 'string', description: 'dshSession files 返回的归档文件 ID' },
+                },
+                additionalProperties: false,
+              },
+            },
+            required: ['type', 'source'],
+            additionalProperties: false,
+          },
+        },
       },
-      required: ['target', 'text'],
+      required: ['target'],
       additionalProperties: false,
     },
   },
@@ -226,6 +266,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         },
         once: { type: 'boolean', description: '只触发一次？默认 false' },
         triggerAction: { type: 'string', description: '命中后交给 agent 的下一步指令，例如「通知 master」' },
+        attachmentTarget: { ...sendTargetSchema, description: '主人明确要求自动投递 QQ 附件时指定目标。附件来源限命中消息或绑定任务。' },
         dshContinue: { type: 'boolean', description: '主人在实时私聊明确要求订阅命中后通过 DSH 执行时传 true，须传现有 jobId。triggerAction 只写工作区操作。转发或通知 QQ 时，再调用一次 subscription 创建普通订阅，省略 dshContinue。新任务可先创建，首次 DSH 成功后自动接上。' },
       },
       additionalProperties: false,
@@ -238,7 +279,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
       type: 'object',
       properties: {
         id: { type: 'string', description: '订阅 id' },
-        messageId: { type: 'string', description: 'DSH 续跑订阅的来源消息 ID。同一订阅命中批次内多条消息时，每条分别调用并指定该字段。' },
+        messageId: { type: 'string', description: 'DSH 续跑或附件订阅的来源消息 ID。同一订阅命中批次内多条消息时，每条分别调用并指定该字段。' },
         observations: { type: 'string', description: 'DSH 续跑订阅的来源图片或附件可辨认的作业内容。只描述当前消息里的资料。' },
         fileName: { type: 'string', description: 'DSH 续跑需要读取当前群聊或私聊消息中的文件时，提供该消息内已确认的完整文件名。' },
         planDecision: { type: 'string', enum: ['approve', 'revise', 'cancel'],
@@ -452,13 +493,17 @@ function upsertJob(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
   return { returns: { ok: true, id: job.id }, jobId: job.id }
 }
 
-function sendToolText(runtime: ToolRuntime, target: SendTarget, text: string) {
+function formatToolText(runtime: ToolRuntime, target: SendTarget, text: string) {
   const prefix = '【关机期间的订阅提醒】'
   if (runtime.offlineSubscription && target.kind === 'private' &&
       target.chatId === `private:${runtime.provider.ownerUin}` && !text.startsWith(prefix)) {
     text = `${prefix}\n${text}`
   }
-  return runtime.provider.sendMessage(target, text)
+  return text
+}
+
+function sendToolText(runtime: ToolRuntime, target: SendTarget, text: string) {
+  return runtime.provider.sendMessage(target, formatToolText(runtime, target, text))
 }
 
 /**
@@ -473,6 +518,11 @@ async function sendMessage(args: Record<string, unknown>, runtime: ToolRuntime):
     chatId: runtime.chatId,
   }
   const text = asText(args.text)
+  const attachments = args.attachments as Attachment[] | undefined
+  if (attachments?.length) {
+    const returns = await deliverAttachments(runtime, target, text, attachments, caption => formatToolText(runtime, target, caption))
+    return { returns, jobId: runtime.jobId }
+  }
   if (!text) return fail('text 不能为空')
   const sent = await sendToolText(runtime, target, text)
   if (!sent.ok) return fail(`发送失败：${target.chatId} 不存在或不可发`)
@@ -557,6 +607,7 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     if (isDshQuestion(runtime, subscription)) return fail('DSH 的提问由 dshSession 管理')
     if (!subscription) return fail(`订阅不存在：${id}`)
     if (subscription.dshContinue && !runtime.isOwnerWake?.()) return fail('仅主人实时私聊可查询或取消 DSH 续跑订阅')
+    if (subscription.attachmentDelivery && !runtime.isOwnerWake?.()) return fail('仅主人实时私聊可查询或取消附件投递订阅')
     // 取消：只允许转向 ended（与定时一致）
     if (args.status !== undefined) {
       if (args.status !== 'ended') return fail('status 目前只支持 ended')
@@ -565,6 +616,7 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
       }
       // 一次性订阅命中即结束。显式取消也要撤回尚未提交的 DSH 动作。
       if (subscription.dshContinue) subscription.dshContinue.revoked = true
+      if (subscription.attachmentDelivery) subscription.attachmentDelivery.revoked = true
       runtime.store.updateSubscription(id, { status: 'ended' })
       return { returns: { ok: true, id, status: 'ended' }, jobId: subscription.jobId ?? runtime.jobId }
     }
@@ -585,6 +637,15 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建订阅`)
   }
   let dshContinue: Subscription['dshContinue']
+  let attachmentDelivery: Subscription['attachmentDelivery']
+  const attachmentTarget = asTarget(args.attachmentTarget)
+  if (attachmentTarget) {
+    if (!runtime.isOwnerWake?.()) return fail('仅主人实时私聊可设置订阅的附件发送目标')
+    if (!(runtime.canWrite?.(attachmentTarget.chatId) ?? runtime.provider.listContacts().some(
+      contact => contact.chatId === attachmentTarget.chatId && contact.canWrite !== false,
+    ))) return fail('附件目标会话未开启写权限')
+    attachmentDelivery = { chatId: attachmentTarget.chatId, ownerUin: runtime.provider.ownerUin, botUin: runtime.provider.selfUin }
+  }
   if (args.dshContinue === true) {
     if (!runtime.isOwnerWake?.() || !runtime.dshOwner) return fail('仅主人实时私聊可设置 DSH 续跑订阅')
     // 拒绝明确的 QQ 发送指令，避免把转发交给没有 QQ 工具的 DSH 会话。
@@ -607,8 +668,10 @@ function upsertSubscription(args: Record<string, unknown>, runtime: ToolRuntime)
     once: args.once === true,
     triggerAction,
     dshContinue,
+    attachmentDelivery,
   })
   return { returns: { ok: true, id: subscription.id,
+    ...(attachmentDelivery ? { attachmentTarget } : {}),
     ...(dshContinue ? { dshContinue: true, awaitingDsh: !dshContinue.sessionId } : {}) }, jobId }
 }
 
@@ -653,6 +716,9 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
   }
   if (args.planDecision !== undefined) return fail('这条订阅不是方案确认')
 
+  if (subscription.attachmentDelivery && !runtime.canTriggerAttachmentSubscription?.(id, args.messageId)) {
+    return fail('请指定本次命中的唯一来源消息 ID')
+  }
   if (subscription.dshContinue) {
     const queued = runtime.queueDshSubscription?.(subscription, args)
     if (!queued || !queued.ok) return fail(queued?.error ?? '只有本次匹配的来源消息可以触发 DSH 续跑')
@@ -661,7 +727,8 @@ function triggerSubscription(args: Record<string, unknown>, runtime: ToolRuntime
   }
   recordSubscriptionHit(runtime, subscription)
   return {
-    returns: { ok: true, triggerAction: subscription.triggerAction, jobId: subscription.jobId },
+    returns: { ok: true, triggerAction: subscription.triggerAction, jobId: subscription.jobId,
+      ...(subscription.attachmentDelivery ? { attachmentTarget: subscription.attachmentDelivery.chatId } : {}) },
     jobId: subscription.jobId ?? runtime.jobId,
   }
 }
