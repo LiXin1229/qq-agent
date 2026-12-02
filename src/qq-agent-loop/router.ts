@@ -80,7 +80,6 @@ export function createRouter(options: RouterOptions): Router {
           continue
         }
         fire(subscription)
-        log('wake', `订阅 ${subscription.id} 机械命中，唤醒 agent 执行：${subscription.triggerAction}`)
         dispatch({
           kind: 'subscription',
           rec,
@@ -97,7 +96,6 @@ export function createRouter(options: RouterOptions): Router {
         return
       }
       if (judgeIds.length > 0) {
-        log('wake', `唤醒 agent 判定订阅 ${judgeIds.join('、')} 是否命中`)
         dispatch({ kind: 'judge', rec, subscriptionIds: judgeIds })
       }
     },

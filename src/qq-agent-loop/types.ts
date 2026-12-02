@@ -221,7 +221,7 @@ export interface AgentEvent {
 
 /** 面板轮询拿到的一帧 agent 状态。 */
 export interface AgentSnapshot {
-  messageWindows?: Record<string, { recommendedSeconds: number; seconds: number }>
+  messageWindows?: Record<string, { recommendedSeconds: number; seconds: number; override?: number }>
   /** 队列里还有任务（含正在跑的那个）。 */
   busy: boolean
   /** 待执行任务数。 */

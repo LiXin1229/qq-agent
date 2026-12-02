@@ -318,6 +318,25 @@ export function fetchSessionActivity(): Promise<{ ok: boolean; lastMessageAt?: R
   return callApi('/sessions/activity')
 }
 
+export type MessageWindows = Record<string, { recommendedSeconds: number; seconds: number; override?: number }>
+
+export function fetchMessageWindows(): Promise<{ ok: boolean; conversations?: MessageWindows }> {
+  return callApi('/message-windows')
+}
+
+/**
+ * 改某个会话的消息窗口。
+ * @param chatId 会话 id（group:123 / private:789）。
+ * @param seconds 'auto' 表示跟随推荐值，数字表示固定秒数。
+ * @returns 保存结果。
+ */
+export function setMessageWindow(chatId: string, seconds: number | 'auto'): Promise<{ ok: boolean; message?: string }> {
+  return callApi('/message-windows', {
+    method: 'POST',
+    body: JSON.stringify({ chatId, seconds }),
+  })
+}
+
 /**
  * 改某个会话的读 / 写开关；打开读权限会顺带启动历史回补。
  * @param chatId 会话 id（group:123 / private:789）。

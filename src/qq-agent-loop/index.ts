@@ -461,6 +461,13 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             !rec.recalled && rec.src === 'live' && rec.uid === options.provider.ownerUin && rec.chatId === ownerChatId())
           : []
         const currentDsh = dsh
+        if (wake.kind === 'batch') {
+          log('wake', `开始处理 ${wake.rec.chatId} 的订阅批次（${wake.items.length} 项）`)
+        } else if (wake.kind === 'judge') {
+          log('wake', `唤醒 agent 判定订阅 ${wake.subscriptionIds.join('、')} 是否命中`)
+        } else if (wake.kind === 'subscription') {
+          log('wake', `订阅 ${wake.subscriptionId} 机械命中，唤醒 agent 执行：${wake.triggerAction}`)
+        }
         completed = await runWake(
           {
             provider: options.provider,

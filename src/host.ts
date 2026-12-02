@@ -135,6 +135,7 @@ export function apply(ctx: HostContext): void {
       listSessionContacts: liveChat.listSessionContacts,
       messageWindows: () => liveWindows.snapshot(liveChat.provider.listContacts().filter(chat => chat.canRead).map(chat => chat.chatId),
         `private:${liveChat.provider.ownerUin}`),
+      setMessageWindow: (chatId, value) => liveWindows.setConversation(chatId, value),
       // 真实 agent 懒创建：事件接入并核对登录号后才存在
       liveAgent: () => liveAgent?.snapshot() ?? null,
     })

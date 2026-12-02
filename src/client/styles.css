@@ -82,6 +82,14 @@
   gap: 12px;
 }
 
+/* 长会话名不挤走右侧操作：标题单行省略 */
+.luma-card-head > h2 {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 /* 标题后面的补充信息：比标题小一号，用弱化文字色。 */
 .luma-log-count {
   margin-left: 6px;
@@ -984,6 +992,29 @@
   height: 8px;
 }
 
+/* 会话窗口下拉框容器：固定宽度参与行内布局，给自绘箭头做定位参照 */
+.luma-window-tip {
+  position: relative;
+  display: inline-flex;
+  flex: none;
+}
+
+/* 浮层气泡：fixed 定位，避免被会话列表的滚动容器裁切 */
+.luma-tip-bubble-float {
+  position: fixed;
+  z-index: 100;
+  bottom: auto;
+  transform: translate(-50%, -100%);
+  opacity: 1;
+  visibility: visible;
+  pointer-events: none;
+  transition: none;
+}
+
+.luma-tip-bubble-float::after {
+  display: none;
+}
+
 /* ---------- 交互态（hover 只在有指针时生效） ---------- */
 
 @media (hover: hover) {
@@ -1240,7 +1271,7 @@
 /* 左会话列表 + 右消息记录 */
 .luma-msg-layout {
   display: grid;
-  grid-template-columns: 232px minmax(0, 1fr);
+  grid-template-columns: 224px minmax(0, 1fr);
   gap: 16px;
   align-items: start;
   margin-top: 16px;
@@ -1261,14 +1292,28 @@
   overflow: auto;
 }
 
+/* 会话行：左侧信息（名称 + 类型）+ 右侧消息窗口下拉框，整行统一留白与选中底色 */
+.luma-msg-chat-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 8px;
+  border-radius: var(--dsw-radius-md);
+}
+
+.luma-msg-chat-row.on {
+  background: var(--dsw-specific-sidebar-nav-item-active);
+}
+
 .luma-msg-chat {
   box-sizing: border-box;
   display: grid;
+  flex: 1;
   gap: 2px;
-  width: 100%;
-  padding: 8px 10px;
+  min-width: 0;
+  padding: 0;
   border: 0;
-  border-radius: var(--dsw-radius-md);
   background: transparent;
   color: var(--dsw-alias-label-primary);
   font: inherit;
@@ -1276,11 +1321,104 @@
   cursor: pointer;
 }
 
-.luma-msg-chat.on {
-  background: var(--dsw-specific-sidebar-nav-item-active);
+.luma-msg-chat:focus-visible {
+  outline-color: var(--dsw-focus-ring-color, var(--dsw-alias-state-business-primary));
+  outline-width: var(--dsw-focus-ring-width);
 }
 
-.luma-msg-chat-name {
+/* 消息窗口触发器：沿用 DSH 输入框配方（32px 高、0.5px 描边、md 圆角） */
+.luma-window-select-trigger {
+  box-sizing: border-box;
+  display: inline-flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  width: 75px;
+  height: 32px;
+  padding: 0 8px;
+  border: var(--dsh-hairline-width, 0.5px) solid var(--dsw-alias-border-l4);
+  border-radius: var(--dsw-radius-md);
+  background: var(--dsw-alias-bg-layer-1);
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.luma-window-select-trigger:disabled {
+  opacity: 0.4;
+  cursor: not-allowed;
+}
+
+/* 展开或键盘聚焦时用 DSH 的蓝色描边，替代原生 select 的 focus 样式 */
+.luma-window-select-trigger:focus-visible,
+.luma-window-select-trigger[aria-expanded='true'] {
+  border-color: var(--dsw-alias-state-business-primary);
+  outline: none;
+}
+
+.luma-window-select-value {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.luma-window-select-chevron {
+  flex: none;
+  color: var(--dsw-alias-label-caption);
+}
+
+/* 浮层菜单：DSH 菜单配方（16 外圆角、md 菜单项、elevation-prominent） */
+.luma-window-menu {
+  position: fixed;
+  z-index: 110;
+  box-sizing: border-box;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 4px;
+  border: 0;
+  border-radius: var(--dsw-radius-lg);
+  background: var(--dsw-menu-surface-fill);
+  -webkit-backdrop-filter: var(--dsw-menu-backdrop-filter);
+  backdrop-filter: var(--dsw-menu-backdrop-filter);
+  box-shadow: var(--dsw-elevation-prominent);
+  --dsw-elevation-stroke-color: var(--dsw-alias-border-l1);
+}
+
+.luma-window-menu-item {
+  display: flex;
+  align-items: center;
+  width: 100%;
+  min-height: 34px;
+  padding: 6px 8px;
+  border: 0;
+  border-radius: var(--dsw-radius-md);
+  background: transparent;
+  color: var(--dsw-alias-label-primary);
+  font: var(--dsw-font-xs-13);
+  text-align: left;
+  cursor: pointer;
+}
+
+.luma-window-menu-item[aria-selected='true'] {
+  background: var(--dsw-alias-interactive-bg-hover-solid);
+}
+
+.luma-window-menu-item:focus-visible {
+  outline: none;
+  background: var(--dsw-alias-interactive-bg-hover);
+}
+
+@media (hover: hover) {
+  .luma-window-menu-item:hover:not([aria-selected='true']) {
+    background: var(--dsw-alias-interactive-bg-hover);
+  }
+}
+
+/* 两行信息都单行省略，保证每个会话行高度一致 */
+.luma-msg-chat-name,
+.luma-msg-chat-kind {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
@@ -1361,7 +1499,7 @@
 }
 
 @media (hover: hover) {
-  .luma-msg-chat:hover:not(.on) {
+  .luma-msg-chat-row:hover:not(.on) {
     background: var(--dsw-alias-interactive-bg-hover);
   }
 }
