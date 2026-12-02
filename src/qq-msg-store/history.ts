@@ -7,6 +7,7 @@
 // 翻页参数用 message_seq（设计文档标了「必须真机验证」；网关不支持时只能取最近 N 条靠 mid 命中）。
 
 import type { FeedRecord } from './types.js'
+import type { LogSink } from '../core/logger.js'
 import { callAction, errorDetail, failText } from '../onebot/action.js'
 import { cqSegments } from '../onebot/image-segments.js'
 import type { OneBotEndpoint } from '../onebot/types.js'
@@ -47,9 +48,13 @@ export interface HistoryOptions {
   reverseOrder?: boolean
   /** 单页条数，默认 50。 */
   count?: number
-  /** 超时（毫秒），默认 8 秒。 */
+  /** 单次请求超时（毫秒），默认 30 秒。 */
   timeoutMs?: number
+  /** 标记调用来源并记录分页请求，不写入消息内容。 */
+  trace?: { source: 'store' | 'offline'; log: LogSink }
 }
+
+let historyRequestId = 0
 
 /** 归一化一条消息时用到的外部信息。 */
 export interface NormalizeOptions {
@@ -224,6 +229,7 @@ async function fetchHistory(
   idField: 'group_id' | 'user_id',
   id: string,
   opts: HistoryOptions,
+  phase: 'latest' | 'older' | 'forward',
 ): Promise<HistoryMsg[]> {
   if (!endpoint.httpUrl) throw new Error('没有 OneBot HTTP 地址：请先在 SnowLuma 控制台里开一个 HTTP 服务')
   const numeric = Number(String(id || '').trim())
@@ -233,14 +239,27 @@ async function fetchHistory(
   if (opts.messageId !== undefined) payload.message_id = opts.messageId
   if (opts.reverseOrder !== undefined) payload.reverse_order = opts.reverseOrder
 
+  // SnowLuma 会在返回群历史前解析群文件地址，含多个文件的一页可能耗时数十秒。
+  const timeoutMs = opts.timeoutMs ?? 30_000
+  const trace = opts.trace
+  const request = trace && `历史请求 #${++historyRequestId} source=${trace.source} action=${action} ${idField}=${numeric} phase=${phase} anchor=${opts.messageId ?? '无'} count=${payload.count}`
+  const startedAt = performance.now()
+  trace?.log.debug(`${request} 开始 timeout=${timeoutMs}ms`)
   let json: Record<string, unknown>
   try {
-    json = await callAction(endpoint, action, payload, opts.timeoutMs ?? 8000)
+    json = await callAction(endpoint, action, payload, timeoutMs)
   } catch (error) {
+    trace?.log.warn(`${request} 请求失败 elapsed=${Math.round(performance.now() - startedAt)}ms error=${error instanceof Error ? error.name : 'unknown'}`)
     throw new Error(`${action} 请求失败：${errorDetail(error)}`)
   }
-  if (!(json.status === 'ok' || json.retcode === 0)) throw new Error(`${action} 失败：${failText(json)}`)
-  return messagesOf(json)
+  const elapsed = Math.round(performance.now() - startedAt)
+  if (!(json.status === 'ok' || json.retcode === 0)) {
+    trace?.log.warn(`${request} OneBot 返回失败 elapsed=${elapsed}ms retcode=${typeof json.retcode === 'number' ? json.retcode : '未知'}`)
+    throw new Error(`${action} 失败：${failText(json)}`)
+  }
+  const messages = messagesOf(json)
+  trace?.log.debug(`${request} 完成 elapsed=${elapsed}ms returned=${messages.length}`)
+  return messages
 }
 
 /**
@@ -255,7 +274,8 @@ export async function fetchGroupHistory(
   groupId: string,
   opts: HistoryOptions = {},
 ): Promise<HistoryMsg[]> {
-  const page = await fetchHistory(endpoint, 'get_group_msg_history', 'group_id', groupId, opts)
+  const page = await fetchHistory(endpoint, 'get_group_msg_history', 'group_id', groupId, opts,
+    opts.messageId === undefined ? 'latest' : 'older')
   if (opts.messageId !== undefined || !page.length) return page
   // SnowLuma starts unanchored group history at its latest locally known sequence.
   // Walk forward to include messages sent while the gateway was stopped.
@@ -266,7 +286,7 @@ export async function fetchGroupHistory(
     const messageId = Number(last.message_id)
     if (!Number.isSafeInteger(messageId) || !messageId) break
     const forward = await fetchHistory(endpoint, 'get_group_msg_history', 'group_id', groupId,
-      { ...opts, messageId, count: Math.max(count, 2), reverseOrder: false })
+      { ...opts, messageId, count: Math.max(count, 2), reverseOrder: false }, 'forward')
     const newer = forward.filter(msg => Number(msg.message_seq) > Number(last.message_seq))
       .sort((a, b) => Number(a.message_seq) - Number(b.message_seq))
     if (!newer.length) break
@@ -288,5 +308,6 @@ export async function fetchFriendHistory(
   userId: string,
   opts: HistoryOptions = {},
 ): Promise<HistoryMsg[]> {
-  return fetchHistory(endpoint, 'get_friend_msg_history', 'user_id', userId, opts)
+  return fetchHistory(endpoint, 'get_friend_msg_history', 'user_id', userId, opts,
+    opts.messageId === undefined ? 'latest' : 'older')
 }

@@ -13,6 +13,7 @@ interface PrivateHistoryOptions {
   messageId?: number
   canRead(): boolean
   log?: LogSink
+  historyLog?: LogSink
 }
 
 /**
@@ -23,13 +24,19 @@ export async function fetchSnowLumaPrivateHistory(
   endpoint: OneBotEndpoint,
   options: PrivateHistoryOptions,
 ): Promise<HistoryMsg[]> {
-  const { dir, botQQ, userId, count, messageId, canRead, log } = options
+  const { dir, botQQ, userId, count, messageId, canRead, log, historyLog } = options
   if (!canRead()) return []
-  const page = await fetchFriendHistory(endpoint, userId, { count, messageId })
+  const page = await fetchFriendHistory(endpoint, userId, {
+    count, messageId, trace: historyLog && { source: 'store', log: historyLog },
+  })
   if (!canRead()) return []
   if (page.length >= count || !dir || !/^\d+$/.test(botQQ)) return page
   const file = join(dir, 'data', botQQ, 'messages.db')
-  if (!existsSync(file)) return page
+  const cacheLog = `私聊历史缓存 private:${userId} anchor=${messageId ?? '无'} gateway=${page.length}`
+  if (!existsSync(file)) {
+    historyLog?.debug(`${cacheLog} 数据库不存在`)
+    return page
+  }
 
   try {
     const { DatabaseSync } = await import('node:sqlite')
@@ -57,13 +64,18 @@ export async function fetchSnowLumaPrivateHistory(
           return []
         }
       })
-      if (!cached.length) return page
+      if (!cached.length) {
+        historyLog?.debug(`${cacheLog} 未找到可用记录`)
+        return page
+      }
       const messages = new Map(cached.map(msg => [String(msg.message_id), msg]))
       for (const msg of page) messages.set(String(msg.message_id ?? msg.real_id ?? ''), msg)
-      return [...messages.values()].sort((a, b) =>
+      const merged = [...messages.values()].sort((a, b) =>
         Number(a.time ?? 0) - Number(b.time ?? 0) ||
         Number(a.message_id ?? a.real_id) - Number(b.message_id ?? b.real_id),
       ).slice(-count)
+      historyLog?.debug(`${cacheLog} cached=${cached.length} returned=${merged.length}`)
+      return merged
     } finally {
       db.close()
     }

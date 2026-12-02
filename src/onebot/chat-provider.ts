@@ -3,6 +3,7 @@ import { mkdtemp, rm, rmdir, writeFile } from 'node:fs/promises'
 import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 import type { ChatProvider } from '../qq-agent-loop/index.js'
+import type { LogSink } from '../core/logger.js'
 import { fetchFriendHistory, fetchGroupHistory, toFeedRecord, readContext, type FeedRecord, type FeedRuntime } from '../qq-msg-store/index.js'
 import { callAction, failText } from './action.js'
 import { readGroupFile, readPrivateFile } from './message-files.js'
@@ -17,6 +18,7 @@ interface LiveChatOptions {
   endpoint: () => OneBotEndpoint
   active: () => boolean
   agentEnabled?: () => boolean
+  historyLog?: LogSink
 }
 
 export interface SessionContact {
@@ -66,7 +68,7 @@ async function fetchSessionContacts(target: OneBotEndpoint, kind: 'group' | 'pri
 }
 
 /** 连接 Agent 和已授权的真实 QQ 会话，实时事件由消息存储入口分发。 */
-export function createLiveChatProvider({ runtime, account, endpoint, active, agentEnabled = () => true }: LiveChatOptions) {
+export function createLiveChatProvider({ runtime, account, endpoint, active, agentEnabled = () => true, historyLog }: LiveChatOptions) {
   const { access, feed } = runtime
   const listeners = new Set<Parameters<ChatProvider['onMessage']>[0]>()
 
@@ -379,10 +381,11 @@ export function createLiveChatProvider({ runtime, account, endpoint, active, age
     },
     async historyPage(chatId: string, _seq: number | undefined, count: number, messageId?: number) {
       if (!access.canRead(chatId)) return []
+      historyLog?.debug(`离线订阅回补 ${chatId} 校验网关连接 seq=${_seq ?? '无'} anchor=${messageId ?? '无'} count=${count}`)
       const { target, isCurrent } = await verifyEndpoint()
       const [kind, id] = chatId.split(':')
       const fetch = kind === 'group' ? fetchGroupHistory : fetchFriendHistory
-      const page = await fetch(target, id!, { count, messageId })
+      const page = await fetch(target, id!, { count, messageId, trace: historyLog && { source: 'offline', log: historyLog } })
       if (!isCurrent() || !access.canRead(chatId)) throw new Error('回补期间账号或权限已变更')
       return page.map(msg => toFeedRecord(msg, chatId, 'restart', { selfUin: provider.selfUin }))
     },
