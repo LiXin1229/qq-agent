@@ -21,6 +21,7 @@ export interface SchedulerRunnerOptions {
   now: () => number
   /** 把一次唤醒排进 agent 队列。 */
   dispatch: (wake: WakeCause) => void
+  save?: () => void
   /** 活动日志。 */
   log: (kind: AgentEventKind, text: string) => void
 }
@@ -86,6 +87,14 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
   /** 正常到期和主人批准的补执行共用唤醒和任务账本。 */
   function fire(scheduler: Scheduler, at: number, missedRunAt?: number): void {
     const { id, title, jobId, trigger, triggerAction } = scheduler
+    if (scheduler.status !== 'active') return
+    const job = jobId ? store.job(jobId) : null
+    if (!job || store.jobEnded(job.id)) {
+      store.updateScheduler(id, { status: 'ended', nextRunAt: null })
+      log('skip', `定时 ${id} ${job ? '关联任务已结束' : '缺少有效的关联任务'}，已关闭，未执行`)
+      options.save?.()
+      return
+    }
     const missed = missedRunAt !== undefined
     const nextRunAt = trigger.type === 'once' ? null : missed ? scheduler.nextRunAt
       : nextCronRun(trigger.expression, at, trigger.timezone)
@@ -97,16 +106,14 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
       ...(missed ? { missedRunAt: null } : {}),
     })
 
-    if (jobId) {
-      store.addToolResult(jobId, {
-        name: 'scheduler',
-        params: { id },
-        returns: { ok: true, triggerAction, nextRunAt, ...(missed ? { missedRunAt } : {}) },
-        at,
-      })
-    }
+    store.addToolResult(job.id, {
+      name: 'scheduler',
+      params: { id },
+      returns: { ok: true, triggerAction, nextRunAt, ...(missed ? { missedRunAt } : {}) },
+      at,
+    })
     log('wake', `定时 ${id} ${missed ? '补执行' : '到点'}：${title}（动作：${triggerAction}）`)
-    dispatch({ kind: 'scheduler', schedulerId: id, jobId, triggerAction, ...(scheduler.dshTask ? { firedAt: at } : {}),
+    dispatch({ kind: 'scheduler', schedulerId: id, jobId: job.id, triggerAction, ...(scheduler.dshTask ? { firedAt: at } : {}),
       ...(missed ? { missedRunAt } : {}) })
   }
 
@@ -121,16 +128,7 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
         scheduler.status === 'active' && scheduler.nextRunAt !== null && scheduler.nextRunAt <= at,
     )
 
-    for (const scheduler of due) {
-      // 兜底守卫：关联任务已结束（或已不存在）时不再唤醒，直接把定时收掉
-      if (store.jobEnded(scheduler.jobId)) {
-        store.updateScheduler(scheduler.id, { status: 'ended', nextRunAt: null })
-        log('skip', `定时 ${scheduler.id} 的关联任务 ${scheduler.jobId} 已结束，跳过并关闭`)
-        continue
-      }
-
-      fire(scheduler, at)
-    }
+    for (const scheduler of due) fire(scheduler, at)
 
     arm()
   }
@@ -152,6 +150,7 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
     tick,
 
     resolveMissed(scheduler, run) {
+      if (scheduler.status !== 'active' || scheduler.missedRunAt === undefined) return
       if (run) fire(scheduler, now(), scheduler.missedRunAt)
       else store.updateScheduler(scheduler.id, {
         missedRunAt: null,

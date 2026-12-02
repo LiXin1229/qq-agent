@@ -195,6 +195,7 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
     if (normalized.status !== undefined) throw new ToolParameterError('id', '取消时必填，请提供已有编号')
     nonempty(normalized.title, 'title')
     nonempty(normalized.triggerAction, 'triggerAction')
+    if (name === 'scheduler') nonempty(normalized.jobId, 'jobId')
     const trigger = normalized.trigger as Fields | undefined
     if (!trigger) throw new ToolParameterError('trigger', '为必填字段，请填写触发类型和条件')
     if (name === 'subscription') {

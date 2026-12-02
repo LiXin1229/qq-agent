@@ -65,6 +65,7 @@ export function createRouter(options: RouterOptions): Router {
       }
 
       const ownerPrivate = rec.src !== 'backfill' && isMasterPrivate(provider, rec)
+      const judgeIds = liveWatches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
       // keyword 订阅机械命中；主人私聊中的 DSH 续跑仍由宿主直接排队。
       for (const subscription of liveWatches) {
         if (subscription.trigger.type !== 'keyword') continue
@@ -73,7 +74,11 @@ export function createRouter(options: RouterOptions): Router {
           if (options.queueDshSubscription?.(subscription, rec)) fire(subscription)
           continue
         }
-        if (ownerPrivate) continue
+        if (ownerPrivate) {
+          // 主人消息只跑一次 master 唤醒。附件订阅在该唤醒内核对并登记真实来源。
+          if (subscription.attachmentDelivery) judgeIds.push(subscription.id)
+          continue
+        }
         fire(subscription)
         log('wake', `订阅 ${subscription.id} 机械命中，唤醒 agent 执行：${subscription.triggerAction}`)
         dispatch({
@@ -85,7 +90,6 @@ export function createRouter(options: RouterOptions): Router {
         })
       }
 
-      const judgeIds = liveWatches.filter((item) => item.trigger.type !== 'keyword').map((item) => item.id)
       // 主人私聊必定唤醒；其余会话需要有待判定的订阅。
       if (ownerPrivate) {
         log('wake', judgeIds.length > 0 ? `主人私聊，唤醒 agent（待判定订阅 ${judgeIds.join('、')}）` : '主人私聊，唤醒 agent')

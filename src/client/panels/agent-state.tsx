@@ -183,6 +183,7 @@ export function AgentStateCard(props: AgentStateCardProps): React.ReactElement {
                   </div>
                   <div className="luma-agent-item-title">{scheduler.title}</div>
                   <div className="luma-agent-item-text">{schedulerTriggerLabel(scheduler)}</div>
+                  {scheduler.status === 'paused' && <div className="luma-agent-item-text">已暂停，等待确认关联任务</div>}
                   <div className="luma-agent-item-text">动作：{scheduler.triggerAction}</div>
                   <div className="luma-agent-item-meta">
                     {scheduler.nextRunAt === null ? '无下次' : `下次 ${formatDateTime(scheduler.nextRunAt)}`} · 已触发{' '}

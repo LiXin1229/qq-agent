@@ -78,6 +78,9 @@ test('一次性定时：到点唤醒 agent、自动结束、写入任务账本',
     {
       text: '',
       toolCalls: [
+        call('scheduler', { title: '漏填任务', trigger: { type: 'once', at: due }, triggerAction: '提醒' }, 'missing-job'),
+        call('scheduler', { title: '虚构任务', jobId: 'job-99', trigger: { type: 'once', at: due },
+          triggerAction: '提醒' }, 'unknown-job'),
         call(
           'scheduler',
           {
@@ -124,6 +127,8 @@ test('一次性定时：到点唤醒 agent、自动结束、写入任务账本',
   assert.equal(snapshot.schedulers[0].id, 'sch-1')
   assert.equal(snapshot.schedulers[0].status, 'active')
   assert.equal(snapshot.schedulers[0].nextRunAt, due)
+  assert.ok(snapshot.events.some(event => /scheduler 失败.*jobId/.test(event.text)))
+  assert.ok(snapshot.events.some(event => /scheduler 失败.*关联任务不存在/.test(event.text)))
 
   // 还没到点：tick 不应触发
   clock = due - 1
@@ -163,14 +168,16 @@ test('真实计时器：唤醒中新建的定时会被重新上弦，到点自�
   const due = Date.now() + 100
 
   const llm = scriptedLlm([
-    // 唤醒 1：建一个 100ms 后的一次性定时（agent 已 start 过，必须靠 refresh 重新上弦）
+    // 唤醒 1：建提醒任务和一次性定时（agent 已 start 过，必须靠 refresh 重新上弦）
     {
       text: '',
       toolCalls: [
+        call('job', { name: '马上提醒', state: 'running' }),
         call(
           'scheduler',
           {
             title: '马上提醒',
+            jobId: 'job-1',
             trigger: { type: 'once', at: due },
             triggerAction: '提醒主人',
           },
@@ -305,14 +312,12 @@ test('兜底守卫：关联任务不存在的定时到点直接关闭，不唤�
   const { createSchedulerRunner } = await loadModule('qq-agent-loop/scheduler')
 
   let clock = 1_000
-  const store = createStore(() => clock)
-  store.createScheduler({
-    title: '孤儿定时',
-    jobId: 'job-999',
-    trigger: { type: 'once', at: clock + 1_000 },
-    triggerAction: '提醒主人',
-    nextRunAt: clock + 1_000,
-  })
+  const legacy = { id: 'sch-1', title: '孤儿定时', jobId: 'job-999', status: 'active',
+    trigger: { type: 'once', at: clock + 1_000 }, triggerAction: '提醒主人',
+    nextRunAt: clock + 1_000, runCount: 0, lastRunAt: null, createdAt: clock }
+  const store = createStore(() => clock, { jobs: [], subscriptions: [], schedulers: [legacy] })
+  assert.throws(() => store.createScheduler(legacy), /定时必须关联/)
+  assert.throws(() => store.createScheduler({ ...legacy, jobId: null }), /定时必须关联/)
 
   const wakes = []
   const runner = createSchedulerRunner({
@@ -330,6 +335,53 @@ test('兜底守卫：关联任务不存在的定时到点直接关闭，不唤�
   assert.equal(wakes.length, 0)
   assert.equal(store.scheduler('sch-1').status, 'ended')
   assert.equal(store.scheduler('sch-1').nextRunAt, null)
+})
+
+test('启动迁移只补绑有唯一创建记录的旧定时，其余暂停并通知主人', async t => {
+  const { createMockQQ } = await loadModule('mock-qq/index')
+  const { createAgentLoop } = await loadModule('qq-agent-loop/index')
+  const { createStore } = await loadModule('qq-agent-loop/store')
+  const dir = mkdtempSync(join(tmpdir(), 'qq-scheduler-migration-'))
+  const stateFile = join(dir, 'agent.json')
+  const now = () => 1_700_000_000_000
+  const mock = createMockQQ(now)
+  const seed = createStore(now)
+  const first = seed.createJob({ name: '提醒任务', state: 'running' })
+  const second = seed.createJob({ name: '另一任务', state: 'running' })
+  const legacy = (id, jobId, title) => ({ id, title, jobId, status: 'active', runCount: 0, lastRunAt: null,
+    trigger: { type: 'once', at: now() + 60_000 }, nextRunAt: now() + 60_000,
+    triggerAction: '提醒主人', createdAt: now() })
+  const record = (job, id) => seed.addToolResult(job.id, { name: 'scheduler', params: {}, returns: { ok: true, id }, at: now() })
+  record(first, 'sch-1')
+  record(first, 'sch-2')
+  record(second, 'sch-2')
+  writeFileSync(stateFile, JSON.stringify({ ...seed.entities(), schedulers: [
+    legacy('sch-1', null, '能确认归属'), legacy('sch-2', null, '归属有歧义'),
+    legacy('sch-3', 'job-99', '原任务找不到'),
+    { ...legacy('sch-4', null, '历史提醒'), status: 'ended', nextRunAt: null, endedAt: now() },
+  ] }))
+  const llm = scriptedLlm([])
+  const open = () => createAgentLoop({ provider: mock.provider, stateFile, now, llm: () => llm.client })
+  let agent = open()
+  t.after(() => { agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  const ownerFeed = () => mock.provider.readMessages('private:10000').filter(item => item.uid === mock.provider.selfUin)
+
+  await agent.idle()
+  const [linked, ambiguous, missing, history] = agent.snapshot().schedulers
+  assert.equal(linked.jobId, first.id)
+  assert.equal(linked.status, 'active')
+  assert.equal(linked.nextRunAt, now() + 60_000)
+  assert.equal(ambiguous.status, 'paused')
+  assert.equal(ambiguous.nextRunAt, null)
+  assert.equal(missing.status, 'paused')
+  assert.equal(history.status, 'ended')
+  assert.equal(history.jobId, null)
+  assert.match(ownerFeed().at(-1).text, /2 项旧定时因无法确认关联任务已暂停/)
+  agent.close()
+  agent = open()
+  await agent.idle()
+  assert.equal(ownerFeed().length, 1)
+  assert.deepEqual(agent.snapshot().schedulers.map(item => item.status), ['active', 'paused', 'paused', 'ended'])
 })
 
 test('cron 定时：取消后不再触发，reset 清空', async () => {

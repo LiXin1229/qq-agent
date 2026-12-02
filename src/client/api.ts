@@ -507,8 +507,8 @@ export interface AgentScheduler {
   jobId: string | null
   trigger: { type: 'once'; at: number } | { type: 'cron'; expression: string; timezone: string }
   triggerAction: string
-  status: 'active' | 'ended'
-  /** 程序维护的下一次触发时间；已结束为 null。 */
+  status: 'active' | 'paused' | 'ended'
+  /** 程序维护的下一次触发时间；暂停或结束时为 null。 */
   nextRunAt: number | null
   lastRunAt: number | null
   runCount: number

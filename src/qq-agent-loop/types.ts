@@ -164,7 +164,7 @@ export interface Scheduler {
   /** 主人在实时私聊中授权的工作区任务，与 QQ 交付动作分别保存。 */
   dshTask?: { text: string; ownerUin: string; botUin: string; revoked?: boolean }
   /** 定时状态。 */
-  status: 'active' | 'ended'
+  status: 'active' | 'paused' | 'ended'
   /** 程序维护的下一次触发时间（ms）；已结束为 null。 */
   nextRunAt: number | null
   /** 离线期间到期、等待主人决定是否补执行的时间。 */

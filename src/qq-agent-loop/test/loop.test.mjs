@@ -50,6 +50,10 @@ function say(text) {
   return { text, toolCalls: [] }
 }
 
+function reminderJob(id, at) {
+  return { id, name: '提醒', state: 'running', description: '', abstract: '', toolExecutionResults: [], createdAt: at, updatedAt: at }
+}
+
 /**
  * 建一个按脚本回放的假模型；脚本用完还继续调用就抛错。
  * @param {Array<{text: string, toolCalls: any[]}>} script 回复脚本。
@@ -1480,10 +1484,10 @@ test('主人可读取他人私聊消息里的图片，原图进入模型请求',
 })
 
 test('sendMessage 跨会话投递原图和归档文件，并逐项回报及去重', async (t) => {
-  const [{ runWake }, { createStore }, { createLiveChatProvider }, { toFeedRecord }, { createSchedulerRunner }] = await Promise.all([
+  const [{ runWake }, { createStore }, { createLiveChatProvider }, { toFeedRecord }, { createSchedulerRunner }, { createRouter }] = await Promise.all([
     loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
     loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'),
-    loadModule('qq-agent-loop/scheduler'),
+    loadModule('qq-agent-loop/scheduler'), loadModule('qq-agent-loop/router'),
   ])
   const now = () => 1795581180000
   const ownerChat = 'private:8000'
@@ -1678,6 +1682,31 @@ test('sendMessage 跨会话投递原图和归档文件，并逐项回报及去�
   await run([{ name: 'subscription', args: { id: configuredDelivery.id, status: 'ended' } }])
   const [revoked] = await run([fileSend], wakes[1])
   assert.match(revoked.attachments[0].error, /未授权/)
+
+  const ownerTarget = { kind: 'private', chatId: ownerChat }
+  const [ownerDelivery] = await run([{ name: 'subscription', args: { title: '说天气时发最新版',
+    scope: [{ ...ownerTarget, senders: ['8000'] }], jobId: job.id,
+    trigger: { type: 'keyword', keywords: ['天气'] }, triggerAction: '把最新版发给主人', attachmentTarget: ownerTarget } }])
+  assert.equal(ownerDelivery.ok, true)
+  const ownerWakes = []
+  const router = createRouter({ provider, store, now, dispatch: wake => ownerWakes.push(wake), log() {} })
+  const message = { ...ownerRec, mid: '35', text: '天气' }
+  history.push(message)
+  router.handle(ownerRec)
+  router.handle(message)
+  assert.deepEqual(ownerWakes.map(wake => [wake.kind, wake.subscriptionIds]), [
+    ['master', []], ['master', [ownerDelivery.id]],
+  ])
+  const [wrongSource, matchedOwner, uploaded] = await run([
+    { name: 'triggerSubscription', args: { id: ownerDelivery.id, messageId: ownerRec.mid } },
+    { name: 'triggerSubscription', args: { id: ownerDelivery.id, messageId: message.mid } },
+    { target: ownerTarget, attachments: [{ type: 'file', source: { jobId: job.id } }] },
+  ], ownerWakes[1])
+  assert.equal(wrongSource.ok, false)
+  assert.equal(matchedOwner.ok, true)
+  assert.equal(store.subscription(ownerDelivery.id).triggeredCount, 1)
+  assert.equal(uploaded.attachments[0].status, 'sent')
+  assert.equal(outgoing.at(-1)[1].user_id, 8000)
 })
 
 test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正确的图片会交给模型', async (t) => {
@@ -1959,11 +1988,12 @@ test('重启后的逾期定时默认等待主人私聊决定，选择可跨重�
   const mock = createMockQQ(now)
   const script = scriptedLlm([say(''), say('')])
   const schedule = (id, title, trigger, nextRunAt) => ({
-    id, title, trigger, nextRunAt, jobId: null, triggerAction: title,
+    id, title, trigger, nextRunAt, jobId: `job-${id.slice(4)}`, triggerAction: title,
     status: 'active', lastRunAt: null, runCount: 0, createdAt: now() - 7200000,
   })
   writeFileSync(stateFile, JSON.stringify({
     lastOnlineAt: now() - 5400000,
+    jobs: [1, 2, 3, 4].map(id => reminderJob(`job-${id}`, now() - 7200000)),
     schedulers: [
       schedule('sch-1', '取快递', { type: 'once', at: missedAt }, missedAt),
       schedule('sch-2', '查询次日天气', { type: 'cron', expression: '0 22 * * *', timezone: 'Asia/Shanghai' }, missedAt),
@@ -2070,8 +2100,9 @@ test('离线定时支持主人自然语言确认，范围不清时追问并跨�
     },
   }
   writeFileSync(stateFile, JSON.stringify({
+    jobs: [1, 2].map(id => reminderJob(`job-${id}`, missedAt - 3600000)),
     schedulers: ['提醒取快递', '查询天气'].map((title, index) => ({
-      id: `sch-${index + 1}`, title, jobId: null, triggerAction: title,
+      id: `sch-${index + 1}`, title, jobId: `job-${index + 1}`, triggerAction: title,
       trigger: { type: 'once', at: missedAt }, status: 'active', nextRunAt: missedAt, lastRunAt: null, runCount: 0,
       createdAt: missedAt - 3600000,
     })),
@@ -2275,8 +2306,8 @@ test('a correction in the same owner window reaches the missed-schedule decision
   const chatId = `private:${mock.provider.ownerUin}`
   const stateFile = join(dir, 'agent.json')
   const dueAt = Date.now() - 60_000
-  writeFileSync(stateFile, JSON.stringify({ schedulers: [{
-    id: 'sch-1', title: '发提醒', jobId: null, trigger: { type: 'once', at: dueAt }, nextRunAt: dueAt,
+  writeFileSync(stateFile, JSON.stringify({ jobs: [reminderJob('job-1', dueAt - 60_000)], schedulers: [{
+    id: 'sch-1', title: '发提醒', jobId: 'job-1', trigger: { type: 'once', at: dueAt }, nextRunAt: dueAt,
     status: 'active', triggerAction: '发提醒', runCount: 0, lastRunAt: null, createdAt: dueAt - 60_000,
   }] }))
   const decisions = []
@@ -2478,10 +2509,10 @@ test('已结束任务在 72 小时后移出热区，历史跨重启可查且任�
   const job = seed.store.createJob({ name: '旧报告', state: 'running', abstract: '已交付' })
   const subscription = seed.store.createSubscription({ jobId: job.id, title: '等复核', scope: [],
     trigger: { type: 'keyword', keywords: [] }, once: false, triggerAction: '原订阅动作' })
-  const scheduler = seed.store.createScheduler({ jobId: null, title: '独立提醒', trigger: { type: 'once', at: clock + 1000 },
-    triggerAction: '原定时动作', nextRunAt: clock + 1000 })
+  const scheduler = { id: 'sch-1', jobId: null, title: '独立提醒', trigger: { type: 'once', at: clock + 1000 },
+    triggerAction: '原定时动作', nextRunAt: null, status: 'ended', endedAt: clock, runCount: 1, lastRunAt: clock, createdAt: clock }
+  seed.store.replaceEntities({ ...seed.store.entities(), schedulers: [scheduler] })
   seed.store.updateJob(job.id, { state: 'done' })
-  seed.store.updateScheduler(scheduler.id, { status: 'ended', nextRunAt: null })
   const endedAt = clock
   clock += day
   seed.store.addToolResult(job.id, { name: 'job', params: {}, returns: { detail: '原始工具明细' }, at: clock })

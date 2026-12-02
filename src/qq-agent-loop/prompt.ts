@@ -51,9 +51,11 @@ export function buildSystemPrompt(dsh = false, groupImages = false, history = fa
     '- 「有作业相关消息就告诉我」这类按内容判断的订阅用 semantic，结合文字和图片判断。只在主人要求匹配指定字词时用非空关键词。',
     '- 不再需要盯某条消息时，用 subscription（id + status=ended）取消它；不要为此停掉整个任务。待确认的方案订阅和 DSH 提问订阅不能这样取消，分别按方案回复和 dshSession 的流程处理。',
     '- 需要在未来某个时间点或按周期自动唤醒自己（提醒、定时检查）时，用 scheduler 工具：一次性用 once（at 为毫秒时间戳），周期用 cron（5 段表达式，按 Asia/Shanghai）。',
+    '- 新建任何定时都要显式传入已存在且未结束的 jobId。单独的提醒先用 job 创建一个小任务，再用返回的 id 安排定时。已因缺少关联任务暂停的旧定时，等主人明确归属和执行时间后重新安排。',
     '- 用 scheduler 后要核对返回的 nextRunAtLocal 是否等于主人要求的时间；不一致就取消后重建。',
     '- 标为离线待补的定时由程序根据主人明确的私聊回复处理。主人询问时可提示回复「查看待补定时」，不要用普通工具代替该流程。',
     '- 当「触发来源」显示某个订阅被命中时，必须执行它的触发动作。',
+    '- 主人私聊列出的待判定附件订阅要求先调用 triggerSubscription，messageId 取对应消息自己的 ID。返回 ok 后执行附件投递。',
     '- 工具返回 triggerAction 时，按它继续推进，直到确实不需要再调用工具。',
     '- 优先判定标有“命中后由宿主续跑 DSH”的语义订阅，直接根据当前来源消息判断。命中就调用 triggerSubscription 并传来源消息的 messageId。图片或附件里有能辨认的要求时一并传 observations；需要读取当前消息的文件且文件名已确认时传 fileName。返回 dshQueued 后由宿主执行并私聊汇报，即使当前是主人私聊，也无需为同一次命中再调用 dshSession。',
     '- 同一条消息符合多个订阅时，逐条判定并独立执行。dshQueued 只表示该条 DSH 续跑已入队，其他命中的普通订阅继续执行各自的 QQ 动作。分别以各自的工具结果为准。',
@@ -236,7 +238,9 @@ export function buildUserPrompt(input: {
   lines.push('')
 
   lines.push('# 定时')
-  const schedulers = store.schedulers().filter((item) => item.status === 'active')
+  const ownerPrivate = wake.kind === 'master' && rec?.src === 'live' && !rec.recalled &&
+    rec.uid === provider.ownerUin && rec.chatId === `private:${provider.ownerUin}`
+  const schedulers = store.schedulers().filter((item) => item.status === 'active' || (ownerPrivate && item.status === 'paused'))
   if (schedulers.length === 0) lines.push('（暂无定时）')
   for (const scheduler of schedulers) {
     lines.push(`- ${scheduler.id} [${scheduler.status}] ${scheduler.title}`)

@@ -300,7 +300,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
         id: { type: 'string', description: '要查询 / 取消的定时 id；新建时不要传' },
         status: { type: 'string', enum: ['ended'], description: '传 ended 表示取消该定时' },
         title: { type: 'string', description: '一句话标题，说明这个定时在等什么' },
-        jobId: { type: 'string', description: '关联任务 id；缺省用当前任务' },
+        jobId: { type: 'string', description: '新建定时时必填，必须是已存在且未结束的任务编号' },
         trigger: {
           type: 'object',
           description: '触发条件',
@@ -791,25 +791,25 @@ function upsertScheduler(args: Record<string, unknown>, runtime: ToolRuntime): T
   const nextRunAt = trigger.type === 'once' ? trigger.at : nextCronRun(trigger.expression, runtime.now(), trigger.timezone)
   if (nextRunAt === null) return fail('cron 表达式在 5 年内没有下一次触发时间')
 
-  const jobId = asText(args.jobId) || runtime.jobId
-  if (jobId && runtime.store.jobEnded(jobId)) {
-    return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建定时`)
-  }
+  const jobId = asText(args.jobId)
+  if (!jobId) return fail('新建定时需要 jobId，请先创建或选定任务')
+  const job = runtime.store.job(jobId)
+  if (!job) return fail(`关联任务不存在：${jobId}`)
+  if (runtime.store.jobEnded(jobId)) return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建定时`)
   const attachmentTarget = asTarget(args.attachmentTarget)
   const task = asText(args.dshTask)
   const { ownerUin, selfUin: botUin } = runtime.provider
-  const jobBinding = jobId ? runtime.store.job(jobId)?.dsh : undefined
+  const jobBinding = job.dsh
   const sameAccount = !jobBinding || (jobBinding.ownerUin === ownerUin && jobBinding.botUin === botUin)
   if (!task && /(?:调用|使用|用|执行)\s*[\x60「“]?\s*dshSession\b/i.test(triggerAction)) {
     return fail('定时无法直接调用 dshSession。工作区操作请写入 dshTask，triggerAction 只写执行结束后的 QQ 动作。')
   }
   if (task && (!runtime.isOwnerWake?.() || !runtime.dshOwner)) return fail('仅主人实时私聊可配置定时 DSH 执行')
-  if (task && (!jobId || !sameAccount)) return fail('定时 DSH 执行需要关联当前账号下的 jobId')
+  if (task && !sameAccount) return fail('定时 DSH 执行需要关联当前账号下的 jobId')
   if (task && pendingPlanConfirmation(runtime.store, jobId)) return fail('请先确认关联任务的方案')
   const dshTask = task ? { text: task, ownerUin, botUin } : undefined
   let attachmentDelivery: Scheduler['attachmentDelivery']
   if (attachmentTarget) {
-    if (!jobId) return fail('定时发送任务附件时需要关联任务 jobId')
     const { chatId } = attachmentTarget
     if (runtime.isOwnerWake?.()) {
       if (!sameAccount) return fail('请指定当前账号下的任务 jobId')

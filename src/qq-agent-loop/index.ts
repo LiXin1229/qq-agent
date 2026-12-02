@@ -351,6 +351,12 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       let scheduledDshResult: Record<string, unknown> | undefined
       try {
         const scheduler = wake.kind === 'scheduler' ? store.scheduler(wake.schedulerId) : null
+        if (wake.kind === 'scheduler' && (!wake.jobId || store.jobEnded(wake.jobId) ||
+            !scheduler || scheduler.jobId !== wake.jobId || scheduler.status === 'paused')) {
+          log('skip', `定时 ${wake.schedulerId} 缺少有效的关联任务，已跳过`)
+          completed = true
+          return
+        }
         const scheduledTask = scheduler?.dshTask
         if (wake.kind === 'scheduler' && (scheduledTask || dshCall)) {
           const { schedulerId, jobId } = wake
@@ -545,7 +551,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
       return outcome.ok && !outcome.duplicate
     },
   })
-  const schedulerRunner = createSchedulerRunner({ store, now, dispatch, log })
+  const schedulerRunner = createSchedulerRunner({ store, now, dispatch, log, save })
 
   /** 经由当前 QQ 接入给主人发一条系统通知。 */
   async function notifyOwner(text: string): Promise<void> {
