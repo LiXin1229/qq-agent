@@ -72,7 +72,11 @@ const options = {
   // react 和 DSH 的共享 UI 基元都由宿主的模块表提供，不能打进插件包里：
   // 打进包会复制一份实例，且 CSS Modules 会被 text loader 变成字符串而失效。
   external: ['react', '@deepseek-ai/dsh-client-ui-primitives'],
-  define: { 'process.env.LUMA_DEV_MODE': JSON.stringify(WATCH ? '1' : '0') },
+  define: {
+    'process.env.LUMA_DEV_MODE': JSON.stringify(WATCH ? '1' : '0'),
+    // 版本号在构建时从 package.json 注入，源码里不写死。
+    'process.env.LUMA_VERSION': JSON.stringify(pkg.version),
+  },
   write: false,
   sourcemap: 'inline',
   legalComments: 'none',

@@ -27,12 +27,15 @@ import { MessagesPanel } from './panels/messages'
 import { SessionsPanel } from './panels/sessions'
 import { WIZARD_STEP_KEY, WizardPanel } from './panels/wizard'
 import CSS from './styles.css'
-import { ChatGlyph, NavBar } from './ui'
+import { ChatGlyph, NavBar, TagGlyph } from './ui'
 import type { NavItem } from './ui'
 import { useConfirm } from './components/confirm-dialog'
 import { ToastView, useToast } from './components/toast'
 
 const devMode = process.env.LUMA_DEV_MODE === '1'
+
+/** 插件版本号，构建时由 build-client.mjs 从 package.json 的 version 注入。 */
+const PLUGIN_VERSION = process.env.LUMA_VERSION ?? '0.0.0'
 
 /** 当前选中的模块。 */
 type ModuleId = 'wizard' | 'connect' | 'chat' | 'sessions' | 'agent' | 'access' | 'messages' | 'agent-debug'
@@ -608,6 +611,10 @@ export function LumaPage(): React.ReactElement {
                   {attachBadge.label}
                 </span>
               ) : null}
+              <span className="luma-state">
+                <TagGlyph size={12} />
+                <span>v{PLUGIN_VERSION}</span>
+              </span>
             </div>
           </div>
           <div className="luma-hero-side">
