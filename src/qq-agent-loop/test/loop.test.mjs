@@ -522,6 +522,35 @@ test('工具参数错误反馈字段路径，允许一次预算内纠错并自�
   assert.equal(capped.remaining(), 0)
 })
 
+test('工具日志按配置截断摘要，关闭截断后保留参数末尾', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1795677796000
+  const target = { kind: 'private', chatId: 'private:100' }
+  const wake = { kind: 'master', rec: { ...target, src: 'live', uid: '100', mid: 'owner', at: now(),
+    text: '检查日志', recalled: false, segs: ['text'] }, subscriptionIds: [] }
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    async sendMessage() { return { ok: true, mid: 'sent' } },
+  }
+  const args = { text: '日志内容'.repeat(75), target }
+  const invalid = { ...args, chatId: target.chatId }
+
+  for (const toolLogMaxChars of [undefined, 250, 0]) {
+    const logs = []
+    const llm = scriptedLlm([{ text: '', toolCalls: [
+      call('sendMessage', invalid, 'invalid'), call('sendMessage', args, 'valid'),
+    ] }, say('')])
+    await runWake({ provider, store: createStore(now), now, toolLogMaxChars, llm: () => llm.client,
+      alive: () => true, log: (kind, text) => { if (kind === 'tool') logs.push(text) } }, wake)
+
+    const maxChars = toolLogMaxChars ?? 200
+    const serialized = JSON.stringify(invalid)
+    const expected = maxChars ? `${serialized.slice(0, maxChars)}…` : serialized
+    assert.equal(logs[0].split(' | 参数 ')[1], expected)
+    assert.equal(logs[1].endsWith('…'), maxChars > 0)
+    if (maxChars === 0) assert.match(logs[1], / → .*"ok":true/)
+  }
+})
+
 test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1700000000000

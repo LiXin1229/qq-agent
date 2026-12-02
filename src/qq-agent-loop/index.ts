@@ -81,6 +81,7 @@ export interface AgentLoopOptions {
   /** 固定轮数覆盖，用于直接控制执行预算的调用方。 */
   maxRounds?: number
   ownerRoundBudget?: () => OwnerRoundBudget
+  toolLogMaxChars?: () => number
 }
 
 /** agent 运行时。 */
@@ -478,6 +479,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
             now,
             maxRounds: options.maxRounds,
             ownerRoundBudget: options.ownerRoundBudget?.(),
+            toolLogMaxChars: options.toolLogMaxChars?.(),
             signal: lifecycle.signal,
             checkpoint: save,
             queueDshSubscription,

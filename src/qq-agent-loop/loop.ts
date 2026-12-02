@@ -5,7 +5,7 @@
 // 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
 
 import type { AgentContentBlock, AgentMessage, ImageContextBlock, LlmClient, ToolSchema } from './llm.js'
-import { DEFAULT_OWNER_ROUND_BUDGET, type OwnerRoundBudget } from '../core/config.js'
+import { DEFAULT_OWNER_ROUND_BUDGET, DEFAULT_TOOL_LOG_MAX_CHARS, type OwnerRoundBudget } from '../core/config.js'
 import { redact } from '../core/redact.js'
 import { currentImageMessage, prepareImageResults, type ImageInput } from './image-results.js'
 import { imageReference, type ImageReference, type TaskFiles } from './task-files.js'
@@ -70,6 +70,7 @@ export interface LoopOptions {
   /** 显式指定时使用固定上限。 */
   maxRounds?: number
   ownerRoundBudget?: OwnerRoundBudget
+  toolLogMaxChars?: number
 }
 
 /** 默认最大轮数。 */
@@ -106,6 +107,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       ? (options.ownerRoundBudget ?? DEFAULT_OWNER_ROUND_BUDGET)
       : undefined
   const maxRounds = options.maxRounds ?? budget?.hardRounds ?? DEFAULT_MAX_ROUNDS
+  const toolLogMaxChars = options.toolLogMaxChars ?? DEFAULT_TOOL_LOG_MAX_CHARS
   const progress = budget ? createRoundProgress(options.resume?.messages ?? []) : undefined
   const canQueryImages = () => Boolean(provider.readImages && isCurrentOwnerWake())
   const history = Boolean(options.queryHistory && isCurrentOwnerWake())
@@ -696,8 +698,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
               .filter(Boolean)
               .join(' ')
           : failed
-            ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(call.args)}`
-            : summarize(call.args, returns)
+            ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(toolLogMaxChars, call.args)}`
+            : summarize(toolLogMaxChars, call.args, returns)
       log('tool', `${call.name}${failed ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider)))
@@ -877,9 +879,10 @@ function messageOf(error: unknown): string {
  * 把一次工具调用压成一行日志。
  * @param args 调用参数。
  * @param returns 返回结果。
- * @returns 一行说明（截断到 200 字）。
+ * @param maxChars 最大摘要长度，0 表示不截断。
+ * @returns 一行脱敏后的说明。
  */
-function summarize(args: Record<string, unknown>, returns?: Record<string, unknown>): string {
+function summarize(maxChars: number, args: Record<string, unknown>, returns?: Record<string, unknown>): string {
   const text = redact(returns ? `${JSON.stringify(args)} → ${JSON.stringify(returns)}` : JSON.stringify(args))
-  return text.length > 200 ? `${text.slice(0, 200)}…` : text
+  return maxChars > 0 && text.length > maxChars ? `${text.slice(0, maxChars)}…` : text
 }

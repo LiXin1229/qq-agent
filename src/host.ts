@@ -111,6 +111,7 @@ export function apply(ctx: HostContext): void {
       ...options,
       windowFile,
       ownerRoundBudget: () => control.config().config.ownerRoundBudget,
+      toolLogMaxChars: () => control.config().config.toolLogMaxChars,
       llm: () =>
         createHostLlm({
           getLlm: () => ctx.get('llm') as HostLlmService | undefined,
