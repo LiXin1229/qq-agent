@@ -63,7 +63,8 @@ function fixture(options = {}) {
     async chat({ tools, messages }) {
       requests.push(structuredClone(messages))
       ownerTool = tools.some(tool => tool.name === 'dshSession')
-      return replies.shift() ?? { text: '', toolCalls: [] }
+      const reply = replies.shift()
+      return typeof reply === 'function' ? reply(messages) : reply ?? { text: '', toolCalls: [] }
     },
   }
   const agent = createAgentLoop({ provider, llm: () => model, dshSessions: port, stateFile: options.file, now: options.now })
@@ -101,6 +102,80 @@ function toolResult(messages, callId) {
   const message = messages.find(message => message.role === 'tool' && message.toolCallId === callId)
   return JSON.parse(message.content[0].text)
 }
+
+test('定时到点才执行 DSH，重启后恢复本轮归档并交付指定好友', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-scheduled-dsh-'))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const path = join(cwd, '犀浦天气.md')
+  const file = join(dir, 'agent.json')
+  const friend = { kind: 'private', chatId: 'private:301' }
+  const owner = { kind: 'private', chatId: 'private:100' }
+  const uploads = []
+  let clock = Date.now()
+  const options = { file, now: () => clock, workspaces: [{ id: 'w1', title: 'default-workspace', path: cwd }],
+    fileProvider: { listContacts: () => [friend, owner], async sendFile(target, file, current) {
+      assert.equal(current(), true)
+      uploads.push({ target, name: file.name, content: readFileSync(file.path, 'utf8') })
+    } } }
+  const f = fixture(options)
+  let restarted
+  t.after(() => { restarted?.agent.close(); f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  const call = (id, name, args) => ({ id, name, args })
+  const at = clock + 120_000
+  const schedule = { title: '定时写天气并发送', jobId: 'job-1', trigger: { type: 'once', at },
+    attachmentTarget: friend, triggerAction: '将本轮 Markdown 发给指定好友，上传成功后通知主人。' }
+  f.calls(call('create', 'job', { name: '天气文档' }))
+  f.calls(call('legacy', 'scheduler', { ...schedule, triggerAction: '用 dshSession 写文件' }))
+  f.calls(call('schedule', 'scheduler', { ...schedule, dshTask: '查询犀浦天气并写入犀浦天气.md，用 present 声明文件。' }))
+  await f.message('两分钟后写一份天气文档发给指定好友')
+  assert.equal(toolResult(f.requests.at(-1), 'legacy').ok, false)
+  assert.equal(toolResult(f.requests.at(-1), 'schedule').scheduledDsh, true)
+  assert.deepEqual(f.submitted, [])
+  assert.equal(f.agent.snapshot().schedulers.length, 1)
+
+  clock = at
+  f.agent.tickSchedulers()
+  await f.agent.idle()
+  assert.equal(f.agent.snapshot().schedulers[0].status, 'ended')
+  assert.equal(f.submitted.length, 1)
+  assert.match(f.submitted[0].text, /查询犀浦天气/)
+  assert.doesNotMatch(f.submitted[0].text, /上传成功后通知主人/)
+  const { requestId } = f.submitted[0]
+  f.agent.close()
+
+  const staleFile = { type: 'file', source: { jobId: 'job-1', artifactId: 'artifacts/0123456789abcdef/旧天气.md' } }
+  restarted = fixture({ ...options, replies: [
+    messages => {
+      const prompt = messages[0].content[0].text
+      const line = prompt.split('\n').find(line => line.startsWith('本次 DSH 执行结果'))
+      const result = JSON.parse(line.slice(line.indexOf('{')))
+      assert.equal(result.ok, true)
+      assert.equal(result.artifactIds.length, 1)
+      const attachment = { type: 'file', source: { jobId: 'job-1', artifactId: result.artifactIds[0] } }
+      return { text: '', toolCalls: [
+        call('stale', 'sendMessage', { target: friend, attachments: [staleFile] }),
+        call('send', 'sendMessage', { target: friend, attachments: [attachment] }),
+      ] }
+    },
+    messages => {
+      assert.match(toolResult(messages, 'stale').attachments[0].error, /未授权/)
+      assert.equal(toolResult(messages, 'send').attachments[0].status, 'sent')
+      return { text: '', toolCalls: [call('notify', 'sendMessage', { target: owner, text: '天气文档已发给好友' })] }
+    },
+  ] })
+  await restarted.agent.idle()
+  assert.equal(restarted.runs[0].turn.requestId, requestId)
+  writeFileSync(path, '模拟天气数据')
+  restarted.runs[0].resolve({ state: 'done', text: '文档已生成', presentedFiles: [path] })
+  const deadline = Date.now() + 3000
+  while (!restarted.sent.length && Date.now() < deadline) await setTimeout(5)
+  await restarted.agent.idle()
+  assert.deepEqual(restarted.submitted, [])
+  assert.deepEqual(uploads, [{ target: friend, name: '犀浦天气.md', content: '模拟天气数据' }])
+  assert.equal(restarted.sent.at(-1).target.chatId, owner.chatId)
+  assert.equal(restarted.hasTool, false)
+})
 
 test('拒绝把明确的 QQ 转发塞进 DSH 订阅，允许同一任务独立创建两条订阅', async t => {
   const f = fixture()

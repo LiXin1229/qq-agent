@@ -18,7 +18,9 @@ import type { ChatProvider } from './ports.js'
 import { createSerialQueue } from './queue.js'
 import { createRouter, hasRoutableContent, inScope } from './router.js'
 import { createSchedulerRunner } from './scheduler.js'
+import { formatZoned } from './cron.js'
 import { runWake, toolMessage } from './loop.js'
+import { pendingPlanConfirmation } from './tools.js'
 import { createDshJobs } from './dsh-jobs.js'
 import type { DshResult, DshSessionPort } from './dsh-port.js'
 import { isJobTerminal } from './store.js'
@@ -184,14 +186,19 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const entry = pending.find(entry => entry.dshCall?.jobId === jobId && !entry.dshCall.returns)
     const call = entry?.dshCall
     if (!entry || !call) return
+    const scheduled = entry.wake.kind === 'scheduler'
+    const artifactRoot = `jobs/${job?.storageId}/`
     const returns = { ok: result.state === 'done' && result.currentFile?.status !== 'unpublished', jobId, sessionId, state: result.state, text: result.text,
       ...(result.archived?.length ? { artifacts: result.archived } : {}),
       ...(result.skippedArtifacts?.length ? { skippedArtifacts: result.skippedArtifacts } : {}),
       ...(result.wordDelivery ? { wordDelivery: result.wordDelivery } : {}),
       ...(result.currentFile ? { currentFile: result.currentFile } : {}),
+      ...(scheduled ? { artifactIds: (result.archived ?? []).filter(path => path.startsWith(artifactRoot))
+        .map(path => path.slice(artifactRoot.length)) } : {}),
     }
     call.returns = returns
-    store.addToolResult(jobId, { name: entry.dshSubscription ? 'dshSubscription' : 'dshSession', params: call.params, returns, at: now() })
+    store.addToolResult(jobId, { name: scheduled ? 'dshScheduler' : entry.dshSubscription ? 'dshSubscription' : 'dshSession',
+      params: call.params, returns, at: now() })
     return entry.dshSubscription ? scheduleDshSubscriptions : () => enqueue(entry)
   }
 
@@ -334,15 +341,44 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
     const gen = generation
     queue.push(async () => {
       if (gen !== generation) return
-      const dshCall = entry.dshCall
+      let dshCall = entry.dshCall
       if (dshCall && !dshCall.returns) return
       // 在产生副作用前才标记 started，等待模型时可安全恢复。
       let completed = false
       let replyPending = true
       let processingWake = wake
       let resume = entry.resume
+      let scheduledDshResult: Record<string, unknown> | undefined
       try {
-        if (dshCall?.returns) {
+        const scheduler = wake.kind === 'scheduler' ? store.scheduler(wake.schedulerId) : null
+        const scheduledTask = scheduler?.dshTask
+        if (wake.kind === 'scheduler' && (scheduledTask || dshCall)) {
+          const { schedulerId, jobId } = wake
+          const job = jobId ? store.job(jobId) : null
+          const authorized = () => gen === generation && scheduledTask && !scheduledTask.revoked &&
+            scheduler && job && scheduler.jobId === job.id && !store.jobEnded(job.id) && !pendingPlanConfirmation(store, job.id) &&
+            scheduledTask.ownerUin === options.provider.ownerUin && scheduledTask.botUin === options.provider.selfUin &&
+            (!job.dsh || (job.dsh.ownerUin === scheduledTask.ownerUin && job.dsh.botUin === scheduledTask.botUin)) &&
+            scheduler.lastRunAt !== null && (scheduler.status === 'active' || scheduler.trigger.type === 'once')
+          if (!scheduler || !scheduledTask || !job || !authorized()) {
+            log('skip', `定时 ${schedulerId} 的 DSH 执行授权已失效`)
+            completed = true
+            return
+          }
+          if (!dshCall) {
+            const call = { jobId: job.id, callId: schedulerId, params: { schedulerId }, deferredCallIds: [] }
+            const task = `${scheduledTask.text}\n\n本次定时触发时间：${formatZoned(wake.firedAt ?? scheduler.lastRunAt ?? now())}（北京时间）。`
+            const outcome = dsh?.runScheduled(job, task, () => {
+              if (!authorized()) throw new Error('定时 DSH 执行授权已失效')
+            }, () => { entry.dshCall = call }) ?? { returns: { ok: false, error: 'DSH 宿主会话服务不可用' } }
+            if (outcome.returns.ok) return
+            dshCall = entry.dshCall = { ...call, returns: outcome.returns }
+            store.addToolResult(job.id, { name: 'dshScheduler', params: call.params, returns: outcome.returns, at: now() })
+            save()
+          }
+          scheduledDshResult = dshCall.returns
+          log('tool', `定时 ${schedulerId} 的 DSH 执行结果已返回`)
+        } else if (dshCall?.returns) {
           const binding = store.job(dshCall.jobId)?.dsh
           if (!resume || binding?.ownerUin !== options.provider.ownerUin || binding.botUin !== options.provider.selfUin ||
               wake.kind !== 'master' || wake.rec.chatId !== ownerChatId() || wake.rec.uid !== options.provider.ownerUin) {
@@ -448,6 +484,7 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
               entry.started = false
             },
             resume,
+            scheduledDshResult,
             beforeEffects: () => {
               if (!entry.started) {
                 entry.started = true

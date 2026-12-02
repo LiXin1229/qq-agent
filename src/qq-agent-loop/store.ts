@@ -69,6 +69,8 @@ export interface CreateSchedulerInput {
   trigger: Scheduler['trigger']
   triggerAction: string
   nextRunAt: number | null
+  attachmentDelivery?: Scheduler['attachmentDelivery']
+  dshTask?: Scheduler['dshTask']
 }
 
 /** 更新 Scheduler 的入参：只改传进来的字段。 */
@@ -288,6 +290,8 @@ export function createStore(now: () => number, initial?: StoredEntities, legacyE
         triggerAction: input.triggerAction,
         status: 'active',
         nextRunAt: input.nextRunAt,
+        ...(input.attachmentDelivery ? { attachmentDelivery: input.attachmentDelivery } : {}),
+        ...(input.dshTask ? { dshTask: input.dshTask } : {}),
         lastRunAt: null,
         runCount: 0,
         createdAt: now(),

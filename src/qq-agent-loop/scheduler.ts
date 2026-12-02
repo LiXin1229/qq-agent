@@ -106,7 +106,8 @@ export function createSchedulerRunner(options: SchedulerRunnerOptions): Schedule
       })
     }
     log('wake', `定时 ${id} ${missed ? '补执行' : '到点'}：${title}（动作：${triggerAction}）`)
-    dispatch({ kind: 'scheduler', schedulerId: id, jobId, triggerAction, ...(missed ? { missedRunAt } : {}) })
+    dispatch({ kind: 'scheduler', schedulerId: id, jobId, triggerAction, ...(scheduler.dshTask ? { firedAt: at } : {}),
+      ...(missed ? { missedRunAt } : {}) })
   }
 
   /**

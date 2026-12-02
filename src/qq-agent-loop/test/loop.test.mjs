@@ -1480,9 +1480,10 @@ test('主人可读取他人私聊消息里的图片，原图进入模型请求',
 })
 
 test('sendMessage 跨会话投递原图和归档文件，并逐项回报及去重', async (t) => {
-  const [{ runWake }, { createStore }, { createLiveChatProvider }, { toFeedRecord }] = await Promise.all([
+  const [{ runWake }, { createStore }, { createLiveChatProvider }, { toFeedRecord }, { createSchedulerRunner }] = await Promise.all([
     loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
     loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'),
+    loadModule('qq-agent-loop/scheduler'),
   ])
   const now = () => 1795581180000
   const ownerChat = 'private:8000'
@@ -1633,6 +1634,50 @@ test('sendMessage 跨会话投递原图和归档文件，并逐项回报及去�
   assert.equal(forwardedFile.ok, true, JSON.stringify(forwardedFile))
   assert.equal(outgoing.at(-1)[0], '/upload_group_file')
   assert.throws(() => readFileSync(new URL(outgoing.at(-1)[1].file)), { code: 'ENOENT' })
+
+  const recipient = { kind: 'private', chatId: friend }
+  const [configuredDelivery] = await run([{ name: 'subscription', args: { title: '延后交付报告', scope, trigger,
+    jobId: job.id, triggerAction: '安排一次定时交付', attachmentTarget: recipient } }])
+  assert.equal(configuredDelivery.ok, true)
+  const timing = { title: '确认报告并发送', jobId: job.id, triggerAction: '把归档报告发给好友',
+    trigger: { type: 'once', at: now() + 1000 }, attachmentTarget: recipient }
+  const normalWake = { kind: 'judge', rec: groupPhoto, subscriptionIds: [configuredDelivery.id] }
+  const [deliveryMatch, rejectedDelegation, scheduled] = await run([
+    { name: 'triggerSubscription', args: { id: configuredDelivery.id, messageId: '33' } },
+    { name: 'scheduler', args: { ...timing, attachmentTarget: target } },
+    { name: 'scheduler', args: timing },
+  ], normalWake)
+  assert.equal(deliveryMatch.ok, true)
+  assert.equal(rejectedDelegation.ok, false)
+  assert.equal(scheduled.ok, true, scheduled.error)
+
+  let clock = timing.trigger.at
+  const wakes = []
+  const runner = createSchedulerRunner({ store, now: () => clock, dispatch: wake => wakes.push(wake), log() {} })
+  runner.tick()
+  assert.equal(store.scheduler(scheduled.id).status, 'ended')
+  const [scheduledWake] = wakes
+  const fileSend = { target: recipient, attachments: [attachments[1]] }
+  const [visible, ledger, wrongRecipient, result] = await run([
+    { name: 'queryJobs', args: { id: job.id } },
+    { name: 'queryJobs', args: { id: job.id, toolResultOffset: 0 } },
+    { ...fileSend, target },
+    fileSend,
+  ], scheduledWake)
+  assert.deepEqual(visible.job.dsh.artifacts, [artifactId])
+  assert.equal(ledger.ok, false)
+  assert.match(wrongRecipient.attachments[0].error, /未授权/)
+  assert.equal(result.attachments[0].status, 'sent')
+  assert.equal(outgoing.at(-1)[1].user_id, 8100)
+
+  const retry = { ...timing, trigger: { type: 'once', at: clock + 1000 } }
+  const [rescheduled] = await run([{ name: 'scheduler', args: retry }], scheduledWake, { now: () => clock })
+  assert.equal(rescheduled.ok, true, rescheduled.error)
+  clock = retry.trigger.at
+  runner.tick()
+  await run([{ name: 'subscription', args: { id: configuredDelivery.id, status: 'ended' } }])
+  const [revoked] = await run([fileSend], wakes[1])
+  assert.match(revoked.attachments[0].error, /未授权/)
 })
 
 test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正确的图片会交给模型', async (t) => {

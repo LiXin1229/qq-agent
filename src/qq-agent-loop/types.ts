@@ -157,6 +157,12 @@ export interface Scheduler {
   trigger: SchedulerTrigger
   /** 到点后交给 agent 的下一步指令。 */
   triggerAction: string
+  /** 定时只能把关联任务的附件发到授权会话。 */
+  attachmentDelivery?: NonNullable<Subscription['attachmentDelivery']> & {
+    subscriptionSource?: { id: string; message: Pick<FeedRecord, 'chatId' | 'mid' | 'at' | 'uid'> }
+  }
+  /** 主人在实时私聊中授权的工作区任务，与 QQ 交付动作分别保存。 */
+  dshTask?: { text: string; ownerUin: string; botUin: string; revoked?: boolean }
   /** 定时状态。 */
   status: 'active' | 'ended'
   /** 程序维护的下一次触发时间（ms）；已结束为 null。 */
@@ -194,6 +200,7 @@ type SingleWake =
       schedulerId: string
       jobId: string | null
       triggerAction: string
+      firedAt?: number
       missedRunAt?: number
     }
 

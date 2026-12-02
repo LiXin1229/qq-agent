@@ -569,6 +569,21 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
       return launch(job, job.dsh.location, task, false, source, null, checkAuthorization)
     },
 
+    /** 由宿主执行定时中已保存的工作区操作。 */
+    runScheduled(job: Job, task: string, checkAuthorization: () => void, onSubmit: () => void): ToolOutcome {
+      if (job.dsh && !owned(job)) return fail('关联 DSH 任务不属于当前账号')
+      if (isWaiting(job.id) || (owned(job) && (job.dsh.phase === 'workspace' || currentFileBusy(job)))) {
+        return fail('关联任务正在执行或等待主人处理')
+      }
+      if (!port.available()) return fail('DSH 宿主会话服务不可用')
+      const location = job.dsh?.sessionId ? job.dsh.location : defaultLocation()
+      if (!location) return fail('DSH 工作区不可用')
+      checkAuthorization()
+      job.dsh ??= { ownerUin: provider.ownerUin, botUin: provider.selfUin, phase: 'submitting' }
+      onSubmit()
+      return launch(job as DelegatedJob, location, task, false, undefined, null, checkAuthorization)
+    },
+
     /** 仅调用方通过主人实时私聊检查之后才给模型提供此工具。 */
     async execute(
       args: Record<string, unknown>, currentJobId: string | null, messages: FeedRecord[],

@@ -27,6 +27,7 @@ export interface ToolRuntime {
   filePlanBlocked?: (jobId: string) => boolean
   currentFileBusy?: (jobId: string) => boolean
   canDeliverAttachment?: (target: SendTarget, attachment: Attachment) => boolean
+  taskAttachmentDelivery?: (jobId: string, chatId?: string) => Scheduler['attachmentDelivery']
   canTriggerAttachmentSubscription?: (subscriptionId: string, messageId: unknown) => boolean
   attachmentDeliveries?: AttachmentDeliveries
   sentTexts?: Map<string, string>
@@ -119,7 +120,7 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
   },
   {
     name: 'queryJobs',
-    description: '查询当前任务列表；传 id 时查单个任务。排查执行过程时传 id 和 toolResultOffset 查看工具记录。',
+    description: '查询当前任务列表；传 id 时查单个任务。获授权的后台交付需要传关联任务 id，可查 DSH 进度与归档文件 ID。主人排查执行过程时传 id 和 toolResultOffset 查看工具记录。',
     parameters: {
       type: 'object',
       properties: {
@@ -313,6 +314,8 @@ export const TOOL_SCHEMAS: ToolSchema[] = [
           additionalProperties: false,
         },
         triggerAction: { type: 'string', description: '到点后交给 agent 的下一步指令，例如「提醒 master」' },
+        attachmentTarget: { ...sendTargetSchema, description: '定时发送关联任务的文件时填写。主人可直接授权；获附件授权的订阅和定时可为同一任务和目标安排一次性检查。' },
+        dshTask: { type: 'string', description: '仅主人实时私聊设置。填写到点后由宿主执行的工作区操作，包括需要生成并归档的文件。triggerAction 只写执行结束后的 QQ 交付、汇报等操作。' },
       },
       additionalProperties: false,
     },
@@ -431,7 +434,22 @@ function queryJobs(args: Record<string, unknown>, runtime: ToolRuntime): ToolOut
   const id = asText(args.id)
   if (id) {
     const job = runtime.store.job(id)
-    if (!job || !canSeeJob(runtime, job)) return fail(`任务不存在：${id}`)
+    if (!job) return fail(`任务不存在：${id}`)
+    if (!canSeeJob(runtime, job)) {
+      const dsh = job.dsh
+      if (!dsh || dsh.ownerUin !== runtime.provider.ownerUin || dsh.botUin !== runtime.provider.selfUin ||
+          !runtime.taskAttachmentDelivery?.(id)) return fail(`任务不存在：${id}`)
+      if (args.toolResultOffset !== undefined) return fail('后台交付只可查看关联任务的进度和文件')
+      return ok({ job: { id, name: job.name, state: job.state, dsh: {
+        phase: dsh.phase,
+        updating: runtime.currentFileBusy?.(id) === true,
+        artifacts: dsh.artifacts ?? [],
+        ...(dsh.currentFile ? { currentFile: {
+          status: dsh.currentFile.status,
+          ...(dsh.currentFile.status === 'ready' ? { artifactId: dsh.currentFile.artifactId } : {}),
+        } } : {}),
+      } } })
+    }
     const imageSources = runtime.jobImages?.(job)
     const offset = args.toolResultOffset
     const result = summary(job)
@@ -753,10 +771,12 @@ function upsertScheduler(args: Record<string, unknown>, runtime: ToolRuntime): T
     const existing = runtime.store.scheduler(id)
     if (!existing) return fail(`定时不存在：${id}`)
     if (args.status === 'ended') {
+      if (existing.attachmentDelivery) existing.attachmentDelivery.revoked = true
+      if (existing.dshTask) existing.dshTask.revoked = true
       runtime.store.updateScheduler(id, { status: 'ended', nextRunAt: null })
       return { returns: { ok: true, id, status: 'ended' }, jobId: existing.jobId ?? runtime.jobId }
     }
-    return { returns: { ok: true, scheduler: schedulerView(existing) }, jobId: existing.jobId ?? runtime.jobId }
+    return { returns: { ok: true, scheduler: schedulerView(existing, runtime.isOwnerWake?.() === true) }, jobId: existing.jobId ?? runtime.jobId }
   }
 
   const title = asText(args.title)
@@ -775,12 +795,42 @@ function upsertScheduler(args: Record<string, unknown>, runtime: ToolRuntime): T
   if (jobId && runtime.store.jobEnded(jobId)) {
     return fail(`任务 ${jobId} 已结束，先把它改回 running 再创建定时`)
   }
-  const scheduler = runtime.store.createScheduler({ title, jobId, trigger, triggerAction, nextRunAt })
+  const attachmentTarget = asTarget(args.attachmentTarget)
+  const task = asText(args.dshTask)
+  const { ownerUin, selfUin: botUin } = runtime.provider
+  const jobBinding = jobId ? runtime.store.job(jobId)?.dsh : undefined
+  const sameAccount = !jobBinding || (jobBinding.ownerUin === ownerUin && jobBinding.botUin === botUin)
+  if (!task && /(?:调用|使用|用|执行)\s*[\x60「“]?\s*dshSession\b/i.test(triggerAction)) {
+    return fail('定时无法直接调用 dshSession。工作区操作请写入 dshTask，triggerAction 只写执行结束后的 QQ 动作。')
+  }
+  if (task && (!runtime.isOwnerWake?.() || !runtime.dshOwner)) return fail('仅主人实时私聊可配置定时 DSH 执行')
+  if (task && (!jobId || !sameAccount)) return fail('定时 DSH 执行需要关联当前账号下的 jobId')
+  if (task && pendingPlanConfirmation(runtime.store, jobId)) return fail('请先确认关联任务的方案')
+  const dshTask = task ? { text: task, ownerUin, botUin } : undefined
+  let attachmentDelivery: Scheduler['attachmentDelivery']
+  if (attachmentTarget) {
+    if (!jobId) return fail('定时发送任务附件时需要关联任务 jobId')
+    const { chatId } = attachmentTarget
+    if (runtime.isOwnerWake?.()) {
+      if (!sameAccount) return fail('请指定当前账号下的任务 jobId')
+      attachmentDelivery = { chatId, ownerUin, botUin }
+    } else if (trigger.type === 'once') {
+      const inherited = runtime.taskAttachmentDelivery?.(jobId, chatId)
+      if (inherited) attachmentDelivery = { ...inherited }
+    }
+    if (!attachmentDelivery) return fail('仅主人实时私聊可授权，或由已获授权的订阅和定时按原任务及目标安排一次性检查')
+    if (!(runtime.canWrite?.(chatId) ?? runtime.provider.listContacts().some(
+      contact => contact.chatId === chatId && contact.canWrite !== false,
+    ))) return fail('附件目标会话未开启写权限')
+  }
+  const scheduler = runtime.store.createScheduler({ title, jobId, trigger, triggerAction, nextRunAt, attachmentDelivery, dshTask })
   return {
     returns: {
       ok: true,
       id: scheduler.id,
       nextRunAt,
+      ...(attachmentDelivery ? { attachmentTarget, jobId } : {}),
+      ...(dshTask ? { scheduledDsh: true, jobId } : {}),
       nextRunAtLocal: formatZoned(nextRunAt, trigger.type === 'cron' ? trigger.timezone : DEFAULT_TIMEZONE),
     },
     jobId,
@@ -792,10 +842,12 @@ function upsertScheduler(args: Record<string, unknown>, runtime: ToolRuntime): T
  * @param scheduler 定时实体。
  * @returns 含可读时间字段的视图。
  */
-function schedulerView(scheduler: Scheduler): Record<string, unknown> {
+function schedulerView(scheduler: Scheduler, owner: boolean): Record<string, unknown> {
   const timezone = scheduler.trigger.type === 'cron' ? scheduler.trigger.timezone : DEFAULT_TIMEZONE
+  const { dshTask, ...view } = scheduler
   return {
-    ...scheduler,
+    ...view,
+    ...(dshTask && !dshTask.revoked ? { scheduledDsh: true, ...(owner ? { dshTask: dshTask.text } : {}) } : {}),
     nextRunAtLocal: scheduler.nextRunAt === null ? null : formatZoned(scheduler.nextRunAt, timezone),
   }
 }

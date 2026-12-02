@@ -155,6 +155,13 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
       (normalized.id !== undefined || normalized.dshContinue === true)) {
     throw new ToolParameterError('attachmentTarget', '仅用于新建负责发送 QQ 附件的普通订阅')
   }
+  if (name === 'scheduler' && normalized.attachmentTarget !== undefined && normalized.id !== undefined) {
+    throw new ToolParameterError('attachmentTarget', '仅用于新建定时')
+  }
+  if (name === 'scheduler' && normalized.dshTask !== undefined) {
+    if (normalized.id !== undefined) throw new ToolParameterError('dshTask', '仅用于新建定时')
+    nonempty(normalized.dshTask, 'dshTask')
+  }
   if (name === 'ask') {
     if (normalized.jobId === undefined) throw new ToolParameterError('jobId', '为必填字段，请先用 job 创建任务')
     if (normalized.target === undefined) {

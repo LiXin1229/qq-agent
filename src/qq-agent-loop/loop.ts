@@ -15,7 +15,7 @@ import { rangeTool } from './offline.js'
 import { TOOL_SCHEMAS, pendingPlanConfirmation, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
 import { dshTool } from './dsh-jobs.js'
 import type { AttachmentCheckpoint, PendingWake } from './persistence.js'
-import type { AgentEventKind, Subscription, WakeCause } from './types.js'
+import type { AgentEventKind, Scheduler, Subscription, WakeCause } from './types.js'
 import type { AttachmentDeliveries } from './outgoing-attachments.js'
 import type { FeedRecord } from '../qq-msg-store/index.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
@@ -26,6 +26,7 @@ import { ToolParameterError, validateToolArgs } from './tool-validation.js'
 /** 执行循环依赖。 */
 export interface LoopOptions {
   resume?: PendingWake['resume']
+  scheduledDshResult?: Record<string, unknown>
   beforeEffects?: () => void
   afterTools?: (resume: NonNullable<PendingWake['resume']>) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
@@ -150,6 +151,43 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
     const source = judgments.find(item => item.subscriptionIds.includes(id) && item.rec.chatId === chatId && item.rec.mid === mid)
     if (source) attachmentSources.push({ id, record: source.rec })
   }
+  const matchesAccount = (delivery: NonNullable<Subscription['attachmentDelivery']>) =>
+    !delivery.revoked && delivery.ownerUin === provider.ownerUin && delivery.botUin === provider.selfUin
+  const subscriptionDelivery = (subscription: Subscription | null) => {
+    const delivery = subscription?.attachmentDelivery
+    return subscription && delivery && matchesAccount(delivery) &&
+      (subscription.status === 'active' || (subscription.once && subscription.lastTriggeredAt !== null))
+      ? delivery : undefined
+  }
+  const taskAttachmentDelivery = (jobId: string, chatId?: string): Scheduler['attachmentDelivery'] => {
+    if (!options.alive()) return undefined
+    if (wake.kind === 'scheduler') {
+      const scheduler = store.scheduler(wake.schedulerId)
+      const delivery = scheduler?.attachmentDelivery
+      if (!scheduler || scheduler.jobId !== jobId || wake.jobId !== jobId || !delivery || !matchesAccount(delivery) ||
+          store.jobEnded(jobId) || (chatId && delivery.chatId !== chatId) || scheduler.lastRunAt === null ||
+          (scheduler.status === 'ended' && scheduler.trigger.type !== 'once')) return undefined
+      if (delivery.subscriptionSource) {
+        const { id, message } = delivery.subscriptionSource
+        const subscription = store.subscription(id)
+        if (subscription?.jobId !== jobId || subscriptionDelivery(subscription)?.chatId !== delivery.chatId ||
+            options.canRead?.(message.chatId) === false || !currentImageMessage(provider, { ...message, recalled: false })) {
+          return undefined
+        }
+      }
+      return delivery
+    }
+    for (const { id, record } of attachmentSources) {
+      const subscription = store.subscription(id)
+      const delivery = subscriptionDelivery(subscription)
+      if (subscription?.jobId === jobId && delivery && (!chatId || chatId === delivery.chatId) &&
+          !record.recalled && options.canRead?.(record.chatId) !== false && currentImageMessage(provider, record)) {
+        const { chatId, mid, at, uid } = record
+        return { ...delivery, subscriptionSource: { id, message: { chatId, mid, at, uid } } }
+      }
+    }
+    return undefined
+  }
   const attachmentCheckpoint = (): AttachmentCheckpoint => ({
     ...(attachmentDeliveries.size ? { attachmentDeliveries: [...attachmentDeliveries] } : {}),
     ...(attachmentSources.length ? {
@@ -178,6 +216,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             dsh: Boolean(options.dshTool),
             canRead: options.canRead,
             canWrite: options.canWrite,
+            scheduledDshResult: options.scheduledDshResult,
           }),
         },
       ],
@@ -552,15 +591,20 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             sentTexts,
             attachmentDeliveries,
             canTriggerAttachmentSubscription: (id, mid) => Boolean(matchingAttachmentSource(id, mid)),
-            canDeliverAttachment: (target, { source }) => attachmentSources.some(({ id, record }) => {
-              const subscription = store.subscription(id)
-              const delivery = subscription?.attachmentDelivery
-              if (!subscription || !delivery || delivery.revoked || (subscription.status !== 'active' && !subscription.once) ||
-                  delivery.ownerUin !== provider.ownerUin || delivery.botUin !== provider.selfUin ||
-                  delivery.chatId !== target.chatId || record.recalled || options.canRead?.(record.chatId) === false) return false
-              return 'jobId' in source ? subscription.jobId === source.jobId && currentImageMessage(provider, record)
-                : source.chatId === record.chatId && source.messageId === record.mid
-            }),
+            taskAttachmentDelivery,
+            canDeliverAttachment: (target, { source }) => {
+              if ('jobId' in source) {
+                const result = options.scheduledDshResult
+                if (result && (result.ok !== true || !source.artifactId ||
+                    !Array.isArray(result.artifactIds) || !result.artifactIds.includes(source.artifactId))) return false
+                return Boolean(taskAttachmentDelivery(source.jobId, target.chatId))
+              }
+              return attachmentSources.some(({ id, record }) =>
+                subscriptionDelivery(store.subscription(id))?.chatId === target.chatId &&
+                !record.recalled && options.canRead?.(record.chatId) !== false &&
+                source.chatId === record.chatId && source.messageId === record.mid,
+              )
+            },
             isOwnerWake: isCurrentOwnerWake,
             queueDshSubscription: options.queueDshSubscription && ((subscription, args) => {
               const sources = judgments.filter(item => item.subscriptionIds.includes(subscription.id) &&
