@@ -621,6 +621,11 @@ export function createAgentLoop(options: AgentLoopOptions): AgentLoop {
   function handle(rec: FeedRecord): void {
     const fromIncoming = incoming.has(rec)
     if (!accept(rec)) return
+    if (fromIncoming && dsh?.acceptApprovalReply(rec, () =>
+      options.canRead?.(rec.chatId) !== false && options.stillAvailable?.(rec) !== false)) {
+      save()
+      return
+    }
     const entries: PendingWake[] = []
     routing = entries
     try {

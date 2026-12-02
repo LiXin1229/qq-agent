@@ -30,6 +30,7 @@ function fixture(options = {}) {
   let serial = 0
   let questionHandler
   let approvalHandler
+  let approvalRequestHandler
   let ownerTool = false
   const workspaces = options.workspaces ?? [
     { id: 'qq', title: 'QQ Agent', path: tmpdir() },
@@ -58,6 +59,7 @@ function fixture(options = {}) {
     answer: async () => false,
     onQuestion(handler) { questionHandler = handler; return () => { questionHandler = undefined } },
     onApproval(handler) { approvalHandler = handler; return () => { approvalHandler = undefined } },
+    onApprovalRequest(handler) { approvalRequestHandler = handler; return () => { approvalRequestHandler = undefined } },
   }
   const model = {
     async chat({ tools, messages }) {
@@ -74,6 +76,7 @@ function fixture(options = {}) {
     get hasTool() { return ownerTool },
     question: request => questionHandler(request),
     approval: (sessionId, waiting) => approvalHandler(sessionId, waiting),
+    approvalRequest: request => approvalRequestHandler(request),
     async message(text, args, context = {}) {
       if (args) replies.push({ text: '', toolCalls: [{ id: `call-${counter}`, name: 'dshSession', args }] })
       agent.handle({ kind: 'private', chatId: 'private:100', uid: '100', src: 'live', nick: 'master',
@@ -632,7 +635,7 @@ test('DSH 读取私聊文件原件，按文件校验值下载并复用任务存�
   assert.equal(downloads, 1)
 })
 
-test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {
+test('DSH 普通追问复用 QQ 回复订阅，原生审批可以由主人在 QQ 提交', async t => {
   const f = fixture()
   t.after(() => f.agent.close())
   await f.message('让 DSH 查一下项目文档', { action: 'start', task: '查一下项目文档' })
@@ -659,12 +662,54 @@ test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', 
   await f.message('job-2 检查 src', { action: 'answer', jobId: 'job-2', answers: [folder] })
   assert.deepEqual(await second, [folder])
   assert.equal(f.submitted.length, 2)
+  let fullGrants = 0
   f.approval('dsh-1', true)
+  const approve = f.approvalRequest({ sessionId: 'dsh-1', toolName: 'shell', grantFull: () => { fullGrants += 1; return true } })
   await setImmediate()
-  assert.match(f.sent.at(-1).text, /桌面端确认/)
+  const approval = f.sent.at(-1)
+  assert.deepEqual(approval.target, { kind: 'private', chatId: 'private:100' })
+  assert.match(approval.text, /仅批准本次操作/)
+  assert.match(approval.text, /引用本消息回复「允许完整权限」/)
+  const subscriptionCount = f.agent.snapshot().subscriptions.length
+  const reject = f.approvalRequest({ sessionId: 'dsh-2', toolName: 'shell' })
+  await setImmediate()
+  const other = f.sent.at(-1)
+  assert.doesNotMatch(other.text, /允许完整权限/)
+  await f.message('允许')
+  assert.match(f.sent.at(-1).text, /引用对应/)
+  await f.message('允许完整权限', undefined, { uid: '301', replyTo: approval.mid })
+  await f.message('允许完整权限', undefined, { replyTo: 'old-approval' })
+  await f.message('允许完整权限')
+  assert.equal(fullGrants, 0)
+  await f.message('拒绝', undefined, { replyTo: other.mid })
+  assert.equal(await reject, 'reject')
+  f.approval('dsh-2', false)
+  await f.message('允许完整权限', undefined, { replyTo: approval.mid })
+  assert.equal(await approve, 'once')
+  assert.equal(fullGrants, 1)
+  assert.equal(f.agent.snapshot().subscriptions.length, subscriptionCount)
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'approval')
   f.approval('dsh-1', false)
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
+
+  const once = f.approvalRequest({ sessionId: 'dsh-1', toolName: 'shell', grantFull: () => { fullGrants += 1; return true } })
+  await setImmediate()
+  await f.message('允许')
+  assert.equal(await once, 'once')
+  assert.equal(fullGrants, 1)
+  f.approval('dsh-1', false)
+
+  const controller = new AbortController()
+  const aborted = f.approvalRequest({ sessionId: 'dsh-1', toolName: 'shell', signal: controller.signal })
+  await setImmediate()
+  controller.abort()
+  assert.equal(await aborted, 'desktop')
+  f.approval('dsh-1', false)
+
+  assert.equal(f.question({ sessionId: 'dsh-2', questions: [{ id: 'review', question: '请审阅', intent: 'review' }] }), undefined)
+  await setImmediate()
+  assert.match(f.sent.at(-1).text, /桌面端确认/)
+  assert.doesNotMatch(f.sent.at(-1).text, /完整权限/)
   f.say('开发指南已核对。')
   f.say('另一个目录已核对。')
   f.runs[0].resolve({ state: 'done', text: '已查看开发指南' })
@@ -1074,8 +1119,12 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
     session: { snapshotEvents: () => events }, whenIdle: async () => {}, cancel: () => { stops += 1 },
   }
   const req = { requestId: 'qq-luma-test' }
+  const presetChanges = []
   const services = { agents: { get: () => agent }, sessionController: {
     inspect: async () => ({ events }), prompt: async () => ({ accepted: true }),
+  }, permissionPresets: {
+    resolve: name => ({ sandbox: name, approval: 'never' }),
+    set: (session, name) => presetChanges.push({ session, name }),
   } }
   const port = createDshSessions({ get: key => services[key], on(name, callback) {
     listeners.set(name, callback)
@@ -1093,6 +1142,20 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   events.push({ type: 'user/message', data: { source } })
   listeners.get('session/event')({ id: agent.id, ...agent.session }, { type: 'approval/asked', data: {} })
   assert.equal(approvals, 1)
+  let grantFull
+  let full = false
+  const nativeApproval = { agent, toolName: 'shell' }
+  const offApprovalRequest = port.onApprovalRequest(async request => {
+    grantFull = request.grantFull
+    if (full) assert.equal(grantFull(), true)
+    return 'once'
+  })
+  assert.equal(await listeners.get('approval/request')(nativeApproval, () => 'desktop'), 'allowed-once')
+  assert.deepEqual(presetChanges, [])
+  assert.equal(grantFull(), false)
+  full = true
+  assert.equal(await listeners.get('approval/request')(nativeApproval, () => 'desktop'), 'allowed-once')
+  assert.deepEqual(presetChanges, [{ session: agent.session, name: 'danger-full-access' }])
   const nativeQuestion = { agent, questions: [{ id: 'x', question: 'hello' }] }
   assert.deepEqual(await listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), { answers: [{ id: 'x', selected: [] }] })
   assert.equal(port.stop(agent.id, req), true)
@@ -1107,8 +1170,11 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   assert.equal(port.stop(agent.id, req), false)
   assert.equal(stops, 1)
   assert.equal(listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), 'desktop')
+  assert.equal(listeners.get('approval/request')(nativeApproval, () => 'desktop'), 'desktop')
+  assert.equal(grantFull(), false)
   assert.deepEqual(await port.result(agent.id, req), { state: 'done', text: '已完成委派任务', presentedFiles: ['this-turn.md'] })
   offQuestion()
+  offApprovalRequest()
   offEvent()
   assert.equal(listeners.size, 0)
 })

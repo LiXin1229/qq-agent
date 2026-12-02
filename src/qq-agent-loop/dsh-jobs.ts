@@ -2,7 +2,7 @@ import { randomUUID } from 'node:crypto'
 import { readFile } from 'node:fs/promises'
 import { basename, extname } from 'node:path'
 import type { FeedRecord } from '../qq-msg-store/index.js'
-import type { DshAnswer, DshLocation, DshQuestion, DshQuestionRequest, DshResult, DshSessionPort } from './dsh-port.js'
+import type { DshAnswer, DshApprovalDecision, DshApprovalRequest, DshLocation, DshQuestion, DshQuestionRequest, DshResult, DshSessionPort } from './dsh-port.js'
 import type { ToolSchema } from './llm.js'
 import type { ChatProvider, GroupFileSource } from './ports.js'
 import type { EntityStore } from './store.js'
@@ -67,15 +67,24 @@ interface DshJobsOptions {
 type DelegatedJob = Job & { dsh: DshJob }
 type Running = { abort: AbortController; submitted: boolean; stopping: boolean }
 type ForegroundQuestion = { signal?: AbortSignal; resolve(answers: DshAnswer[]): void; reject(reason: unknown): void }
+type PendingApproval = {
+  job: DelegatedJob
+  request: DshApprovalRequest
+  current(): boolean
+  settle(decision: DshApprovalDecision): void
+  sent?: { mid: string | null; at: number }
+}
 
 const DSH_MENTION = /\bdsh\b|deep\s*seek\s*harness/i
 const DEFAULT_WORKSPACE = 'default-workspace'
 const ACTIVE_PHASES = new Set<DshJob['phase']>(['submitting', 'running', 'approval', 'question'])
+const APPROVAL_WAIT_MS = 120_000
 
 /** QQ Job 管理 DSH 提交、并发、提问和结果投递。 */
 export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQuestion>(), port, provider, store, now, save, files, archivedJob, error, isWaiting, hasQueuedSubscription, complete }: DshJobsOptions) {
   const running = new Map<DelegatedJob, Running>()
   const acknowledgements = new Map<DelegatedJob, Promise<boolean>>()
+  const approvals = new Set<PendingApproval>()
   let closed = false
 
   /** 新会话只使用宿主已登记的默认工作区。 */
@@ -278,6 +287,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
       }
     }
     clearQuestion(job)
+    for (const pending of approvals) if (pending.job === job) pending.settle('desktop')
     delete job.dsh.pendingTask
     running.delete(job)
     const labels = { done: '已完成', failed: '失败', stopped: '已停止', interrupted: '执行中断' }
@@ -366,7 +376,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
         save()
         const output = word ? '完成要求后，用可用的文档工具在当前工作区生成一份真实的 Word（.docx）文档，检查能正常打开，再用 present 声明这份最终文档。QQ Agent 会归档并投递。'
           : '若主人要求交付独立文件，将文件保存到当前工作区内，并用 present 声明最终交付物以便归档。'
-        const prompt = `${task}${input}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权沿用 DSH 桌面流程。${output}结束时用中文简述结果和需要主人处理的事项。`
+        const prompt = `${task}${input}\n\n本任务来自 QQ。缺信息时用 ask_user_question 提出简短问题。操作授权由 DSH 宿主处理。${output}结束时用中文简述结果和需要主人处理的事项。`
         checkSource?.()
         checkAuthorization?.()
         await port.submit(sessionId, requestId, prompt, operation.abort.signal)
@@ -393,7 +403,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
     const job = store.jobs().find(item => owned(item) && item.dsh.sessionId === request.sessionId)
     if (!job || !owned(job) || !running.has(job) || request.signal?.aborted) return
     if (request.questions.some(question => question.intent !== undefined) || job.dsh.question) {
-      onApproval(request.sessionId, true)
+      onApproval(request.sessionId, true, 'review')
       return
     }
     const question = { callId: request.callId, questions: request.questions }
@@ -421,23 +431,68 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
     })
   }
 
-  /** 只转发授权提示，不处理宿主的授权请求。 */
-  function onApproval(sessionId: string, waiting: boolean): void {
+  /** 跟踪宿主审批状态。需要桌面处理的审阅单独通知。 */
+  function onApproval(sessionId: string, waiting: boolean, kind: 'approval' | 'review' = 'approval'): void {
     const job = store.jobs().find(item => owned(item) && item.dsh.sessionId === sessionId)
-    if (!job || !owned(job) || !running.has(job)) return
+    if (!job || !owned(job)) return
+    const operation = running.get(job)
+    if (!operation || operation.stopping) return
     if (!waiting) {
-      if (job.dsh.phase === 'approval') update(job, 'running', '桌面端已处理确认，DSH 继续执行')
+      if (job.dsh.phase === 'approval' && ![...approvals].some(pending => pending.job === job)) {
+        update(job, 'running', 'DSH 已处理授权决定，继续执行')
+      }
       return
     }
     if (job.dsh.phase === 'approval') return
-    if (!job.dsh.question) update(job, 'approval', 'DSH 等待桌面端确认')
+    const useQq = kind === 'approval' && Boolean(port.onApprovalRequest)
+    if (!job.dsh.question) update(job, 'approval', useQq ? '等待 DSH 操作授权' : 'DSH 等待桌面端确认')
+    if (useQq) return
     void Promise.resolve(acknowledgements.get(job)).then(() => {
-      if (running.has(job)) return notify(job, `任务「${job.name}」需要在 DSH 桌面端确认，请打开对应会话处理。`)
+      if (running.get(job) === operation && !operation.stopping && (job.dsh.phase === 'approval' || job.dsh.question)) {
+        return notify(job, `任务「${job.name}」需要在 DSH 桌面端确认，请打开对应会话处理。`)
+      }
     })
+  }
+
+  /** 暂存宿主本次审批，交给主人实时私聊。超时或发送失败时回到 DSH 原生流程。 */
+  function onApprovalRequest(request: DshApprovalRequest): Promise<DshApprovalDecision> | undefined {
+    const job = store.jobs().find(item => owned(item) && item.dsh.sessionId === request.sessionId)
+    if (!job || !owned(job) || request.signal?.aborted) return
+    const operation = running.get(job)
+    if (!operation || operation.stopping) return
+    const reply = defer<DshApprovalDecision>()
+    const pending: PendingApproval = {
+      job, request,
+      current: () => owned(job) && running.get(job) === operation && !operation.stopping && !request.signal?.aborted,
+      settle(decision) {
+        if (!approvals.delete(pending)) return
+        request.signal?.removeEventListener('abort', delegate)
+        clearTimeout(timer)
+        reply.resolve(decision)
+      },
+    }
+    const delegate = () => pending.settle('desktop')
+    const timer = setTimeout(delegate, APPROVAL_WAIT_MS)
+    timer.unref()
+    approvals.add(pending)
+    request.signal?.addEventListener('abort', delegate, { once: true })
+    if (!job.dsh.question) update(job, 'approval', '等待主人批准 DSH 操作')
+    void Promise.resolve(acknowledgements.get(job)).then(async () => {
+      if (!pending.current() || !approvals.has(pending)) return delegate()
+      const tool = /^[\w.:-]{1,80}$/.test(request.toolName) ? `（工具 ${request.toolName}）` : ''
+      const full = request.grantFull ? '\n引用本消息回复「允许完整权限」，会批准本次操作并为此会话开启完整文件权限，后续操作将不再逐次询问。' : ''
+      const text = `任务「${job.name}」申请 DSH 授权${tool}。\n回复「允许」仅批准本次操作，回复「拒绝」拒绝本次操作。${full}\n如有多笔申请，请引用对应消息。回复「桌面处理」或等待两分钟，可回到 DSH 桌面审批。`
+      const at = now()
+      const sent = await provider.sendMessage(target(job), text)
+      if (!sent.ok) return delegate()
+      pending.sent = { mid: sent.mid, at }
+    }).catch(delegate)
+    return reply.promise
   }
 
   const offQuestion = port.onQuestion(onQuestion)
   const offApproval = port.onApproval(onApproval)
+  const offApprovalRequest = port.onApprovalRequest?.(onApprovalRequest)
 
   /** 读取升级前仍在等待选目录的任务。 */
   function workspaceQuestions() {
@@ -512,6 +567,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
     if (operation) {
       operation.stopping = true
       if (!operation.submitted) operation.abort.abort()
+      for (const pending of approvals) if (pending.job === job) pending.settle('desktop')
       return ok(job, { stopping: true })
     }
     if (job.dsh.phase === 'approval' || job.dsh.phase === 'question' || job.dsh.phase === 'workspace' || job.dsh.phase === 'submitting') {
@@ -522,6 +578,38 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
   }
 
   return {
+    /** 只有主人实时私聊的明确指令能提交审批。完整权限必须引用对应申请。 */
+    acceptApprovalReply(message: FeedRecord, available: () => boolean): boolean {
+      if (message.src !== 'live' || message.recalled || message.kind !== 'private' ||
+          message.uid !== provider.ownerUin || message.chatId !== `private:${provider.ownerUin}`) return false
+      const command = message.text.trim()
+      if (command !== '允许' && command !== '允许完整权限' && command !== '拒绝' && command !== '桌面处理') return false
+      const waiting = [...approvals].filter(item => item.current())
+      const candidates = waiting.filter(item => item.sent && message.at >= item.sent.at - 1000 &&
+        (!message.replyTo || item.sent.mid === message.replyTo))
+      const pending = candidates[0]
+      if (!pending || !available()) return false
+      const ambiguous = !message.replyTo && (waiting.length > 1 || store.jobs().some(job => owned(job) && job.dsh.question))
+      if (candidates.length !== 1 || ambiguous || (command === '允许完整权限' && !message.replyTo)) {
+        void notify(pending.job, '请引用对应的 DSH 授权申请再回复。')
+        return true
+      }
+      if (command === '允许完整权限') {
+        try {
+          if (pending.request.grantFull?.()) {
+            pending.settle('once')
+            void notify(pending.job, `已为任务「${pending.job.name}」的当前 DSH 会话开启完整权限，并提交本次批准。`)
+            return true
+          }
+        } catch { error(`DSH 任务 ${pending.job.id} 无法切换完整权限`) }
+        void notify(pending.job, 'DSH 未能开启完整权限。你可以引用申请回复「允许」，也可以回复「桌面处理」。')
+        return true
+      }
+      pending.settle(command === '允许' ? 'once' : command === '拒绝' ? 'reject' : 'desktop')
+      const response = command === '桌面处理' ? '请在 DSH 桌面端处理这笔审批。' : command === '允许' ? '已提交本次批准。' : '已提交本次拒绝。'
+      void notify(pending.job, `任务「${pending.job.name}」${response}`)
+      return true
+    },
     isCurrentFileBusy(id: string): boolean {
       const job = store.job(id)
       return owned(job) && currentFileBusy(job)
@@ -722,6 +810,7 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
         clearQuestion(job as DelegatedJob)
       }
       for (const wait of foreground.values()) wait.reject(new Error('QQ 任务已取消'))
+      for (const pending of approvals) pending.settle('desktop')
       running.clear()
     },
 
@@ -730,6 +819,8 @@ export function createDshJobs({ foreground = new Map<DelegatedJob, ForegroundQue
       closed = true
       offQuestion()
       offApproval()
+      offApprovalRequest?.()
+      for (const pending of approvals) pending.settle('desktop')
       if (!pausing) {
         for (const wait of foreground.values()) wait.reject(new Error('QQ Agent 已关闭'))
       }

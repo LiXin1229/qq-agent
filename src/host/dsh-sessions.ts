@@ -22,6 +22,10 @@ interface LiveAgent {
   whenIdle(): Promise<void>
   cancel(cause: { kind: 'user' }): void
 }
+interface PermissionPresets {
+  resolve(name: string): { sandbox: string; approval: string }
+  set(session: LiveAgent['session'], name: string): void
+}
 interface SessionController {
   create(location: { cwd: string } | { workspaceId: string }): Promise<{ sessionId: string }>
   prompt(request: {
@@ -125,6 +129,37 @@ export function createDshSessions(ctx: HostContext): DshSessionPort {
           sessionId: request.agent.id, questions: request.questions, signal: request.signal, callId: request.wait?.callId,
         })
         return result ? result.then(answers => ({ answers })) : (next as () => unknown)()
+      }, { global: true, prepend: true })
+    },
+    onApprovalRequest(handler) {
+      return ctx.on('approval/request', (raw, next) => {
+        const { agent, toolName, signal } = raw as { agent?: LiveAgent; toolName: string; signal?: AbortSignal }
+        const desktop = next as () => unknown
+        if (!agent || signal?.aborted || !ownsOpenTurn(agent.id, agent.session.snapshotEvents())) return desktop()
+        const presets = ctx.get('permissionPresets') as PermissionPresets | undefined
+        const name = 'danger-full-access'
+        let settled = false
+        let grantFull: (() => boolean) | undefined
+        try {
+          const preset = presets?.resolve(name)
+          if (presets && typeof presets.set === 'function' && preset?.sandbox === name && preset.approval === 'never') {
+            grantFull = () => {
+              if (settled || signal?.aborted || !ownsOpenTurn(agent.id, agent.session.snapshotEvents())) return false
+              presets.set(agent.session, name)
+              return true
+            }
+          }
+        } catch { /* 当前宿主没有这个权限预设。 */ }
+        const reply = handler({ sessionId: agent.id, toolName, signal, grantFull })
+        if (!reply) {
+          settled = true
+          return desktop()
+        }
+        return reply.finally(() => { settled = true }).then(decision => {
+          if (signal?.aborted) return 'cancelled'
+          if (decision === 'desktop' || !ownsOpenTurn(agent.id, agent.session.snapshotEvents())) return desktop()
+          return decision === 'once' ? 'allowed-once' : 'rejected'
+        })
       }, { global: true, prepend: true })
     },
     onApproval(handler) {
