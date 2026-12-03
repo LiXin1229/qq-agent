@@ -19,11 +19,19 @@ const PERMISSIONS = [
 ] as const
 
 /** 消息窗口下拉框的固定选项（秒）；配置里已有的其他值会额外补一个选项。 */
-const HALF_HOUR_SECONDS = 30 * 60
-const WINDOW_OPTIONS: readonly number[] = [7, 30, 180, HALF_HOUR_SECONDS]
+const MINUTE_SECONDS = 60
+const HOUR_SECONDS = 60 * MINUTE_SECONDS
+const WINDOW_OPTIONS: readonly number[] = [7, 30, 180, 10 * MINUTE_SECONDS, 30 * MINUTE_SECONDS, HOUR_SECONDS]
 
+/**
+ * 把消息窗口秒数格式化成下拉框标签。
+ * @param seconds 窗口秒数，0 表示逐条处理。
+ * @returns 整小时为「N 小时」、整分钟为「N 分」，其余为「N 秒」。
+ */
 function formatWindowSeconds(seconds: number): string {
-  return seconds === HALF_HOUR_SECONDS ? '30 分' : `${seconds} 秒`
+  if (seconds > 0 && seconds % HOUR_SECONDS === 0) return `${seconds / HOUR_SECONDS} 小时`
+  if (seconds >= MINUTE_SECONDS && seconds % MINUTE_SECONDS === 0) return `${seconds / MINUTE_SECONDS} 分`
+  return `${seconds} 秒`
 }
 
 /** 每次读取的消息条数（与后端默认值一致）。 */

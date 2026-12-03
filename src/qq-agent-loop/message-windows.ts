@@ -1,7 +1,13 @@
 import { existsSync, readJson, writeJson } from '../core/store.js'
 
+/** 主人私聊的固定静默窗口：最后一条消息之后等 5 秒再唤醒。 */
 export const OWNER_QUIET_SECONDS = 5
-const defaults = { quietSeconds: 7, burstSeconds: 30, busySeconds: 180, burstCount: 5, busyCount: 90, busyPeriods: 6 }
+/**
+ * 「自动」窗口的默认规则；message-windows.json 的 rules 可逐项覆盖。
+ * quietSeconds 为常态窗口；最近 120 秒消息数达到 burstCount 时改用 burstSeconds；
+ * 近 1 小时消息数达到 busyCount 且活跃时段（5 分钟粒度）达到 busyPeriods 时改用 busySeconds。
+ */
+const defaults = { quietSeconds: 7, burstSeconds: 30, busySeconds: 180, burstCount: 5, busyCount: 60, busyPeriods: 4 }
 type Rules = typeof defaults
 type Config = { version?: number; rules: Partial<Rules>; conversations: Record<string, number | 'auto'> }
 const initial: Config = { version: 2, rules: defaults, conversations: {} }
