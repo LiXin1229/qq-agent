@@ -2213,7 +2213,7 @@ var styles_default = "/*\r\n * Luma \u9762\u677F\u6837\u5F0F\uFF0C\u6309 deepsee
 
 // src/client/page.tsx
 var devMode = false;
-var PLUGIN_VERSION = "1.0.1";
+var PLUGIN_VERSION = "1.1.0";
 var MODULES = [
   { id: "wizard", label: "\u5411\u5BFC" },
   { id: "connect", label: "\u63A7\u5236\u53F0" },
