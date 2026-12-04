@@ -82,11 +82,25 @@
   gap: 12px;
 }
 
-/* 长会话名不挤走右侧操作：标题单行省略 */
+/* 长会话名不挤走右侧操作：标题单行省略，吃掉剩余宽度 */
 .luma-card-head > h2 {
+  flex: 1 1 auto;
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+/* 标题行右侧操作整体不换行、不被压缩，宽度不足时由标题省略 */
+.luma-card-head > .luma-inline {
+  flex: 0 0 auto;
+  flex-wrap: nowrap;
+  white-space: nowrap;
+}
+
+/* 标题行直接放的计数文字也不折行 */
+.luma-card-head > .luma-log-count {
+  flex: none;
   white-space: nowrap;
 }
 
