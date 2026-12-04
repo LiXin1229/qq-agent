@@ -2,12 +2,13 @@
 //
 // 设计见《QQ 消息接收与存储机制》§四 / §五：
 //   - 全局单 worker，FIFO 串行，一个会话拉完再下一个（限速靠注入的 sleep，测试不真等）；
-//   - 从最新往回翻页，直到命中游标 lastMid / 翻到头 / 达上限；
+//   - 授权回补从最新往回翻到头或达上限；启动和重连回补也可在命中游标时结束；
 //   - 命中游标 → 停止翻页；翻到头未命中 / 超上限 → 记 gaps.json，回答「为什么更早的没有了」；
 //   - 拉到的消息统一走 toFeedRecord + feed.appendIfAbsent，与 live 流靠幂等键自然重叠去重；
 //   - 某页失败只记日志、不自动重试，继续下一个会话（错误计数与重试留给策略层）。
 
 import type { LogSink } from '../core/logger.js'
+import { redact } from '../core/redact.js'
 import { toFeedRecord, type HistoryMsg } from './history.js'
 import type { Feed } from './feed.js'
 import type { CursorStore, GapStore } from './cursors.js'
@@ -170,20 +171,23 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
   /**
    * 跑一个会话的回补：翻页 → 入库 → 命中/到头/超限 → 写游标与缺口。
    * @param job 会话与原因。
+   * @param stats 去重后新增的消息计数。
    * @returns 无。
    */
-  async function backfillChat(job: { chatId: string; reason: BackfillReason }): Promise<void> {
+  async function backfillChat(job: { chatId: string; reason: BackfillReason }, stats: { added: number }): Promise<void> {
     const cap = Math.max(0, limits[job.reason])
+    const chatLabel = redact(job.chatId)
     const cursor = cursors.get(job.chatId)
-    /** 有游标才谈得上「命中」；没有游标就是首次授予。 */
-    const hitMid = cursor?.lastMid ?? null
+    /** 授权回补需要覆盖游标之前遗漏的历史；游标只作为启动和重连补齐的终点。 */
+    const hitMid = job.reason === 'grant' ? null : cursor?.lastMid ?? null
     const collected: FeedRecord[] = []
     let messageId: number | undefined
     let seq: number | undefined
     let fetched = 0
     let hit = false
-    let reachedEnd = false
+    let endReason: '空页' | '不足一页' | '分页未前进' | null = null
 
+    // log?.debug(`回补 ${chatLabel} 开始 reason=${job.reason} limit=${cap} cursor=${redact(hitMid ?? '无')}`)
     while (fetched < cap) {
       if (requests > 0) await sleep(requestIntervalMs)
       const count = Math.min(pageSize, cap - fetched)
@@ -193,19 +197,20 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
         requests += 1
       } catch (error) {
         log?.warn(
-          `回补 ${job.chatId} 第 ${requests + 1} 次请求失败：${error instanceof Error ? error.message : String(error)}`,
+          redact(`回补 ${chatLabel} 第 ${requests + 1} 次请求失败：${error instanceof Error ? error.message : String(error)}`),
+          // redact(`回补 ${chatLabel} 停止 reason=${job.reason} fetched=${fetched}/${cap} seq=${seq ?? '无'} anchor=${messageId ?? '无'}：${error instanceof Error ? error.message : String(error)}`),
         )
         return
       }
 
       if (page.length === 0) {
-        reachedEnd = true
+        endReason = '空页'
         break
       }
 
       const botUin = typeof selfUin === 'function' ? selfUin() : selfUin
       const records = page.map((msg) => toFeedRecord(msg, job.chatId, job.reason, { selfUin: botUin }))
-      feed.appendIfAbsent(records)
+      stats.added += feed.appendIfAbsent(records)
       collected.push(...records)
       fetched += page.length
       emit({ chatId: job.chatId, done: fetched, total: cap })
@@ -221,7 +226,7 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
       const nextId = Number.isSafeInteger(oldestId) && oldestId !== 0 ? oldestId : undefined
       const stalled = nextId === undefined ? nextSeq === null || nextSeq === seq : nextId === messageId
       if (page.length < count || stalled) {
-        reachedEnd = true
+        endReason = stalled ? '分页未前进' : '不足一页'
         break
       }
       messageId = nextId
@@ -232,7 +237,7 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
     if (!hit) {
       if (fetched >= cap) {
         gaps.record({ chatId: job.chatId, at: now(), reason: GAP_REASON.limit, bf: job.reason })
-      } else if (reachedEnd) {
+      } else if (endReason) {
         gaps.record({
           chatId: job.chatId,
           at: now(),
@@ -252,8 +257,12 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
     if (collected.length > 0) {
       let newest = collected[0] as FeedRecord
       for (const rec of collected) if (rec.at >= newest.at) newest = rec
-      cursors.set(job.chatId, { lastMid: newest.mid, lastSeq: newest.seq, lastAt: newest.at } satisfies Cursor)
+      if (!cursor || newest.at >= cursor.lastAt) {
+        cursors.set(job.chatId, { lastMid: newest.mid, lastSeq: newest.seq, lastAt: newest.at } satisfies Cursor)
+      }
     }
+    // const outcome = hit ? '命中游标' : fetched >= cap ? '达到上限' : endReason
+    // log?.debug(`回补 ${chatLabel} 完成 reason=${job.reason} fetched=${fetched}/${cap} outcome=${outcome}`)
   }
 
   /**
@@ -263,12 +272,17 @@ export function createBackfillWorker(options: BackfillOptions): BackfillWorker {
    */
   async function run(job: { chatId: string; reason: BackfillReason }): Promise<void> {
     let error = false
+    const stats = { added: 0 }
     try {
-      await backfillChat(job)
+      await backfillChat(job, stats)
     } catch (err) {
       error = true
       log?.warn(`回补 ${job.chatId} 异常：${err instanceof Error ? err.message : String(err)}`)
     } finally {
+      if (job.reason === 'grant' || (job.reason === 'restart' && job.chatId.startsWith('group:'))) {
+        const label = job.reason === 'grant' ? '授权回补' : '启动回补'
+        log?.info(`${label} ${redact(job.chatId)}：新增 ${stats.added} 条消息`)
+      }
       emitDone({ chatId: job.chatId, reason: job.reason, error })
     }
   }

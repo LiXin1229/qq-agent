@@ -8,10 +8,19 @@ import type { AgentMessage } from './llm.js'
 import type { MissedClarification } from './missed-schedules.js'
 import type { OfflineRequest } from './offline.js'
 import { openArchive } from './archive.js'
+import type { Delivery } from './outgoing-attachments.js'
+
+export interface AttachmentCheckpoint {
+  attachmentDeliveries?: [string, Delivery][]
+  attachmentMatches?: { id: string; chatId: string; mid: string | null }[]
+}
 
 export interface PendingWake {
   wake: WakeCause
-  resume?: { messages: AgentMessage[]; jobId: string | null; matchedSubscriptionIds?: string[]; parameterRetryUsed?: boolean }
+  dshSubscription?: { key: string; observations?: string; fileName?: string }
+  resume?: AttachmentCheckpoint & {
+    messages: AgentMessage[]; jobId: string | null; matchedSubscriptionIds?: string[]; parameterRetryUsed?: boolean
+  }
   dshCall?: {
     jobId: string
     callId: string

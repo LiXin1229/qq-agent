@@ -109,7 +109,7 @@ export async function interpretMissedScheduleReply(
 /** 获取仍可由主人决定的离线定时。 */
 export function pendingMissedSchedules(store: EntityStore): Scheduler[] {
   return store.schedulers().filter(scheduler =>
-    scheduler.status === 'active' && scheduler.missedRunAt !== undefined && !store.jobEnded(scheduler.jobId))
+    scheduler.status === 'active' && scheduler.missedRunAt !== undefined && scheduler.jobId && !store.jobEnded(scheduler.jobId))
 }
 
 /** 给主人展示原计划时间和可回复的指令。 */

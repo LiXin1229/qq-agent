@@ -30,6 +30,7 @@ function fixture(options = {}) {
   let serial = 0
   let questionHandler
   let approvalHandler
+  let approvalRequestHandler
   let ownerTool = false
   const workspaces = options.workspaces ?? [
     { id: 'qq', title: 'QQ Agent', path: tmpdir() },
@@ -58,12 +59,14 @@ function fixture(options = {}) {
     answer: async () => false,
     onQuestion(handler) { questionHandler = handler; return () => { questionHandler = undefined } },
     onApproval(handler) { approvalHandler = handler; return () => { approvalHandler = undefined } },
+    onApprovalRequest(handler) { approvalRequestHandler = handler; return () => { approvalRequestHandler = undefined } },
   }
   const model = {
     async chat({ tools, messages }) {
       requests.push(structuredClone(messages))
       ownerTool = tools.some(tool => tool.name === 'dshSession')
-      return replies.shift() ?? { text: '', toolCalls: [] }
+      const reply = replies.shift()
+      return typeof reply === 'function' ? reply(messages) : reply ?? { text: '', toolCalls: [] }
     },
   }
   const agent = createAgentLoop({ provider, llm: () => model, dshSessions: port, stateFile: options.file, now: options.now })
@@ -73,10 +76,18 @@ function fixture(options = {}) {
     get hasTool() { return ownerTool },
     question: request => questionHandler(request),
     approval: (sessionId, waiting) => approvalHandler(sessionId, waiting),
+    approvalRequest: request => approvalRequestHandler(request),
     async message(text, args, context = {}) {
       if (args) replies.push({ text: '', toolCalls: [{ id: `call-${counter}`, name: 'dshSession', args }] })
       agent.handle({ kind: 'private', chatId: 'private:100', uid: '100', src: 'live', nick: 'master',
         mid: `msg-${++counter}`, at: Date.now(), seq: counter, recalled: false, replyTo: null, text, ...context })
+      await agent.idle()
+      await setImmediate()
+    },
+    async group(mid, text, context = {}) {
+      agent.handle({ kind: 'group', chatId: 'group:300', uid: '301', src: 'live', nick: '群成员',
+        mid, at: Date.now(), seq: ++counter, recalled: false, replyTo: null, text, segs: ['text'], ...context })
+      await setImmediate()
       await agent.idle()
       await setImmediate()
     },
@@ -95,6 +106,309 @@ function toolResult(messages, callId) {
   return JSON.parse(message.content[0].text)
 }
 
+test('定时到点才执行 DSH，重启后恢复本轮归档并交付指定好友', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-scheduled-dsh-'))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const path = join(cwd, '犀浦天气.md')
+  const file = join(dir, 'agent.json')
+  const friend = { kind: 'private', chatId: 'private:301' }
+  const owner = { kind: 'private', chatId: 'private:100' }
+  const uploads = []
+  let clock = Date.now()
+  const options = { file, now: () => clock, workspaces: [{ id: 'w1', title: 'default-workspace', path: cwd }],
+    fileProvider: { listContacts: () => [friend, owner], async sendFile(target, file, current) {
+      assert.equal(current(), true)
+      uploads.push({ target, name: file.name, content: readFileSync(file.path, 'utf8') })
+    } } }
+  const f = fixture(options)
+  let restarted
+  t.after(() => { restarted?.agent.close(); f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  const call = (id, name, args) => ({ id, name, args })
+  const at = clock + 120_000
+  const schedule = { title: '定时写天气并发送', jobId: 'job-1', trigger: { type: 'once', at },
+    attachmentTarget: friend, triggerAction: '将本轮 Markdown 发给指定好友，上传成功后通知主人。' }
+  f.calls(call('create', 'job', { name: '天气文档' }))
+  f.calls(call('legacy', 'scheduler', { ...schedule, triggerAction: '用 dshSession 写文件' }))
+  f.calls(call('schedule', 'scheduler', { ...schedule, dshTask: '查询犀浦天气并写入犀浦天气.md，用 present 声明文件。' }))
+  await f.message('两分钟后写一份天气文档发给指定好友')
+  assert.equal(toolResult(f.requests.at(-1), 'legacy').ok, false)
+  assert.equal(toolResult(f.requests.at(-1), 'schedule').scheduledDsh, true)
+  assert.deepEqual(f.submitted, [])
+  assert.equal(f.agent.snapshot().schedulers.length, 1)
+
+  clock = at
+  f.agent.tickSchedulers()
+  await f.agent.idle()
+  assert.equal(f.agent.snapshot().schedulers[0].status, 'ended')
+  assert.equal(f.submitted.length, 1)
+  assert.match(f.submitted[0].text, /查询犀浦天气/)
+  assert.doesNotMatch(f.submitted[0].text, /上传成功后通知主人/)
+  const { requestId } = f.submitted[0]
+  f.agent.close()
+
+  const staleFile = { type: 'file', source: { jobId: 'job-1', artifactId: 'artifacts/0123456789abcdef/旧天气.md' } }
+  restarted = fixture({ ...options, replies: [
+    messages => {
+      const prompt = messages[0].content[0].text
+      const line = prompt.split('\n').find(line => line.startsWith('本次 DSH 执行结果'))
+      const result = JSON.parse(line.slice(line.indexOf('{')))
+      assert.equal(result.ok, true)
+      assert.equal(result.artifactIds.length, 1)
+      const attachment = { type: 'file', source: { jobId: 'job-1', artifactId: result.artifactIds[0] } }
+      return { text: '', toolCalls: [
+        call('stale', 'sendMessage', { target: friend, attachments: [staleFile] }),
+        call('send', 'sendMessage', { target: friend, attachments: [attachment] }),
+      ] }
+    },
+    messages => {
+      assert.match(toolResult(messages, 'stale').attachments[0].error, /未授权/)
+      assert.equal(toolResult(messages, 'send').attachments[0].status, 'sent')
+      return { text: '', toolCalls: [call('notify', 'sendMessage', { target: owner, text: '天气文档已发给好友' })] }
+    },
+  ] })
+  await restarted.agent.idle()
+  assert.equal(restarted.runs[0].turn.requestId, requestId)
+  writeFileSync(path, '模拟天气数据')
+  restarted.runs[0].resolve({ state: 'done', text: '文档已生成', presentedFiles: [path] })
+  const deadline = Date.now() + 3000
+  while (!restarted.sent.length && Date.now() < deadline) await setTimeout(5)
+  await restarted.agent.idle()
+  assert.deepEqual(restarted.submitted, [])
+  assert.deepEqual(uploads, [{ target: friend, name: '犀浦天气.md', content: '模拟天气数据' }])
+  assert.equal(restarted.sent.at(-1).target.chatId, owner.chatId)
+  assert.equal(restarted.hasTool, false)
+})
+
+test('拒绝把明确的 QQ 转发塞进 DSH 订阅，允许同一任务独立创建两条订阅', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  const common = { jobId: 'job-1', scope: [{ kind: 'private', chatId: 'private:301' }],
+    trigger: { type: 'keyword', keywords: [] } }
+  f.calls({ id: 'create', name: 'job', args: { name: '记录并转发消息', state: 'running' } })
+  f.calls({ id: 'mixed', name: 'subscription', args: { ...common, title: '记录并转发', dshContinue: true,
+    triggerAction: '把私聊消息写入记录.md；把原文原封不动发到测试群（group:300），不改写。' } },
+  { id: 'mixed-tool', name: 'subscription', args: { ...common, title: '记录并通知', dshContinue: true,
+    triggerAction: '写入记录.md，再用 sendMessage 通知目标群。' } })
+  await f.message('收到私聊就记录并转发')
+  assert.match(toolResult(f.requests.at(-1), 'mixed').error, /拆成两条/)
+  assert.match(toolResult(f.requests.at(-1), 'mixed-tool').error, /拆成两条/)
+  assert.deepEqual(f.agent.snapshot().subscriptions, [])
+
+  f.calls({ id: 'write', name: 'subscription', args: { ...common, title: '写入记录', dshContinue: true,
+    triggerAction: '把 private:301 发来的消息追加到记录.md' } },
+  { id: 'forward', name: 'subscription', args: { ...common, title: '发到测试群',
+    triggerAction: '用 sendMessage 把原文发到测试群（group:300）' } })
+  await f.message('将处理动作拆成两条')
+  const [write, forward] = f.agent.snapshot().subscriptions
+  assert.equal(write.jobId, forward.jobId)
+  assert.notEqual(write.id, forward.id)
+  assert.equal(toolResult(f.requests.at(-1), 'write').dshContinue, true)
+  assert.equal(toolResult(f.requests.at(-1), 'forward').dshContinue, undefined)
+})
+
+test('新 DSH 任务可先订阅，初始化期间命中的私聊在初始化成功后续跑', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  f.calls({ id: 'new-job', name: 'job', args: { name: '作业清单', state: 'running' } })
+  f.calls({ id: 'bind', name: 'subscription', args: { title: '私聊新作业', jobId: 'job-1', dshContinue: true,
+    scope: [{ kind: 'private', chatId: 'private:301' }], trigger: { type: 'semantic', instruction: '新作业' },
+    triggerAction: '把后续作业写入作业清单.md' } })
+  f.calls({ id: 'init', name: 'dshSession', args: { action: 'start', jobId: 'job-1', task: '初始化作业清单.md' } })
+  await f.message('从现在开始把私聊作业写进清单')
+  assert.deepEqual(toolResult(f.requests.at(-1), 'bind'), { ok: true, id: 'sub-1', dshContinue: true, awaitingDsh: true })
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, undefined)
+
+  f.calls({ id: 'hit', name: 'triggerSubscription', args: { id: 'sub-1', messageId: '3116' } })
+  await f.group('3116', '数据库课后习题 P116', { kind: 'private', chatId: 'private:301' })
+  assert.equal(toolResult(f.requests.at(-1), 'hit').dshQueued, true)
+  assert.equal(f.submitted.length, 1)
+  f.runs[0].resolve({ state: 'failed', text: '初始化失败' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.submitted.length, 1)
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, undefined)
+
+  await f.message('重试初始化', { action: 'continue', jobId: 'job-1', task: '初始化作业清单.md' })
+  f.runs[1].resolve({ state: 'done', text: '清单已初始化' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, 'dsh-1')
+  assert.equal(f.submitted.length, 3)
+  assert.equal(f.submitted[2].sessionId, 'dsh-1')
+  assert.match(f.submitted[2].text, /数据库课后习题 P116/)
+  f.runs[2].resolve({ state: 'done', text: '数据库 · P116 · 截止未注明' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.sent.at(-1).text, '数据库 · P116 · 截止未注明')
+  assert.equal(f.agent.snapshot().jobs.length, 1)
+})
+
+test('群订阅只续跑主人配置的 DSH 会话，串行处理并在重启后取回原结果', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-dsh-subscription-'))
+  const file = join(dir, 'agent.json')
+  const f = fixture({ file })
+  let restored
+  t.after(() => { restored?.agent.close(); f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+
+  await f.message('用 DSH 建一个作业清单', { action: 'start', task: '创建作业清单.md' })
+  f.runs[0].resolve({ state: 'done', text: '清单已建好' })
+  await setImmediate()
+  await f.agent.idle()
+  const setup = { title: '群作业', jobId: 'job-1', scope: [{ kind: 'group', chatId: 'group:300' }],
+    trigger: { type: 'semantic', instruction: '新作业' }, triggerAction: '只更新作业清单.md', dshContinue: true }
+  f.calls({ id: 'setup', name: 'subscription', args: setup })
+  await f.message('这个群发布新作业就续跑 DSH 更新清单')
+  assert.equal(toolResult(f.requests.at(-1), 'setup').dshContinue, true)
+  assert.equal(f.agent.snapshot().subscriptions[0].dshContinue.sessionId, 'dsh-1')
+
+  const hit = (id, messageId, observations) => ({ id, name: 'triggerSubscription',
+    args: { id: 'sub-1', messageId, ...(observations ? { observations } : {}) } })
+  f.calls(hit('first', '3011', '提交项目报告'), hit('duplicate', '3011'))
+  f.calls(
+    { id: 'forge', name: 'subscription', args: { ...setup, title: '额外订阅' } },
+    { id: 'end', name: 'subscription', args: { id: 'sub-1', status: 'ended' } },
+    { id: 'direct', name: 'dshSession', args: { action: 'continue', jobId: 'job-1', task: '覆盖文件' } },
+  )
+  f.say('')
+  await f.group('3011', '[图片]', { segs: ['image'] })
+  assert.equal(f.hasTool, false)
+  const groupRound = f.requests.at(-1)
+  assert.equal(toolResult(groupRound, 'first').dshQueued, true)
+  assert.equal(toolResult(groupRound, 'duplicate').duplicate, true)
+  assert.equal(toolResult(groupRound, 'forge').ok, false)
+  assert.equal(toolResult(groupRound, 'end').ok, false)
+  assert.equal(toolResult(groupRound, 'direct').ok, false)
+  assert.equal(f.agent.snapshot().subscriptions[0].triggeredCount, 1)
+  assert.equal(f.submitted.length, 2)
+  assert.match(f.submitted[1].text, /^只更新作业清单\.md/)
+  assert.match(f.submitted[1].text, /"observations":"提交项目报告"/)
+  assert.equal(f.sent.length, 1)
+
+  await f.group('3011', '[图片]', { segs: ['image'] })
+  // 即使命中发生在群分诊的最后一轮，后续 DSH 执行仍通过宿主队列完成。
+  for (let round = 1; round < 6; round++) f.calls({ id: `query-${round}`, name: 'queryJobs', args: {} })
+  f.calls(hit('next', '3012'))
+  await f.group('3012', '补充：周五交')
+  assert.equal(f.submitted.length, 2)
+  assert.match(f.agent.snapshot().events.at(-1).text, /达到最大轮数 6/)
+  f.agent.close()
+
+  restored = fixture({ file })
+  await restored.agent.idle()
+  assert.equal(restored.submitted.length, 0)
+  assert.equal(restored.runs[0].turn.requestId, f.submitted[1].requestId)
+  restored.runs[0].resolve({ state: 'done', text: '课程 · 项目报告 · 待定\n清单已更新\n详细内容' })
+  await setImmediate()
+  await restored.agent.idle()
+  assert.deepEqual(restored.sent.map(({ target, text }) => [target.chatId, text]),
+    [['private:100', '课程 · 项目报告 · 待定\n清单已更新']])
+  assert.equal(restored.submitted.length, 1)
+  assert.equal(restored.submitted[0].sessionId, 'dsh-1')
+  assert.match(restored.submitted[0].text, /周五交/)
+  restored.runs[1].resolve({ state: 'failed', text: '清单写入失败' })
+  await setImmediate()
+  await restored.agent.idle()
+  assert.match(restored.sent.at(-1).text, /未完成.*清单写入失败/)
+  assert.equal(restored.agent.snapshot().jobs[0].state, 'running')
+  assert.equal(restored.agent.snapshot().jobs[0].toolExecutionResults.filter(result => result.name === 'dshSubscription').length, 2)
+})
+
+test('普通群订阅可判定绑定 DSH 任务的条件，同时隐藏任务与动作详情', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('用 DSH 创建作业清单', { action: 'start', task: '创建主人工作区文件' })
+  f.runs[0].resolve({ state: 'done', text: '已创建' })
+  await setImmediate()
+  await f.agent.idle()
+  f.calls({ id: 'setup', name: 'subscription', args: { title: '作业通知', jobId: 'job-1',
+    scope: [{ kind: 'group', chatId: 'group:300' }], trigger: { type: 'semantic', instruction: '新题号算新作业' },
+    triggerAction: '发送指定通知' } })
+  await f.message('监控新作业')
+  assert.equal(toolResult(f.requests.at(-1), 'setup').dshContinue, undefined)
+
+  await f.group('3040', '完成环境化学作业 P40')
+  const prompt = f.requests.at(-1)[0].content[0].text
+  assert.match(prompt, /触发：.*新题号算新作业/)
+  assert.doesNotMatch(prompt, /创建主人工作区文件|发送指定通知|关联任务：job-1/)
+  assert.equal(f.hasTool, false)
+})
+
+test('关键词命中直接排队，取消后跳过等待中的 DSH 续跑', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('用 DSH 创建清单', { action: 'start', task: '创建清单' })
+  f.runs[0].resolve({ state: 'done', text: '已创建' })
+  await setImmediate()
+  await f.agent.idle()
+  f.calls({ id: 'setup', name: 'subscription', args: { title: '群作业', jobId: 'job-1',
+    scope: [{ kind: 'group', chatId: 'group:300' }], trigger: { type: 'keyword', keywords: ['作业'] },
+    triggerAction: '更新作业清单.md', dshContinue: true } })
+  await f.message('收到作业消息就续跑 DSH')
+  const requests = f.requests.length
+  await f.group('3021', '新作业', { chatId: 'group:400' })
+  assert.equal(f.submitted.length, 1)
+  await f.group('3022', '第一份作业')
+  await f.group('3023', '第二份作业')
+  assert.equal(f.requests.length, requests)
+  assert.equal(f.submitted.length, 2)
+  f.calls({ id: 'end', name: 'subscription', args: { id: 'sub-1', status: 'ended' } })
+  await f.message('停用作业订阅')
+  f.runs[1].resolve({ state: 'done', text: '第一份作业 · 已更新' })
+  await setImmediate()
+  await f.agent.idle()
+  assert.equal(f.submitted.length, 2)
+  assert.equal(f.agent.snapshot().subscriptions[0].status, 'ended')
+})
+
+test('主人和指定联系人的私聊可续跑 DSH，结果只发给主人', async t => {
+  const f = fixture()
+  t.after(() => f.agent.close())
+  await f.message('用 DSH 创建登记表', { action: 'start', task: '创建登记表' })
+  f.runs[0].resolve({ state: 'done', text: '已创建' })
+  await setImmediate()
+  await f.agent.idle()
+
+  const setup = { jobId: 'job-1', triggerAction: '只更新登记表', dshContinue: true }
+  f.calls(
+    { id: 'private-setup', name: 'subscription', args: { ...setup, title: '私聊资料',
+      scope: [{ kind: 'private', chatId: 'private:100' }, { kind: 'private', chatId: 'private:301' }],
+      trigger: { type: 'semantic', instruction: '收到资料编号' } } },
+    { id: 'keyword-setup', name: 'subscription', args: { ...setup, title: '主人私聊关键词',
+      scope: [{ kind: 'private', chatId: 'private:100' }],
+      trigger: { type: 'keyword', keywords: ['固定登记词'] } } },
+  )
+  await f.message('保存我的私聊订阅')
+  assert.equal(toolResult(f.requests.at(-1), 'private-setup').dshContinue, true)
+
+  const hit = (id, messageId) => ({ id, name: 'triggerSubscription', args: { id: 'sub-1', messageId } })
+  await f.group('3041', '资料编号 1', { kind: 'private', chatId: 'private:302', uid: '302' })
+  assert.equal(f.submitted.length, 1)
+  f.calls(hit('contact-hit', '3042'))
+  await f.group('3042', '资料编号 2', { kind: 'private', chatId: 'private:301' })
+  assert.equal(toolResult(f.requests.at(-1), 'contact-hit').dshQueued, true)
+  assert.equal(f.hasTool, false)
+  assert.match(f.submitted[1].text, /"kind":"private","chatId":"private:301"/)
+
+  f.calls(hit('owner-hit', '3043'))
+  await f.message('资料编号 3', undefined, { mid: '3043' })
+  assert.equal(toolResult(f.requests.at(-1), 'owner-hit').dshQueued, true)
+  await f.message('固定登记词', undefined, { mid: '3044' })
+  assert.deepEqual(f.agent.snapshot().subscriptions.map(sub => sub.triggeredCount), [2, 1])
+  assert.equal(f.submitted.length, 2)
+
+  for (const [index, text] of ['联系人的资料', '主人的资料', '固定登记词'].entries()) {
+    f.runs[index + 1].resolve({ state: 'done', text })
+    await setImmediate()
+    await f.agent.idle()
+  }
+  assert.equal(f.created.length, 1)
+  assert.equal(f.submitted.length, 4)
+  assert.deepEqual(f.sent.slice(1).map(({ target, text }) => [target.chatId, text]), [
+    ['private:100', '联系人的资料'], ['private:100', '主人的资料'], ['private:100', '固定登记词'],
+  ])
+})
+
 test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job 和会话接着跑', async t => {
   const f = fixture()
   t.after(() => f.agent.close())
@@ -104,13 +418,13 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   assert.equal(f.submitted.length, 0)
   f.calls(
     { id: 'new-job', name: 'job', args: { name: '检查项目', description: '跑测试并复核', state: 'running' } },
-    { id: 'first-dsh', name: 'dshSession', args: { action: 'start', task: '运行项目测试' } },
+    { id: 'first-dsh', name: 'dshSession', args: { action: 'start', task: '运行项目测试', startMessage: '已交给 DSH 跑项目测试。' } },
     { id: 'too-early', name: 'sendMessage', args: { target: { kind: 'private', chatId: 'private:100' }, text: '提前汇报' } },
   )
   await f.message('帮我跑一下项目测试，有需要的话再检查类型')
   assert.equal(f.hasTool, true)
   assert.deepEqual(f.created, [{ cwd: process.cwd(), workspaceId: 'w1' }])
-  assert.deepEqual(f.sent.map(({ text }) => text), ['任务已开始。'])
+  assert.deepEqual(f.sent.map(({ text }) => text), ['已交给 DSH 跑项目测试。'])
   assert.equal(f.agent.snapshot().jobs.length, 1)
   assert.equal(f.agent.snapshot().jobs[0].description, '跑测试并复核')
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
@@ -118,7 +432,7 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   await f.message('在吗？')
   assert.equal(f.sent.at(-1).text, '我还在。')
 
-  f.calls({ id: 'second-dsh', name: 'dshSession', args: { action: 'continue', task: '运行类型检查' } })
+  f.calls({ id: 'second-dsh', name: 'dshSession', args: { action: 'continue', task: '运行类型检查', startMessage: '接下来让 DSH 检查项目类型。' } })
   f.runs[0].resolve({ state: 'done', text: '测试全部通过' })
   await setImmediate()
   await f.agent.idle()
@@ -131,6 +445,7 @@ test('Agent 为主人选择 DSH，暂停原循环，收到结果后用同一 Job
   assert.equal(f.agent.snapshot().jobs[0].state, 'running')
   assert.equal(f.submitted[0].sessionId, f.submitted[1].sessionId)
   assert.notEqual(f.submitted[0].requestId, f.submitted[1].requestId)
+  assert.equal(f.sent.at(-1).text, '接下来让 DSH 检查项目类型。')
 
   f.calls({ id: 'finish-job', name: 'job', args: { id: 'job-1', state: 'done' } })
   f.say('项目测试和类型检查均通过。')
@@ -320,7 +635,7 @@ test('DSH 读取私聊文件原件，按文件校验值下载并复用任务存�
   assert.equal(downloads, 1)
 })
 
-test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', async t => {
+test('DSH 普通追问复用 QQ 回复订阅，原生审批可以由主人在 QQ 提交', async t => {
   const f = fixture()
   t.after(() => f.agent.close())
   await f.message('让 DSH 查一下项目文档', { action: 'start', task: '查一下项目文档' })
@@ -347,12 +662,54 @@ test('DSH 实质性追问复用 QQ 回复订阅，授权只通知桌面处理', 
   await f.message('job-2 检查 src', { action: 'answer', jobId: 'job-2', answers: [folder] })
   assert.deepEqual(await second, [folder])
   assert.equal(f.submitted.length, 2)
+  let fullGrants = 0
   f.approval('dsh-1', true)
+  const approve = f.approvalRequest({ sessionId: 'dsh-1', toolName: 'shell', grantFull: () => { fullGrants += 1; return true } })
   await setImmediate()
-  assert.match(f.sent.at(-1).text, /桌面端确认/)
+  const approval = f.sent.at(-1)
+  assert.deepEqual(approval.target, { kind: 'private', chatId: 'private:100' })
+  assert.match(approval.text, /仅批准本次操作/)
+  assert.match(approval.text, /引用本消息回复「允许完整权限」/)
+  const subscriptionCount = f.agent.snapshot().subscriptions.length
+  const reject = f.approvalRequest({ sessionId: 'dsh-2', toolName: 'shell' })
+  await setImmediate()
+  const other = f.sent.at(-1)
+  assert.doesNotMatch(other.text, /允许完整权限/)
+  await f.message('允许')
+  assert.match(f.sent.at(-1).text, /引用对应/)
+  await f.message('允许完整权限', undefined, { uid: '301', replyTo: approval.mid })
+  await f.message('允许完整权限', undefined, { replyTo: 'old-approval' })
+  await f.message('允许完整权限')
+  assert.equal(fullGrants, 0)
+  await f.message('拒绝', undefined, { replyTo: other.mid })
+  assert.equal(await reject, 'reject')
+  f.approval('dsh-2', false)
+  await f.message('允许完整权限', undefined, { replyTo: approval.mid })
+  assert.equal(await approve, 'once')
+  assert.equal(fullGrants, 1)
+  assert.equal(f.agent.snapshot().subscriptions.length, subscriptionCount)
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'approval')
   f.approval('dsh-1', false)
   assert.equal(f.agent.snapshot().jobs[0].dsh.phase, 'running')
+
+  const once = f.approvalRequest({ sessionId: 'dsh-1', toolName: 'shell', grantFull: () => { fullGrants += 1; return true } })
+  await setImmediate()
+  await f.message('允许')
+  assert.equal(await once, 'once')
+  assert.equal(fullGrants, 1)
+  f.approval('dsh-1', false)
+
+  const controller = new AbortController()
+  const aborted = f.approvalRequest({ sessionId: 'dsh-1', toolName: 'shell', signal: controller.signal })
+  await setImmediate()
+  controller.abort()
+  assert.equal(await aborted, 'desktop')
+  f.approval('dsh-1', false)
+
+  assert.equal(f.question({ sessionId: 'dsh-2', questions: [{ id: 'review', question: '请审阅', intent: 'review' }] }), undefined)
+  await setImmediate()
+  assert.match(f.sent.at(-1).text, /桌面端确认/)
+  assert.doesNotMatch(f.sent.at(-1).text, /完整权限/)
   f.say('开发指南已核对。')
   f.say('另一个目录已核对。')
   f.runs[0].resolve({ state: 'done', text: '已查看开发指南' })
@@ -518,6 +875,78 @@ test('DSH 明确交付的工作区文件按任务归档，原文件再编辑也�
   assert.equal(toolResult(restarted.requests.at(-1), 'list').files[0].name, '报告.md')
   assert.equal(toolResult(restarted.requests.at(-1), 'resend').sent, true)
   assert.deepEqual(delivered, [{ owner: '100', text: '本轮已完成的报告' }])
+})
+
+test('持续交付文件自动发布续跑后的版本，发送最新内容并保留历史归档', async t => {
+  const dir = mkdtempSync(join(tmpdir(), 'luma-current-file-'))
+  const cwd = join(dir, 'workspace')
+  mkdirSync(cwd)
+  const source = join(cwd, '作业清单.md')
+  const original = '旧'.repeat(73) + 'AB'
+  const latest = '新'.repeat(269)
+  assert.equal(Buffer.byteLength(original), 221)
+  assert.equal(Buffer.byteLength(latest), 807)
+  writeFileSync(source, original)
+  const uploads = []
+  const file = join(dir, 'agent.json')
+  const f = fixture({ file, workspaces: [{ id: 'w1', title: 'default-workspace', path: cwd }],
+    async sendOwnerFile(owner, file, alive) {
+      assert.equal(owner, '100')
+      assert.equal(alive(), true)
+      uploads.push({ id: file.id, text: readFileSync(file.path, 'utf8') })
+    },
+  })
+  t.after(() => { f.agent.close(); rmSync(dir, { recursive: true, force: true }) })
+  const settle = async (index, result) => {
+    f.runs[index].resolve(result)
+    const deadline = Date.now() + 3000
+    while (['running', 'submitting'].includes(f.agent.snapshot().jobs[0].dsh.phase) && Date.now() < deadline) await setTimeout(5)
+    await f.agent.idle()
+  }
+  const tool = async (id, args) => {
+    f.calls({ id, name: 'dshSession', args: { jobId: 'job-1', ...args } })
+    await f.message(id)
+    return toolResult(f.requests.at(-1), id)
+  }
+
+  await f.message('创建作业清单', { action: 'start', task: '创建清单' })
+  await settle(0, { state: 'done', text: '初版已创建', presentedFiles: [source] })
+  const history = f.agent.snapshot().jobs[0].dsh.artifacts[0]
+  const binding = await tool('绑定作业清单', { action: 'bindCurrentFile', workspaceFile: '作业清单.md' })
+  assert.equal(binding.currentFile.status, 'ready')
+  assert.equal((await tool('路径越界', { action: 'bindCurrentFile', workspaceFile: '../agent.json' })).ok, false)
+
+  f.calls({ id: 'setup', name: 'subscription', args: { title: '有作业就更新', jobId: 'job-1', dshContinue: true,
+    scope: [{ kind: 'group', chatId: 'group:300' }], trigger: { type: 'keyword', keywords: ['作业'] }, triggerAction: '更新作业清单.md' } })
+  await f.message('启用作业续跑')
+  await f.group('3001', '新作业 P12')
+  assert.equal(f.agent.snapshot().jobs[0].dsh.currentFile.status, 'updating')
+  assert.match((await tool('更新中发送', { action: 'sendCurrentFile' })).error, /正在更新/)
+  assert.deepEqual(uploads, [])
+
+  writeFileSync(source, latest)
+  await settle(1, { state: 'done', text: '已记录 P12' })
+  const sent = await tool('发送最新版', { action: 'sendCurrentFile' })
+  assert.equal(sent.bytes, 807)
+  assert.equal(sent.text, latest)
+  assert.notEqual(sent.file.id, binding.currentFile.artifactId)
+  assert.deepEqual(uploads.at(-1), { id: sent.file.id, text: latest })
+  assert.deepEqual(JSON.parse(readFileSync(file, 'utf8')).jobs[0].dsh.currentFile, sent.currentFile)
+  const versionCount = f.agent.snapshot().jobs[0].dsh.artifacts.length
+  await f.group('3002', '作业重发 P12')
+  await settle(2, { state: 'done', text: '文件没有变化' })
+  assert.equal(f.agent.snapshot().jobs[0].dsh.currentFile.artifactId, sent.file.id)
+  assert.equal(f.agent.snapshot().jobs[0].dsh.artifacts.length, versionCount)
+
+  await f.group('3003', '新作业 P13')
+  rmSync(source)
+  await settle(3, { state: 'done', text: '已更新清单' })
+  assert.equal(f.agent.snapshot().jobs[0].dsh.currentFile.status, 'unpublished')
+  assert.match(f.sent.at(-1).text, /最新版发布失败/)
+  assert.match((await tool('发布失败后发送', { action: 'sendCurrentFile' })).error, /尚未发布/)
+  assert.equal(uploads.length, 1)
+  assert.equal((await tool('按原编号重发旧版', { action: 'sendFile', file: history })).sent, true)
+  assert.deepEqual(uploads.at(-1), { id: history, text: original })
 })
 
 test('从群图读取作业、交给 DSH 生成并私聊发送归档 Word，上传失败可重发', async t => {
@@ -690,8 +1119,12 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
     session: { snapshotEvents: () => events }, whenIdle: async () => {}, cancel: () => { stops += 1 },
   }
   const req = { requestId: 'qq-luma-test' }
+  const presetChanges = []
   const services = { agents: { get: () => agent }, sessionController: {
     inspect: async () => ({ events }), prompt: async () => ({ accepted: true }),
+  }, permissionPresets: {
+    resolve: name => ({ sandbox: name, approval: 'never' }),
+    set: (session, name) => presetChanges.push({ session, name }),
   } }
   const port = createDshSessions({ get: key => services[key], on(name, callback) {
     listeners.set(name, callback)
@@ -709,6 +1142,20 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   events.push({ type: 'user/message', data: { source } })
   listeners.get('session/event')({ id: agent.id, ...agent.session }, { type: 'approval/asked', data: {} })
   assert.equal(approvals, 1)
+  let grantFull
+  let full = false
+  const nativeApproval = { agent, toolName: 'shell' }
+  const offApprovalRequest = port.onApprovalRequest(async request => {
+    grantFull = request.grantFull
+    if (full) assert.equal(grantFull(), true)
+    return 'once'
+  })
+  assert.equal(await listeners.get('approval/request')(nativeApproval, () => 'desktop'), 'allowed-once')
+  assert.deepEqual(presetChanges, [])
+  assert.equal(grantFull(), false)
+  full = true
+  assert.equal(await listeners.get('approval/request')(nativeApproval, () => 'desktop'), 'allowed-once')
+  assert.deepEqual(presetChanges, [{ session: agent.session, name: 'danger-full-access' }])
   const nativeQuestion = { agent, questions: [{ id: 'x', question: 'hello' }] }
   assert.deepEqual(await listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), { answers: [{ id: 'x', selected: [] }] })
   assert.equal(port.stop(agent.id, req), true)
@@ -723,8 +1170,11 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   assert.equal(port.stop(agent.id, req), false)
   assert.equal(stops, 1)
   assert.equal(listeners.get('user-questions/request')(nativeQuestion, () => 'desktop'), 'desktop')
+  assert.equal(listeners.get('approval/request')(nativeApproval, () => 'desktop'), 'desktop')
+  assert.equal(grantFull(), false)
   assert.deepEqual(await port.result(agent.id, req), { state: 'done', text: '已完成委派任务', presentedFiles: ['this-turn.md'] })
   offQuestion()
+  offApprovalRequest()
   offEvent()
   assert.equal(listeners.size, 0)
 })

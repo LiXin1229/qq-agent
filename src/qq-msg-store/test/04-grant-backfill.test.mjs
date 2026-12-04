@@ -9,7 +9,7 @@ import { mkdirSync } from 'node:fs'
 import { join } from 'node:path'
 import { test } from 'node:test'
 
-import { BOT, OWNER, historyGateway, loadSource, tempDir } from './helpers.mjs'
+import { BOT, OWNER, historyGateway, loadSource, msg, spyLog, tempDir } from './helpers.mjs'
 
 const { createFeedRuntime } = await loadSource('qq-msg-store/runtime')
 
@@ -103,6 +103,34 @@ test('G-02 回补拉取与完成：从最新往回翻页（每页 50）、默认
       runtime.feed.read('private:789').every((r) => r.bf === 'grant'),
       true,
     )
+  } finally {
+    await runtime.close()
+  }
+})
+
+test('重新开启读权限时，继续回补游标之前遗漏的消息', async () => {
+  const chatId = 'group:1'
+  const gateway = historyGateway({ [chatId]: 4 })
+  const { log, lines } = spyLog()
+  let fetchPage = async () => [msg(4)]
+  const { runtime } = makeRuntime({ pageSize: 2, fetch: (...args) => fetchPage(...args), log })
+  try {
+    runtime.setAccess(chatId, { read: true })
+    await runtime.idle()
+    assert.equal(runtime.cursors.get(chatId).lastMid, '4')
+    assert.deepEqual(runtime.feed.read(chatId).map((record) => record.mid), ['4'])
+
+    fetchPage = gateway.fetch
+    runtime.setAccess(chatId, { read: false })
+    runtime.setAccess(chatId, { read: true })
+    await runtime.idle()
+
+    assert.deepEqual(runtime.feed.read(chatId).map((record) => record.mid), ['1', '2', '3', '4'])
+    assert.equal(runtime.cursors.get(chatId).lastMid, '4')
+    assert.deepEqual(lines.info.filter((line) => line.startsWith('授权回补 ')), [
+      '授权回补 group:1：新增 1 条消息',
+      '授权回补 group:1：新增 3 条消息',
+    ])
   } finally {
     await runtime.close()
   }

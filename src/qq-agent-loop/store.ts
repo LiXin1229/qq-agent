@@ -58,19 +58,24 @@ export interface CreateSubscriptionInput {
   trigger: Subscription['trigger']
   once: boolean
   triggerAction: string
+  dshContinue?: Subscription['dshContinue']
+  attachmentDelivery?: Subscription['attachmentDelivery']
 }
 
 /** 新建 Scheduler 的入参（nextRunAt 由调用方算好）。 */
 export interface CreateSchedulerInput {
   title: string
-  jobId: string | null
+  jobId: string
   trigger: Scheduler['trigger']
   triggerAction: string
   nextRunAt: number | null
+  attachmentDelivery?: Scheduler['attachmentDelivery']
+  dshTask?: Scheduler['dshTask']
 }
 
 /** 更新 Scheduler 的入参：只改传进来的字段。 */
 export interface UpdateSchedulerInput {
+  jobId?: string
   status?: Scheduler['status']
   nextRunAt?: number | null
   missedRunAt?: number | null
@@ -247,6 +252,8 @@ export function createStore(now: () => number, initial?: StoredEntities, legacyE
         trigger: input.trigger,
         once: input.once,
         triggerAction: input.triggerAction,
+        ...(input.dshContinue ? { dshContinue: input.dshContinue } : {}),
+        ...(input.attachmentDelivery ? { attachmentDelivery: input.attachmentDelivery } : {}),
         status: 'active',
         triggeredCount: 0,
         lastTriggeredAt: null,
@@ -276,6 +283,8 @@ export function createStore(now: () => number, initial?: StoredEntities, legacyE
     },
 
     createScheduler(input) {
+      const job = jobList.find(item => item.id === input.jobId)
+      if (!job || isJobTerminal(job.state)) throw new Error('定时必须关联实际存在且未结束的任务')
       const scheduler: Scheduler = {
         id: `sch-${++schedulerSeq}`,
         title: input.title,
@@ -284,6 +293,8 @@ export function createStore(now: () => number, initial?: StoredEntities, legacyE
         triggerAction: input.triggerAction,
         status: 'active',
         nextRunAt: input.nextRunAt,
+        ...(input.attachmentDelivery ? { attachmentDelivery: input.attachmentDelivery } : {}),
+        ...(input.dshTask ? { dshTask: input.dshTask } : {}),
         lastRunAt: null,
         runCount: 0,
         createdAt: now(),
@@ -295,11 +306,16 @@ export function createStore(now: () => number, initial?: StoredEntities, legacyE
     updateScheduler(id, patch) {
       const scheduler = schedulerList.find((item) => item.id === id)
       if (!scheduler) return null
+      if (patch.jobId !== undefined || patch.status === 'active') {
+        const job = jobList.find(item => item.id === (patch.jobId ?? scheduler.jobId))
+        if (!job || isJobTerminal(job.state)) throw new Error('定时必须关联实际存在且未结束的任务')
+        scheduler.jobId = job.id
+      }
       if (patch.status === 'ended' && scheduler.status !== 'ended') scheduler.endedAt = now()
       if (patch.status === 'active') delete scheduler.endedAt
       if (patch.status !== undefined) scheduler.status = patch.status
       if (patch.nextRunAt !== undefined) scheduler.nextRunAt = patch.nextRunAt
-      if (patch.status === 'ended' || patch.missedRunAt === null) delete scheduler.missedRunAt
+      if (patch.status === 'ended' || patch.status === 'paused' || patch.missedRunAt === null) delete scheduler.missedRunAt
       else if (patch.missedRunAt !== undefined) scheduler.missedRunAt = patch.missedRunAt
       if (patch.lastRunAt !== undefined) scheduler.lastRunAt = patch.lastRunAt
       if (patch.runCount !== undefined) scheduler.runCount = patch.runCount

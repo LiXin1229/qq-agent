@@ -1,7 +1,15 @@
 import * as React from 'react'
 
-import { fetchAccess, fetchMessages, fetchSessionActivity, fetchSessionContacts, setChatAccess } from '../api'
-import type { AccessPayload, FeedMessage, SessionContact, SessionContactsPayload } from '../api'
+import {
+  fetchAccess,
+  fetchMessages,
+  fetchMessageWindows,
+  fetchSessionActivity,
+  fetchSessionContacts,
+  setChatAccess,
+  setMessageWindow,
+} from '../api'
+import type { AccessPayload, FeedMessage, MessageWindows, SessionContact, SessionContactsPayload } from '../api'
 import type { ToastApi } from '../components/toast'
 import { Alert, TextInput } from '../ui'
 
@@ -10,12 +18,28 @@ const PERMISSIONS = [
   { field: 'write', label: '写' },
 ] as const
 
+/** 消息窗口下拉框的固定选项（秒）；配置里已有的其他值会额外补一个选项。 */
+const MINUTE_SECONDS = 60
+const HOUR_SECONDS = 60 * MINUTE_SECONDS
+const WINDOW_OPTIONS: readonly number[] = [7, 30, 180, 10 * MINUTE_SECONDS, 30 * MINUTE_SECONDS, HOUR_SECONDS]
+
+/**
+ * 把消息窗口秒数格式化成下拉框标签。
+ * @param seconds 窗口秒数，0 表示逐条处理。
+ * @returns 整小时为「N 小时」、整分钟为「N 分」，其余为「N 秒」。
+ */
+function formatWindowSeconds(seconds: number): string {
+  if (seconds > 0 && seconds % HOUR_SECONDS === 0) return `${seconds / HOUR_SECONDS} 小时`
+  if (seconds >= MINUTE_SECONDS && seconds % MINUTE_SECONDS === 0) return `${seconds / MINUTE_SECONDS} 分`
+  return `${seconds} 秒`
+}
+
 /** 每次读取的消息条数（与后端默认值一致）。 */
 const LIMIT = 200
 
 /** 距离底部多少像素内算「贴在底部」：轮询到新消息时继续跟随。 */
 const STICK_PX = 32
-const ACTIVITY_REFRESH_MS = 5000
+const SESSION_REFRESH_MS = 5000
 
 /**
  * 把毫秒时间戳格式化成 MM-DD HH:mm:ss（消息时间用）。
@@ -34,9 +58,167 @@ function formatAt(t: number): string {
  * @returns 群聊 / 私聊 / 会话。
  */
 function kindLabel(chatId: string): string {
-  if (chatId.startsWith('group:')) return '群聊'
-  if (chatId.startsWith('private:')) return '私聊'
+  if (chatId.startsWith('group:')) return '群'
+  if (chatId.startsWith('private:')) return '私'
   return '会话'
+}
+
+/** 消息窗口的可选值：跟随推荐值，或固定秒数。 */
+type WindowChoice = 'auto' | number
+
+/** 自定义下拉里的一项。 */
+interface WindowChoiceItem {
+  value: WindowChoice
+  label: string
+}
+
+/** 自定义下拉的菜单项高度（与 CSS 的 min-height 一致），用来估算浮层高度。 */
+const MENU_ITEM_HEIGHT = 34
+const MENU_PADDING = 8
+
+/**
+ * 会话消息窗口选择器：DSH 菜单风格的自定义下拉。
+ * 触发按钮沿用输入框样式，浮层用 fixed 定位避免被滚动容器裁切。
+ * @param props 见下方解构。
+ * @returns 触发按钮与展开后的菜单。
+ */
+function WindowSelect({
+  label,
+  describedBy,
+  value,
+  items,
+  disabled,
+  onChange,
+}: {
+  /** 无障碍名称。 */
+  label: string
+  /** 关联的说明气泡 id。 */
+  describedBy?: string
+  /** 当前值。 */
+  value: WindowChoice
+  /** 候选项。 */
+  items: WindowChoiceItem[]
+  /** 是否禁用。 */
+  disabled: boolean
+  /** 选中回调。 */
+  onChange: (value: WindowChoice) => void
+}): React.ReactElement {
+  const [open, setOpen] = React.useState(false)
+  const [position, setPosition] = React.useState<{ left: number; top: number; width: number } | null>(null)
+  const triggerRef = React.useRef<HTMLButtonElement | null>(null)
+  const menuRef = React.useRef<HTMLDivElement | null>(null)
+  const current = items.find((item) => item.value === value) ?? items[0]
+
+  /** 按触发按钮的位置计算浮层坐标；下方空间不足时翻到上方。 */
+  const openMenu = (): void => {
+    const rect = triggerRef.current?.getBoundingClientRect()
+    if (!rect) return
+    const width = Math.max(rect.width, 120)
+    const height = items.length * MENU_ITEM_HEIGHT + MENU_PADDING
+    const left = Math.min(Math.max(8, rect.left), Math.max(8, window.innerWidth - width - 8))
+    const below = rect.bottom + 4
+    const top = below + height <= window.innerHeight - 8 ? below : Math.max(8, rect.top - 4 - height)
+    setPosition({ left, top, width })
+    setOpen(true)
+  }
+
+  // 点击外部、按 Esc、滚动时关闭浮层
+  React.useEffect(() => {
+    if (!open) return undefined
+    const onPointerDown = (event: PointerEvent): void => {
+      const target = event.target as Node
+      if (menuRef.current?.contains(target) || triggerRef.current?.contains(target)) return
+      setOpen(false)
+    }
+    const onKeyDown = (event: KeyboardEvent): void => {
+      if (event.key !== 'Escape') return
+      setOpen(false)
+      triggerRef.current?.focus()
+    }
+    const onScroll = (): void => setOpen(false)
+    document.addEventListener('pointerdown', onPointerDown)
+    document.addEventListener('keydown', onKeyDown)
+    window.addEventListener('scroll', onScroll, true)
+    return () => {
+      document.removeEventListener('pointerdown', onPointerDown)
+      document.removeEventListener('keydown', onKeyDown)
+      window.removeEventListener('scroll', onScroll, true)
+    }
+  }, [open])
+
+  // 展开后把焦点放到当前选中项，方便键盘操作
+  React.useEffect(() => {
+    if (!open) return
+    menuRef.current?.querySelector<HTMLButtonElement>('[aria-selected="true"]')?.focus()
+  }, [open])
+
+  return (
+    <>
+      <button
+        ref={triggerRef}
+        type="button"
+        className="luma-window-select-trigger"
+        aria-label={label}
+        aria-describedby={describedBy}
+        aria-haspopup="listbox"
+        aria-expanded={open}
+        disabled={disabled}
+        onClick={() => (open ? setOpen(false) : openMenu())}
+      >
+        <span className="luma-window-select-value">{current?.label}</span>
+        <svg
+          className="luma-window-select-chevron"
+          width={14}
+          height={14}
+          viewBox="0 0 24 24"
+          fill="none"
+          stroke="currentColor"
+          strokeWidth={1.8}
+          strokeLinecap="round"
+          strokeLinejoin="round"
+          aria-hidden="true"
+        >
+          <path d="m6 9 6 6 6-6" />
+        </svg>
+      </button>
+      {open && position ? (
+        <div
+          ref={menuRef}
+          className="luma-window-menu"
+          role="listbox"
+          aria-label={label}
+          style={{ left: position.left, top: position.top, width: position.width }}
+          onKeyDown={(event) => {
+            if (event.key !== 'ArrowDown' && event.key !== 'ArrowUp') return
+            event.preventDefault()
+            const options = [...(menuRef.current?.querySelectorAll<HTMLButtonElement>('.luma-window-menu-item') ?? [])]
+            const index = options.indexOf(document.activeElement as HTMLButtonElement)
+            const next = event.key === 'ArrowDown'
+              ? Math.min(options.length - 1, index + 1)
+              : Math.max(0, index - 1)
+            options[next]?.focus()
+          }}
+        >
+          {items.map((item) => (
+            <button
+              key={String(item.value)}
+              type="button"
+              role="option"
+              aria-selected={item.value === value}
+              className="luma-window-menu-item"
+              onClick={() => {
+                onChange(item.value)
+                setOpen(false)
+                triggerRef.current?.focus()
+              }}
+            >
+              {item.label}
+            </button>
+          ))}
+        </div>
+      ) : null}
+    </>
+  )
 }
 
 export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] }): React.ReactElement {
@@ -44,6 +226,7 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
   const [groups, setGroups] = React.useState<SessionContactsPayload | null>(null)
   const [friends, setFriends] = React.useState<SessionContactsPayload | null>(null)
   const [lastMessageAt, setLastMessageAt] = React.useState<Record<string, number>>({})
+  const [messageWindows, setMessageWindows] = React.useState<MessageWindows>({})
   const [refreshVersion, setRefreshVersion] = React.useState(0)
   const [query, setQuery] = React.useState('')
   const [busy, setBusy] = React.useState(false)
@@ -59,6 +242,8 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
   const activeRef = React.useRef('')
   /** 是否跟随到底部（用户往上翻时不强行滚动）。 */
   const stickRef = React.useRef(true)
+  /** 悬停在下拉框上时的气泡位置；fixed 定位，避免被会话列表的滚动容器裁切。 */
+  const [windowTip, setWindowTip] = React.useState<{ id: string; left: number; top: number } | null>(null)
 
   React.useEffect(() => {
     let current = true
@@ -81,10 +266,16 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
     let current = true
     let timer: number | undefined
     const load = async (): Promise<void> => {
-      const result = await fetchSessionActivity()
+      await Promise.all([
+        fetchSessionActivity().then((result) => {
+          if (current && result.ok && result.lastMessageAt) setLastMessageAt(result.lastMessageAt)
+        }),
+        fetchMessageWindows().then((result) => {
+          if (current) setMessageWindows(result.ok ? (result.conversations ?? {}) : {})
+        }),
+      ])
       if (!current) return
-      if (result.ok && result.lastMessageAt) setLastMessageAt(result.lastMessageAt)
-      timer = window.setTimeout(() => void load(), ACTIVITY_REFRESH_MS)
+      timer = window.setTimeout(() => void load(), SESSION_REFRESH_MS)
     }
     void load()
     return () => {
@@ -98,6 +289,7 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
     setGroups(null)
     setFriends(null)
     setLastMessageAt({})
+    setMessageWindows({})
     setRefreshVersion((version) => version + 1)
   }
 
@@ -121,6 +313,38 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
     } finally {
       setBusy(false)
     }
+  }
+
+  /**
+   * 改某个会话的消息合并窗口。
+   * @param chatId 会话 id。
+   * @param value 下拉框的值：'auto' 跟随推荐值，其余是秒数。
+   * @returns 无。
+   */
+  const changeWindow = async (chatId: string, value: string): Promise<void> => {
+    setBusy(true)
+    try {
+      const result = await setMessageWindow(chatId, value === 'auto' ? 'auto' : Number(value))
+      if (!result.ok) {
+        showToast(result.message || '保存消息窗口失败', true)
+        return
+      }
+      const next = await fetchMessageWindows()
+      if (next.ok) setMessageWindows(next.conversations ?? {})
+    } finally {
+      setBusy(false)
+    }
+  }
+
+  /**
+   * 在下拉框上方显示说明气泡。
+   * @param id 气泡 id（与 aria-describedby 对应）。
+   * @param event 鼠标进入事件。
+   * @returns 无。
+   */
+  const showWindowTip = (id: string, event: React.MouseEvent<HTMLElement>): void => {
+    const rect = event.currentTarget.getBoundingClientRect()
+    setWindowTip({ id, left: rect.left + rect.width / 2, top: rect.top - 6 })
   }
 
   /** 主人私聊 id：恒读写、不在 chats 里，需要单独合并进列表。 */
@@ -223,6 +447,21 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
         activityAt(b.chatId) - activityAt(a.chatId) ||
         a.name.localeCompare(b.name, 'zh-CN'),
     )
+  /** 右侧标题行展示当前选中会话的消息窗口：候选项 = 自动 + 固定秒数 + 可能的自定义值。 */
+  const selectedWindow = messageWindows[selected]
+  const selectedWindowValue: WindowChoice = selectedWindow?.override === undefined ? 'auto' : selectedWindow.override
+  const selectedCustomSeconds = selectedWindow?.override !== undefined && !WINDOW_OPTIONS.includes(selectedWindow.override)
+    ? selectedWindow.override : undefined
+  const selectedWindowItems: WindowChoiceItem[] = [
+    { value: 'auto', label: '自动' },
+    ...WINDOW_OPTIONS.map((option) => ({ value: option, label: formatWindowSeconds(option) })),
+    ...(selectedCustomSeconds === undefined ? [] : [{ value: selectedCustomSeconds, label: formatWindowSeconds(selectedCustomSeconds) }]),
+  ]
+  const selectedWindowTipId = `luma-window-tip-${selected.replace(':', '-')}`
+  /** 右侧标题：会话名称 + 群号 / QQ 号；没有选中时显示「会话」。 */
+  const selectedNumber = selected.split(':')[1] ?? ''
+  const selectedName = selected === '' ? '' : (contacts.get(selected)?.name ?? selected)
+  const selectedTitle = selected === '' ? '会话' : `${selectedName}${selectedNumber === '' ? '' : ` · ${selectedNumber}`}`
   const loading = !access || !groups || !friends
 
   return (
@@ -306,25 +545,29 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
         <div className="luma-msg-layout">
           <div className="luma-card">
             <h2>会话</h2>
-            <ul className="luma-msg-chats">
+            <ul className="luma-msg-chats" onScroll={() => setWindowTip(null)}>
               {chats.map((entry) => {
                 const isOwner = entry.chatId === owner
                 const number = entry.chatId.split(':')[1] ?? ''
                 const name = contacts.get(entry.chatId)?.name ?? entry.chatId
+                const window = messageWindows[entry.chatId]
+                const seconds = window?.seconds
                 return (
                   <li key={entry.chatId}>
-                    <button
-                      type="button"
-                      className={`luma-msg-chat${entry.chatId === selected ? ' on' : ''}`}
-                      aria-pressed={entry.chatId === selected}
-                      title={entry.chatId}
-                      onClick={() => setSelected(entry.chatId)}
-                    >
-                      <span className="luma-msg-chat-name">{name}</span>
-                      <span className="luma-msg-chat-kind">
-                        {isOwner ? '主人私聊' : `${kindLabel(entry.chatId)} · ${number}`}
-                      </span>
-                    </button>
+                    <div className={`luma-msg-chat-row${entry.chatId === selected ? ' on' : ''}`}>
+                      <button
+                        type="button"
+                        className="luma-msg-chat"
+                        aria-pressed={entry.chatId === selected}
+                        onClick={() => setSelected(entry.chatId)}
+                      >
+                        <span className="luma-msg-chat-name">{name}</span>
+                        <span className="luma-msg-chat-kind">
+                          {isOwner ? '主人私聊' : `${kindLabel(entry.chatId)} · ${number}`}
+                          {seconds === undefined ? ' · 窗口 —' : seconds === 0 ? ' · 逐条处理' : ` · ${formatWindowSeconds(seconds)}`}
+                        </span>
+                      </button>
+                    </div>
                   </li>
                 )
               })}
@@ -333,8 +576,24 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
 
           <div className="luma-card">
             <div className="luma-card-head">
-              <h2>{selected || '会话'}</h2>
+              <h2>{selectedTitle}</h2>
               <span className="luma-inline">
+                {selected === '' || selected === owner ? null : (
+                  <span
+                    className="luma-window-tip"
+                    onMouseEnter={(event) => showWindowTip(selectedWindowTipId, event)}
+                    onMouseLeave={() => setWindowTip(null)}
+                  >
+                    <WindowSelect
+                      label="当前会话的消息窗口"
+                      describedBy={selectedWindowTipId}
+                      value={selectedWindowValue}
+                      items={selectedWindowItems}
+                      disabled={busy}
+                      onChange={(next) => void changeWindow(selected, next === 'auto' ? 'auto' : String(next))}
+                    />
+                  </span>
+                )}
                 <span className="luma-log-count">
                   {messages.length > 0 ? `最近 ${messages.length} 条` : '暂无消息'}
                 </span>
@@ -377,6 +636,16 @@ export function SessionsPanel({ showToast }: { showToast: ToastApi['showToast'] 
           </div>
         </div>
       ) : null}
+      {windowTip === null ? null : (
+        <span
+          className="luma-tip-bubble luma-tip-bubble-float"
+          id={windowTip.id}
+          role="tooltip"
+          style={{ left: windowTip.left, top: windowTip.top }}
+        >
+          该会话合并处理频率
+        </span>
+      )}
     </>
   )
 }

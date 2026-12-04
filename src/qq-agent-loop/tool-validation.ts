@@ -1,6 +1,6 @@
 import type { ToolSchema } from './llm.js'
 import { isValidTimeZone, parseCron } from './cron.js'
-import { validInputName } from './task-files.js'
+import { validInputName, validWorkspaceFile } from './task-files.js'
 
 type Fields = Record<string, unknown>
 type Schema = {
@@ -13,6 +13,7 @@ type Schema = {
   minimum?: number
   maximum?: number
   exclusiveMinimum?: number
+  maxItems?: number
   pattern?: string
   description?: string
 }
@@ -46,6 +47,9 @@ function validate(value: unknown, schema: Schema, path: string): void {
     }
   } else if (type === 'array') {
     if (!Array.isArray(value)) throw new ToolParameterError(path, '应为数组', value)
+    if (schema.maxItems !== undefined && value.length > schema.maxItems) {
+      throw new ToolParameterError(path, `应至多包含 ${schema.maxItems} 项`)
+    }
     if (schema.items) value.forEach((entry, index) => validate(entry, schema.items!, `${path}[${index}]`))
   } else if (type === 'number' || type === 'integer') {
     if (typeof value !== 'number' || !(type === 'integer' ? Number.isSafeInteger(value) : Number.isFinite(value))) {
@@ -117,11 +121,46 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
   }
   validate(normalized, schema.parameters, 'args')
   if (normalized.target) target(normalized.target as Fields, 'target')
+  if (normalized.attachmentTarget) target(normalized.attachmentTarget as Fields, 'attachmentTarget')
   if (normalized.replyScope) target(normalized.replyScope as Fields, 'replyScope')
   if (normalized.text !== undefined) nonempty(normalized.text, 'text')
   if (normalized.mid !== undefined) nonempty(normalized.mid, 'mid')
   for (const field of ['id', 'jobId']) {
     if (normalized[field] !== undefined) nonempty(normalized[field], field)
+  }
+  if (name === 'sendMessage') {
+    const attachments = (normalized.attachments ?? []) as { type: string; source: Fields }[]
+    if (!attachments.length) nonempty(normalized.text, 'text')
+    attachments.forEach(({ type, source }, index) => {
+      const path = `attachments[${index}].source`
+      const fields = source.jobId !== undefined ? ['jobId', 'artifactId']
+        : ['chatId', 'messageId', type === 'image' ? 'index' : 'name']
+      for (const field of Object.keys(source)) {
+        if (!fields.includes(field)) throw new ToolParameterError(`${path}.${field}`, '与该附件来源不匹配')
+      }
+      for (const field of fields) {
+        if (field === 'artifactId') {
+          if (source.artifactId !== undefined) nonempty(source.artifactId, `${path}.artifactId`)
+        } else if (source[field] === undefined) {
+          throw new ToolParameterError(`${path}.${field}`, '为必填字段')
+        }
+      }
+      if (source.name !== undefined && !validInputName(source.name as string)) {
+        throw new ToolParameterError(`${path}.name`, '应为消息中显示的完整文件名')
+      }
+      if (source.jobId !== undefined) nonempty(source.jobId, `${path}.jobId`)
+    })
+  }
+  if (name === 'subscription' && normalized.attachmentTarget !== undefined &&
+      (normalized.id !== undefined || normalized.dshContinue === true)) {
+    throw new ToolParameterError('attachmentTarget', '仅用于新建负责发送 QQ 附件的普通订阅')
+  }
+  if (name === 'scheduler' && normalized.attachmentTarget !== undefined && normalized.id !== undefined) {
+    throw new ToolParameterError('attachmentTarget', '仅用于新建定时')
+  }
+  if (name === 'scheduler' && normalized.dshTask !== undefined) {
+    if (normalized.id !== undefined) throw new ToolParameterError('dshTask', '仅用于新建定时')
+    nonempty(normalized.dshTask, 'dshTask')
   }
   if (name === 'ask') {
     if (normalized.jobId === undefined) throw new ToolParameterError('jobId', '为必填字段，请先用 job 创建任务')
@@ -156,6 +195,7 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
     if (normalized.status !== undefined) throw new ToolParameterError('id', '取消时必填，请提供已有编号')
     nonempty(normalized.title, 'title')
     nonempty(normalized.triggerAction, 'triggerAction')
+    if (name === 'scheduler') nonempty(normalized.jobId, 'jobId')
     const trigger = normalized.trigger as Fields | undefined
     if (!trigger) throw new ToolParameterError('trigger', '为必填字段，请填写触发类型和条件')
     if (name === 'subscription') {
@@ -180,6 +220,15 @@ export function validateToolArgs(schema: ToolSchema, args: Fields, context: {
     const { action, sourceFile, sourceImage } = normalized
     const submits = action === 'start' || action === 'continue'
     if (submits && !context.legacyWorkspaceJob) nonempty(normalized.task, 'task')
+    if (action === 'bindCurrentFile' && (typeof normalized.workspaceFile !== 'string' || !validWorkspaceFile(normalized.workspaceFile.trim()))) {
+      throw new ToolParameterError('workspaceFile', '应为工作区内的相对文件路径，例如 "作业清单.md"')
+    }
+    if (action !== 'bindCurrentFile' && normalized.workspaceFile !== undefined) {
+      throw new ToolParameterError('workspaceFile', '仅用于 bindCurrentFile')
+    }
+    if (action === 'sendCurrentFile' && normalized.file !== undefined) {
+      throw new ToolParameterError('file', '发送当前版本时请省略，重发指定归档请改用 sendFile')
+    }
     if (sourceImage) nonempty((sourceImage as Fields).mid, 'sourceImage.mid')
     if (sourceFile) {
       if (!submits) throw new ToolParameterError('sourceFile', '仅用于 start 或 continue')

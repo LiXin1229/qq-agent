@@ -5,7 +5,7 @@
 // 工具执行成功时，结果会记进关联 Job 的 toolExecutionResults 账本，供下一轮/下次唤醒复盘。
 
 import type { AgentContentBlock, AgentMessage, ImageContextBlock, LlmClient, ToolSchema } from './llm.js'
-import { DEFAULT_OWNER_ROUND_BUDGET, type OwnerRoundBudget } from '../core/config.js'
+import { DEFAULT_OWNER_ROUND_BUDGET, DEFAULT_TOOL_LOG_MAX_CHARS, type OwnerRoundBudget } from '../core/config.js'
 import { redact } from '../core/redact.js'
 import { currentImageMessage, prepareImageResults, type ImageInput } from './image-results.js'
 import { imageReference, type ImageReference, type TaskFiles } from './task-files.js'
@@ -14,19 +14,25 @@ import type { EntityStore } from './store.js'
 import { rangeTool } from './offline.js'
 import { TOOL_SCHEMAS, pendingPlanConfirmation, readMessageImagesTool, runTool, type ToolOutcome } from './tools.js'
 import { dshTool } from './dsh-jobs.js'
-import type { PendingWake } from './persistence.js'
-import type { AgentEventKind, WakeCause } from './types.js'
+import type { AttachmentCheckpoint, PendingWake } from './persistence.js'
+import type { AgentEventKind, Scheduler, Subscription, WakeCause } from './types.js'
+import type { AttachmentDeliveries } from './outgoing-attachments.js'
+import type { FeedRecord } from '../qq-msg-store/index.js'
 import { buildSystemPrompt, buildUserPrompt } from './prompt.js'
-import { archiveJobsTool, queryHistoryTool } from './archive.js'
+import { archiveJobsTool, queryHistoryTool, type ArchivedJob } from './archive.js'
 import { createRoundProgress } from './round-progress.js'
 import { ToolParameterError, validateToolArgs } from './tool-validation.js'
 
 /** 执行循环依赖。 */
 export interface LoopOptions {
   resume?: PendingWake['resume']
+  scheduledDshResult?: Record<string, unknown>
   beforeEffects?: () => void
   afterTools?: (resume: NonNullable<PendingWake['resume']>) => void
   chooseRange?: (args: Record<string, unknown>) => Record<string, unknown>
+  queueDshSubscription?: (
+    subscription: Subscription, rec: FeedRecord, materials: Pick<NonNullable<PendingWake['dshSubscription']>, 'observations' | 'fileName'>,
+  ) => { ok: true; duplicate?: boolean } | { ok: false; error: string }
   queryHistory?: (args: Record<string, unknown>) => Record<string, unknown>
   archiveJobs?: (args: Record<string, unknown>) => Record<string, unknown>
   dshTool?: (
@@ -39,12 +45,15 @@ export interface LoopOptions {
     messages: AgentMessage[],
     call: NonNullable<PendingWake['dshCall']>,
     parameterRetryUsed: boolean,
+    attachments: AttachmentCheckpoint,
   ) => void
   /** QQ 抽象（发消息 / 读历史）。 */
   provider: ChatProvider
   /** 实体仓库（任务 / 订阅 / 账本）。 */
   store: EntityStore
   files?: TaskFiles
+  archivedJob?: (id: string) => ArchivedJob | undefined
+  currentFileBusy?: (id: string) => boolean
   canRead?: (chatId: string) => boolean
   /** 查询当前写权限，用于提示词标注。 */
   canWrite?: (chatId: string) => boolean
@@ -61,6 +70,7 @@ export interface LoopOptions {
   /** 显式指定时使用固定上限。 */
   maxRounds?: number
   ownerRoundBudget?: OwnerRoundBudget
+  toolLogMaxChars?: number
 }
 
 /** 默认最大轮数。 */
@@ -97,6 +107,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       ? (options.ownerRoundBudget ?? DEFAULT_OWNER_ROUND_BUDGET)
       : undefined
   const maxRounds = options.maxRounds ?? budget?.hardRounds ?? DEFAULT_MAX_ROUNDS
+  const toolLogMaxChars = options.toolLogMaxChars ?? DEFAULT_TOOL_LOG_MAX_CHARS
   const progress = budget ? createRoundProgress(options.resume?.messages ?? []) : undefined
   const canQueryImages = () => Boolean(provider.readImages && isCurrentOwnerWake())
   const history = Boolean(options.queryHistory && isCurrentOwnerWake())
@@ -126,10 +137,71 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
   const alreadyTriggered = wake.kind === 'batch' && wake.items.some((item) => item.kind === 'subscription')
   const offlineSubscription = (judging || wake.kind === 'subscription') && wake.rec.src === 'backfill'
   const pendingJudgment = () => judging && !alreadyTriggered && matchedSubscriptionIds.size === 0
+  const judgments = wake.kind === 'master' ? [wake, ...(wake.followups ?? [])]
+    : wake.kind === 'batch' ? wake.items.filter(item => item.kind === 'judge') : wake.kind === 'judge' ? [wake] : []
+  const attachmentDeliveries: AttachmentDeliveries = new Map(options.resume?.attachmentDeliveries)
+  const attachmentSources: { id: string; record: FeedRecord }[] = []
+  for (const item of wake.kind === 'batch' ? wake.items : [wake]) {
+    if (item.kind === 'subscription') attachmentSources.push({ id: item.subscriptionId, record: item.rec })
+  }
+  const matchingAttachmentSource = (id: string, messageId: unknown) => {
+    const sources = judgments.filter(item => item.subscriptionIds.includes(id) &&
+      (messageId === undefined || item.rec.mid === messageId))
+    return sources.length === 1 ? sources[0]?.rec : undefined
+  }
+  for (const { id, chatId, mid } of options.resume?.attachmentMatches ?? []) {
+    const source = judgments.find(item => item.subscriptionIds.includes(id) && item.rec.chatId === chatId && item.rec.mid === mid)
+    if (source) attachmentSources.push({ id, record: source.rec })
+  }
+  const matchesAccount = (delivery: NonNullable<Subscription['attachmentDelivery']>) =>
+    !delivery.revoked && delivery.ownerUin === provider.ownerUin && delivery.botUin === provider.selfUin
+  const subscriptionDelivery = (subscription: Subscription | null) => {
+    const delivery = subscription?.attachmentDelivery
+    return subscription && delivery && matchesAccount(delivery) &&
+      (subscription.status === 'active' || (subscription.once && subscription.lastTriggeredAt !== null))
+      ? delivery : undefined
+  }
+  const taskAttachmentDelivery = (jobId: string, chatId?: string): Scheduler['attachmentDelivery'] => {
+    if (!options.alive()) return undefined
+    if (wake.kind === 'scheduler') {
+      const scheduler = store.scheduler(wake.schedulerId)
+      const delivery = scheduler?.attachmentDelivery
+      if (!scheduler || scheduler.jobId !== jobId || wake.jobId !== jobId || !delivery || !matchesAccount(delivery) ||
+          store.jobEnded(jobId) || (chatId && delivery.chatId !== chatId) || scheduler.lastRunAt === null ||
+          (scheduler.status === 'ended' && scheduler.trigger.type !== 'once')) return undefined
+      if (delivery.subscriptionSource) {
+        const { id, message } = delivery.subscriptionSource
+        const subscription = store.subscription(id)
+        if (subscription?.jobId !== jobId || subscriptionDelivery(subscription)?.chatId !== delivery.chatId ||
+            options.canRead?.(message.chatId) === false || !currentImageMessage(provider, { ...message, recalled: false })) {
+          return undefined
+        }
+      }
+      return delivery
+    }
+    for (const { id, record } of attachmentSources) {
+      const subscription = store.subscription(id)
+      const delivery = subscriptionDelivery(subscription)
+      if (subscription?.jobId === jobId && delivery && (!chatId || chatId === delivery.chatId) &&
+          !record.recalled && options.canRead?.(record.chatId) !== false && currentImageMessage(provider, record)) {
+        const { chatId, mid, at, uid } = record
+        return { ...delivery, subscriptionSource: { id, message: { chatId, mid, at, uid } } }
+      }
+    }
+    return undefined
+  }
+  const attachmentCheckpoint = (): AttachmentCheckpoint => ({
+    ...(attachmentDeliveries.size ? { attachmentDeliveries: [...attachmentDeliveries] } : {}),
+    ...(attachmentSources.length ? {
+      attachmentMatches: attachmentSources.map(({ id, record }) => ({ id, chatId: record.chatId, mid: record.mid })),
+    } : {}),
+  })
   const cancelledPlans = new Set<string>()
   let askingPlan = false
   let parameterRetryUsed = options.resume?.parameterRetryUsed ?? false
   const parameterErrors = new Set<string>()
+  const contacts = provider.resolveContacts ? await provider.resolveContacts() : undefined
+  if (!options.alive()) return false
   /** 对话历史：首条是现场快照，之后是 assistant 工具调用与 tool 结果。 */
   const messages: AgentMessage[] = [
     {
@@ -139,12 +211,14 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
           type: 'text',
           text: buildUserPrompt({
             provider,
+            contacts,
             store,
             wake,
             now: now(),
             dsh: Boolean(options.dshTool),
             canRead: options.canRead,
             canWrite: options.canWrite,
+            scheduledDshResult: options.scheduledDshResult,
           }),
         },
       ],
@@ -342,7 +416,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         const pendingPlan = pendingPlanConfirmation(store, affectedJob || null)
         const draftJob = call.name === 'job' && (call.args.state === undefined || call.args.state === 'needs_info')
         const ownerMessage =
-          call.name === 'sendMessage' && isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
+          call.name === 'sendMessage' && !(call.args.attachments as unknown[] | undefined)?.length &&
+          isCurrentOwnerWake() && sendsToOwner(call.name, call.args, provider)
         const planAsk = call.name === 'ask' && call.args.confirmPlan === true
         const query = call.name.startsWith('query') || call.name === readMessageImagesTool.name
         const status = call.name === dshTool.name && ['list', 'status', 'files'].includes(String(call.args.action))
@@ -429,6 +504,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
                   deferredCallIds: reply.toolCalls.slice(index + 1).map((call) => call.id),
                 },
                 parameterRetryUsed,
+                attachmentCheckpoint(),
               )
               suspended = true
             },
@@ -507,7 +583,41 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
             offlineSubscription,
             dshOwner: Boolean(options.dshTool),
             alive: options.alive,
+            canRead: options.canRead,
+            canWrite: options.canWrite,
+            signal: options.signal,
+            files,
+            archivedJob: options.archivedJob,
+            currentFileBusy: options.currentFileBusy,
+            filePlanBlocked: id => Boolean(pendingPlanConfirmation(store, id) || cancelledPlans.has(id)),
+            sentTexts,
+            attachmentDeliveries,
+            canTriggerAttachmentSubscription: (id, mid) => Boolean(matchingAttachmentSource(id, mid)),
+            taskAttachmentDelivery,
+            canDeliverAttachment: (target, { source }) => {
+              if ('jobId' in source) {
+                const result = options.scheduledDshResult
+                if (result && (result.ok !== true || !source.artifactId ||
+                    !Array.isArray(result.artifactIds) || !result.artifactIds.includes(source.artifactId))) return false
+                return Boolean(taskAttachmentDelivery(source.jobId, target.chatId))
+              }
+              return attachmentSources.some(({ id, record }) =>
+                subscriptionDelivery(store.subscription(id))?.chatId === target.chatId &&
+                !record.recalled && options.canRead?.(record.chatId) !== false &&
+                source.chatId === record.chatId && source.messageId === record.mid,
+              )
+            },
             isOwnerWake: isCurrentOwnerWake,
+            queueDshSubscription: options.queueDshSubscription && ((subscription, args) => {
+              const sources = judgments.filter(item => item.subscriptionIds.includes(subscription.id) &&
+                (args.messageId === undefined || args.messageId === item.rec.mid))
+              if (sources.length !== 1) return { ok: false, error: '请指定本次命中的唯一来源消息 ID' }
+              const { rec } = sources[0]!
+              const observations = typeof args.observations === 'string' && rec.segs?.some(seg => seg === 'image' || seg === 'file')
+                ? args.observations.trim().slice(0, 8000) : undefined
+              const fileName = typeof args.fileName === 'string' ? args.fileName.trim() : undefined
+              return options.queueDshSubscription!(subscription, rec, { observations, fileName })
+            }),
             canResolvePlan: (subscription) =>
               isCurrentOwnerWake() &&
               wake.kind === 'master' &&
@@ -540,7 +650,11 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
         returns = outcome.returns
         owner = outcome.jobId
         if (owner && returns.planDecision === 'cancel') cancelledPlans.add(owner)
-        if (judging && triggerId && returns.ok === true) matchedSubscriptionIds.add(triggerId)
+        if (triggerId && returns.ok === true) {
+          if (judging) matchedSubscriptionIds.add(triggerId)
+          const record = matchingAttachmentSource(triggerId, call.args.messageId)
+          if (record && store.subscription(triggerId)?.attachmentDelivery) attachmentSources.push({ id: triggerId, record })
+        }
       } catch (error) {
         if (error instanceof ToolParameterError) {
           const key = `${call.name}:${error.field}`
@@ -584,8 +698,8 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
               .filter(Boolean)
               .join(' ')
           : failed
-            ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(call.args)}`
-            : summarize(call.args, returns)
+            ? `${failureDetail || '工具执行失败'} | 参数 ${summarize(toolLogMaxChars, call.args)}`
+            : summarize(toolLogMaxChars, call.args, returns)
       log('tool', `${call.name}${failed ? ' 失败' : ''}：${description}`)
       // 记下「本次唤醒已给主人私聊发过消息」，最后一轮就不再重复同一段话
       if (returns.ok !== false && (returns.sentByDsh === true || sendsToOwner(call.name, call.args, provider)))
@@ -612,6 +726,7 @@ export async function runWake(options: LoopOptions, wake: WakeCause): Promise<bo
       jobId,
       matchedSubscriptionIds: [...matchedSubscriptionIds],
       parameterRetryUsed,
+      ...attachmentCheckpoint(),
     })
   }
 
@@ -722,6 +837,7 @@ function sendsToOwner(name: string, args: Record<string, unknown>, provider: Cha
  */
 function sentTextKey(name: string, args: Record<string, unknown>): string | null {
   if (name !== 'ask' && name !== 'sendMessage') return null
+  if (name === 'sendMessage' && Array.isArray(args.attachments) && args.attachments.length) return null
   const target = args.target as { chatId?: unknown } | undefined
   const text = typeof args.text === 'string' ? args.text.trim() : ''
   if (!text || typeof target?.chatId !== 'string') return null
@@ -763,9 +879,10 @@ function messageOf(error: unknown): string {
  * 把一次工具调用压成一行日志。
  * @param args 调用参数。
  * @param returns 返回结果。
- * @returns 一行说明（截断到 200 字）。
+ * @param maxChars 最大摘要长度，0 表示不截断。
+ * @returns 一行脱敏后的说明。
  */
-function summarize(args: Record<string, unknown>, returns?: Record<string, unknown>): string {
+function summarize(maxChars: number, args: Record<string, unknown>, returns?: Record<string, unknown>): string {
   const text = redact(returns ? `${JSON.stringify(args)} → ${JSON.stringify(returns)}` : JSON.stringify(args))
-  return text.length > 200 ? `${text.slice(0, 200)}…` : text
+  return maxChars > 0 && text.length > maxChars ? `${text.slice(0, maxChars)}…` : text
 }

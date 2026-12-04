@@ -28,6 +28,8 @@ export interface OwnerFile {
   name: string
 }
 
+export type OutgoingFile = OwnerFile | { data: Uint8Array; name: string }
+
 /** DSH 任务的 QQ 文件来源：群文件或私聊文件，由 chatId 前缀区分。 */
 export interface GroupFileSource {
   chatId: string
@@ -62,6 +64,9 @@ export interface ChatProvider {
   readonly ownerUin: string
   /** 发一条文字消息；返回投递结果与消息 id。 */
   sendMessage(target: SendTarget, text: string): Promise<{ ok: boolean; mid: string | null }>
+  /** 将文字和原图作为同一条 QQ 消息投递。 */
+  sendImages?(target: SendTarget, text: string, images: MessageImage[], current: () => boolean): Promise<{ mid: string | null }>
+  sendFile?(target: SendTarget, file: OutgoingFile, current: () => boolean): Promise<void>
   /** 从宿主文件系统上传附件到当前主人私聊。 */
   sendOwnerFile?(ownerUin: string, file: OwnerFile, current: () => boolean): Promise<void>
   /** 通知主人私聊正在输入；异步检查后仅在回复仍在处理时发送。 */
@@ -70,14 +75,16 @@ export interface ChatProvider {
   onMessage(handler: (rec: FeedRecord) => void): () => void
   /** 列出具有读权限或写权限的会话。 */
   listContacts(): Contact[]
-  /** 按名称或 ID 查找会话，仅有写权限的会话只按 ID 匹配。 */
+  /** 为当前有读权限或写权限的会话补全显示名。 */
+  resolveContacts?(): Promise<Contact[]>
+  /** 按名称或 ID 查找会话。 */
   searchContacts?(keyword: string): Promise<Contact[]>
   /** 展开某个群的成员；会话不存在或不是群时返回 null。 */
   listMembers(chatId: string): Contact[] | null | Promise<Contact[] | null>
   /** 读取同一会话内符合筛选条件的消息（按时间升序返回最后 limit 条）。 */
   readMessages(chatId: string, limit?: number, filters?: { fromAt?: number; toAt?: number; mids?: ReadonlySet<string> }): FeedRecord[]
   /** 按消息段顺序取图，失败的段保留空位。 */
-  readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery' | 'subscription'): Promise<(MessageImage | null)[]>
+  readImages?(record: FeedRecord, limit: number, maxBytes: number, source?: 'ownerQuery' | 'subscription', offset?: number): Promise<(MessageImage | null)[]>
   /** 重新核对会话和来源消息后，从网关下载群文件。 */
   readGroupFile?(record: FeedRecord, name: string, signal: AbortSignal): Promise<Uint8Array>
   /** 重新核对会话和来源消息后，从网关下载私聊文件。 */

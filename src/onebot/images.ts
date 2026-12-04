@@ -1,4 +1,5 @@
 import type { MessageImage } from '../qq-agent-loop/ports.js'
+import { imageMediaType } from '../qq-agent-loop/image-media.js'
 import { cqSegments } from './image-segments.js'
 
 const QQ_IMAGE_HOSTS = new Set(['multimedia.nt.qq.com.cn', 'gchat.qpic.cn', 'c2cpicdw.qpic.cn'])
@@ -15,16 +16,6 @@ export function messageImages(raw: unknown): ImageFields[] {
     const segment = item as { type?: unknown; data?: ImageFields } | null
     return segment?.type === 'image' ? [segment.data ?? {}] : []
   })
-}
-
-/** 从文件头识别 DSH 支持的图片，完整解码交给宿主附件服务。 */
-function mediaType(data: Buffer): MessageImage['mediaType'] | undefined {
-  if (data.subarray(0, 8).equals(Buffer.from([137, 80, 78, 71, 13, 10, 26, 10]))) return 'image/png'
-  if (data[0] === 0xff && data[1] === 0xd8 && data[2] === 0xff) return 'image/jpeg'
-  const prefix = data.toString('ascii', 0, 6)
-  if (prefix === 'GIF87a' || prefix === 'GIF89a') return 'image/gif'
-  if (data.toString('ascii', 0, 4) === 'RIFF' && data.toString('ascii', 8, 12) === 'WEBP') return 'image/webp'
-  return undefined
 }
 
 /** 只从 QQ 图片服务器下载，边读边执行大小上限。 */
@@ -57,7 +48,7 @@ async function download(source: unknown, maxBytes: number, signal: AbortSignal):
     reader.releaseLock()
   }
   const data = Buffer.concat(chunks, size)
-  const type = mediaType(data)
+  const type = imageMediaType(data)
   return type ? { data, mediaType: type } : null
 }
 

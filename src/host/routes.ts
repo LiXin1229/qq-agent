@@ -16,7 +16,9 @@ type Handler = (req: HttpRequest, res: HttpResponse) => unknown | Promise<unknow
 
 /** 注册路由需要的依赖。 */
 export interface RegisterRoutesOptions {
-  messageWindows?: () => Record<string, { recommendedSeconds: number; seconds: number }>
+  messageWindows?: () => Record<string, { recommendedSeconds: number; seconds: number; override?: number }>
+  /** 改某个会话的消息窗口：'auto' 表示跟随推荐值。 */
+  setMessageWindow?: (chatId: string, value: number | 'auto') => { ok: boolean; message?: string }
   /** 宿主提供的面板 HTTP 服务。 */
   webServer: WebServerService
   /** 宿主生命周期注册器（ctx.effect），用来在插件卸载时摘掉路由。 */
@@ -221,7 +223,18 @@ export function registerRoutes(options: RegisterRoutesOptions): void {
     }
   }
 
-  route('/message-windows', () => ({ ok: true, conversations: options.messageWindows?.() ?? {} }))
+  route('/message-windows', async (req) => {
+    if (req.method === 'GET' || req.method === undefined) return { ok: true, conversations: options.messageWindows?.() ?? {} }
+    if (req.method !== 'POST') return { ok: false, message: '请使用 POST 修改消息窗口' }
+    const body = await readBody(req)
+    const src = body && typeof body === 'object' ? (body as Record<string, unknown>) : {}
+    const chatId = typeof src.chatId === 'string' ? src.chatId : ''
+    const value = src.seconds === 'auto' ? 'auto' : typeof src.seconds === 'number' ? src.seconds : undefined
+    if (chatId === '') return { ok: false, message: '缺少会话 id' }
+    if (value === undefined) return { ok: false, message: 'seconds 必须是 auto 或秒数' }
+    if (!options.setMessageWindow) return { ok: false, message: '消息窗口配置不可用' }
+    return options.setMessageWindow(chatId, value)
+  })
   route('/status', () => control.status())
 
   // 真实 QQ agent 的现场（任务 / 订阅 / 定时 / 活动日志）；还没接入时给一句说明。

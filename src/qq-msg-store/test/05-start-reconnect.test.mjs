@@ -181,6 +181,7 @@ test('S-02 串行 worker：全局一条链一个拉完再下一个，相邻请�
   )
   assert.equal(stores.feed.read('group:B').length, 6, 'B 正常入库')
   assert.equal(stores.feed.read('group:A').length, 0, 'A 一条没入库')
+  assert.deepEqual(lines.info, ['启动回补 group:A：新增 0 条消息', '启动回补 group:B：新增 6 条消息'])
   assert.equal(stores.cursors.get('group:A'), null, '失败不写游标（下次还能从这里重试）')
   assert.equal(sleeps.length >= 1, true, '相邻请求之间有限速等待')
   assert.equal(
@@ -200,7 +201,8 @@ test('S-02 串行 worker：全局一条链一个拉完再下一个，相邻请�
 test('S-03 命中与上限：命中游标即停不多发一页；启动 200 / 重连 50 条上限；翻到头未命中记缺口', async () => {
   // 命中游标：在含 lastMid 的那一页停，不多发一页请求
   {
-    const { gw, runtime } = scenario({ 'group:1': 10 }, { pageSize: 5 })
+    const { log, lines } = spyLog()
+    const { gw, runtime } = scenario({ 'group:1': 10 }, { pageSize: 5, log })
     try {
       runtime.cursors.set('group:1', { lastMid: '5', lastSeq: 5, lastAt: 5000 })
       runtime.start()
@@ -209,6 +211,12 @@ test('S-03 命中与上限：命中游标即停不多发一页；启动 200 / �
       assert.equal(runtime.feed.read('group:1').length, 10)
       assert.deepEqual(runtime.gaps.list('group:1'), [], '命中游标不算缺口')
       assert.equal(runtime.cursors.get('group:1').lastMid, '10', '游标前移到最新')
+      runtime.start()
+      await runtime.idle()
+      assert.deepEqual(lines.info.filter((line) => line.startsWith('启动回补 group:')), [
+        '启动回补 group:1：新增 10 条消息',
+        '启动回补 group:1：新增 0 条消息',
+      ])
     } finally {
       await runtime.close()
     }

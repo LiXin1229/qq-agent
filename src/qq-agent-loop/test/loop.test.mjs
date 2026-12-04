@@ -50,6 +50,10 @@ function say(text) {
   return { text, toolCalls: [] }
 }
 
+function reminderJob(id, at) {
+  return { id, name: '提醒', state: 'running', description: '', abstract: '', toolExecutionResults: [], createdAt: at, updatedAt: at }
+}
+
 /**
  * 建一个按脚本回放的假模型；脚本用完还继续调用就抛错。
  * @param {Array<{text: string, toolCalls: any[]}>} script 回复脚本。
@@ -518,6 +522,35 @@ test('工具参数错误反馈字段路径，允许一次预算内纠错并自�
   assert.equal(capped.remaining(), 0)
 })
 
+test('工具日志按配置截断摘要，关闭截断后保留参数末尾', async () => {
+  const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
+  const now = () => 1795677796000
+  const target = { kind: 'private', chatId: 'private:100' }
+  const wake = { kind: 'master', rec: { ...target, src: 'live', uid: '100', mid: 'owner', at: now(),
+    text: '检查日志', recalled: false, segs: ['text'] }, subscriptionIds: [] }
+  const provider = { ownerUin: '100', selfUin: '200', listContacts: () => [], readMessages: () => [],
+    async sendMessage() { return { ok: true, mid: 'sent' } },
+  }
+  const args = { text: '日志内容'.repeat(75), target }
+  const invalid = { ...args, chatId: target.chatId }
+
+  for (const toolLogMaxChars of [undefined, 250, 0]) {
+    const logs = []
+    const llm = scriptedLlm([{ text: '', toolCalls: [
+      call('sendMessage', invalid, 'invalid'), call('sendMessage', args, 'valid'),
+    ] }, say('')])
+    await runWake({ provider, store: createStore(now), now, toolLogMaxChars, llm: () => llm.client,
+      alive: () => true, log: (kind, text) => { if (kind === 'tool') logs.push(text) } }, wake)
+
+    const maxChars = toolLogMaxChars ?? 200
+    const serialized = JSON.stringify(invalid)
+    const expected = maxChars ? `${serialized.slice(0, maxChars)}…` : serialized
+    assert.equal(logs[0].split(' | 参数 ')[1], expected)
+    assert.equal(logs[1].endsWith('…'), maxChars > 0)
+    if (maxChars === 0) assert.match(logs[1], / → .*"ok":true/)
+  }
+})
+
 test('主人私聊达到轮数上限时收到任务和最近的工具失败原因', async () => {
   const [{ runWake }, { createStore }] = await Promise.all([loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store')])
   const now = () => 1700000000000
@@ -971,7 +1004,7 @@ test('createHostLlm：聚合流式文字与工具调用，finish 出错时抛错
   await assert.rejects(() => failing.chat({ system: 'sys', messages: [], tools: [] }), /网关 502/)
 })
 
-test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员查询明确提示读权限不足', async () => {
+test('真实 QQ 提示词和联系人查询显示全部授权会话的名称，群成员查询仍要求读权限', async (t) => {
   const [{ createLiveChatProvider }, { runWake }, { createStore }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
   ])
@@ -990,14 +1023,35 @@ test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员�
     canWrite: chatId => chatId === ownerChat || entries.some(entry => entry.chatId === chatId && entry.write),
   }
   const now = () => 1795677796000
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const requests = []
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const path = new URL(input).pathname
+    requests.push(path)
+    const ok = data => Response.json({ status: 'ok', data })
+    switch (path) {
+      case '/get_login_info': return ok({ user_id: 9999 })
+      case '/get_group_list': return ok([
+        { group_id: 30001, group_name: '课程群' },
+        { group_id: 30002, group_name: '讨论群' },
+        { group_id: 30003, group_name: '通知群' },
+        { group_id: 30004, group_name: '未授权群' },
+      ])
+      case '/get_friend_list': return ok([{ user_id: 8000, remark: '', nickname: '' }])
+      case '/get_stranger_info':
+        assert.equal(JSON.parse(options.body).user_id, 8001)
+        return ok({ user_id: 8001, nickname: '私聊联系人' })
+      default: assert.fail(path)
+    }
+  })
   const { provider } = createLiveChatProvider({
     runtime: { access, feed: { read(chatId) {
       assert.equal(chatId, ownerChat, '只允许从历史中读取主人的昵称')
       return [{ nick: '主人昵称' }]
     } } },
-    account: () => ({ botQQ: '9999', userQQ: '8000' }),
+    account: () => account,
     active: () => true,
-    endpoint: () => ({}),
+    endpoint: () => ({ httpUrl: 'https://gateway.test' }),
   })
   let prompt
   let results
@@ -1008,6 +1062,7 @@ test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员�
         call('queryContacts', {}, 'contacts-all'),
         call('queryContacts', { keyword: 'group:30003' }, 'contacts-id'),
         call('queryContacts', { chatId: 'group:30003' }, 'contacts-members'),
+        call('queryContacts', { keyword: '通知群' }, 'contacts-name'),
       ] }
     }
     results = messages.filter(message => message.role === 'tool').map(message => JSON.parse(message.content[0].text))
@@ -1016,17 +1071,19 @@ test('真实 QQ 提示词和联系人查询一致列出仅写会话，群成员�
   assert.equal(await runWake({ provider, store: createStore(now), now, alive: () => true, log() {}, llm: () => llm },
     { kind: 'scheduler', schedulerId: 'sch-1', jobId: null, triggerAction: '检查会话权限' }), true)
   assert.match(prompt, /private:8000 · 私聊 · 主人 · 可读 · 可发：主人昵称/)
-  assert.match(prompt, /group:30001 · 群聊 · 可读 · 不可发：/)
-  assert.match(prompt, /group:30002 · 群聊 · 可读 · 可发：/)
-  assert.match(prompt, /group:30003 · 群聊 · 不可读 · 可发：group:30003/)
-  assert.match(prompt, /private:8001 · 私聊 · 不可读 · 可发：private:8001/)
-  assert.doesNotMatch(prompt, /group:30004/)
-  assert.deepEqual(results[0].chats.map(({ chatId, canRead, canWrite }) => [chatId, canRead, canWrite]), [
-    [ownerChat, true, true], ['group:30001', true, false], ['group:30002', true, true],
-    ['group:30003', false, true], ['private:8001', false, true],
+  assert.match(prompt, /group:30001 · 群聊 · 可读 · 不可发：课程群/)
+  assert.match(prompt, /group:30002 · 群聊 · 可读 · 可发：讨论群/)
+  assert.match(prompt, /group:30003 · 群聊 · 不可读 · 可发：通知群/)
+  assert.match(prompt, /private:8001 · 私聊 · 不可读 · 可发：私聊联系人/)
+  assert.doesNotMatch(prompt, /group:30004|未授权群/)
+  assert.deepEqual(results[0].chats.map(({ chatId, name, canRead, canWrite }) => [chatId, name, canRead, canWrite]), [
+    [ownerChat, '主人昵称', true, true], ['group:30001', '课程群', true, false], ['group:30002', '讨论群', true, true],
+    ['group:30003', '通知群', false, true], ['private:8001', '私聊联系人', false, true],
   ])
   assert.deepEqual(results[1].chats, [results[0].chats.find(contact => contact.chatId === 'group:30003')])
   assert.deepEqual(results[2], { ok: false, error: '会话未开启读权限，无法查看群成员：group:30003' })
+  assert.deepEqual(results[3], results[1])
+  assert.equal(requests.filter(path => path === '/get_group_list').length, 1)
   assert.deepEqual(provider.readMessages('private:8001'), [])
 })
 
@@ -1090,7 +1147,10 @@ test('QQ 私聊的已发送回复进入下一次唤醒历史，自发消息不�
   let accepted = true
   let mid = 41
   t.mock.method(globalThis, 'fetch', async input => {
-    if (new URL(input).pathname === '/get_login_info') return Response.json({ status: 'ok', data: { user_id: 9999 } })
+    const path = new URL(input).pathname
+    if (path === '/get_login_info') return Response.json({ status: 'ok', data: { user_id: 9999 } })
+    if (path === '/get_friend_list') return Response.json({ status: 'ok', data: [] })
+    assert.equal(path, '/send_private_msg')
     return accepted ? Response.json({ status: 'ok', data: { message_id: ++mid } }) :
       Response.json({ status: 'failed', retcode: 100, message: '发送失败' })
   })
@@ -1452,6 +1512,232 @@ test('主人可读取他人私聊消息里的图片，原图进入模型请求',
   assert.deepEqual(await provider.readImages(photo, 1, 1024, 'ownerQuery'), [])
 })
 
+test('sendMessage 跨会话投递原图和归档文件，并逐项回报及去重', async (t) => {
+  const [{ runWake }, { createStore }, { createLiveChatProvider }, { toFeedRecord }, { createSchedulerRunner }, { createRouter }] = await Promise.all([
+    loadModule('qq-agent-loop/loop'), loadModule('qq-agent-loop/store'),
+    loadModule('onebot/chat-provider'), loadModule('qq-msg-store/history'),
+    loadModule('qq-agent-loop/scheduler'), loadModule('qq-agent-loop/router'),
+  ])
+  const now = () => 1795581180000
+  const ownerChat = 'private:8000'
+  const group = 'group:30001'
+  const friend = 'private:8100'
+  const account = { botQQ: '9999', userQQ: '8000' }
+  const ownerRec = toFeedRecord({ user_id: 8000, message_id: 31, time: now() / 1000, message: '请发到指定会话' }, ownerChat, null)
+  const rawImage = { message_type: 'private', user_id: 8000, message_id: 32, time: now() / 1000,
+    message: [{ type: 'image', data: {} }, { type: 'image', data: { url: 'https://multimedia.nt.qq.com.cn/original' } }] }
+  const image = toFeedRecord(rawImage, ownerChat, null)
+  const document = Buffer.from('QQ 原始文档')
+  const rawDocument = { ...rawImage, message_id: 34, message: [{ type: 'file', data: {
+    file_name: '附件.txt', file_id: 'private-file', file_hash: 'abc', file_size: document.length,
+  } }] }
+  const history = [ownerRec, image, toFeedRecord(rawDocument, ownerChat, null)]
+  const published = []
+  const outgoing = []
+  const jpeg = Buffer.from([0xff, 0xd8, 0xff, 1])
+  let writable = true
+  t.mock.method(globalThis, 'fetch', async (input, options) => {
+    const url = new URL(input)
+    if (url.hostname === 'multimedia.nt.qq.com.cn') {
+      if (url.pathname === '/document') return new Response(document)
+      assert.equal(url.pathname, '/original')
+      return new Response(jpeg)
+    }
+    const params = JSON.parse(options.body)
+    const ok = data => Response.json({ retcode: 0, data })
+    switch (url.pathname) {
+      case '/get_login_info': return ok({ user_id: 9999 })
+      case '/get_msg':
+        if (params.message_id === 32) return ok(rawImage)
+        if (params.message_id === 34) return ok(rawDocument)
+        assert.equal(params.message_id, 33)
+        return ok({ ...rawImage, message_type: 'group', message_id: 33, group_id: 30002, user_id: 9000 })
+      case '/get_private_file_url':
+        assert.deepEqual(params, { user_id: 8000, file_id: 'private-file', file_hash: 'abc' })
+        return ok({ url: 'https://multimedia.nt.qq.com.cn/document' })
+      case '/send_group_msg':
+        outgoing.push([url.pathname, params])
+        return ok({ message_id: 99 })
+      case '/upload_group_file':
+        outgoing.push([url.pathname, params])
+        if (params.name === '附件.txt') {
+          assert.deepEqual(readFileSync(new URL(params.file)), document)
+          return ok({ file_id: 'uploaded-document' })
+        }
+        return Response.json({ retcode: 100, wording: '群文件上传失败' })
+      case '/upload_private_file':
+        outgoing.push([url.pathname, params])
+        return ok({ file_id: 'qq-file' })
+      default: assert.fail(url.pathname)
+    }
+  })
+  const canWrite = id => id === ownerChat || id === friend || (id === group && writable)
+  const access = { ownerChatId: () => ownerChat, list: () => [], canRead: id => id !== friend, canWrite }
+  const { provider } = createLiveChatProvider({
+    account: () => account, endpoint: () => ({ httpUrl: 'https://gateway.test' }), active: () => true,
+    runtime: { access, feed: {
+      read(id, { mids } = {}) { return history.filter(row => id === row.chatId && (!mids || mids.has(row.mid))) },
+      append(rows) { published.push(...rows) },
+    } },
+  })
+  const store = createStore(now)
+  const job = store.createJob({ name: '报告' })
+  const artifactId = 'artifacts/1234567890abcdef/report.pdf'
+  job.dsh = { ownerUin: '8000', botUin: '9999', phase: 'done', artifacts: [artifactId],
+    currentFile: { path: 'report.pdf', status: 'ready', artifactId } }
+  const file = { id: artifactId, path: fileURLToPath(import.meta.url), name: 'report.pdf', bytes: 100 }
+  const options = { provider, store, now, alive: () => true, log() {}, canRead: access.canRead, canWrite,
+    files: { artifact: async (selectedJob, id) => selectedJob === job && id === artifactId ? file : null } }
+  const target = { kind: 'group', chatId: group }
+  const attachments = [
+    { type: 'image', source: { chatId: ownerChat, messageId: '32', index: 1 } },
+    { type: 'file', source: { jobId: job.id, artifactId } },
+  ]
+  const mixed = { target, text: '请查收', attachments }
+  const ownerWake = { kind: 'master', rec: ownerRec, subscriptionIds: [] }
+  const run = async (steps, wake = ownerWake, overrides = {}) => {
+    const results = []
+    let step = 0
+    const llm = { async chat({ messages }) {
+      if (step > 0) results.push(JSON.parse(messages.at(-1).content[0].text))
+      const next = steps[step++]
+      if (!next) return say('')
+      return { text: '', toolCalls: [call(next.name ?? 'sendMessage', next.args ?? next, `delivery-${step}`)] }
+    } }
+    assert.equal(await runWake({ ...options, ...overrides, llm: () => llm }, wake), true)
+    return results
+  }
+
+  let checkpoint
+  const [partial, repeated, delivered] = await run([
+    mixed, mixed, { target: { kind: 'private', chatId: friend }, attachments: [{ type: 'file', source: { jobId: job.id } }] },
+  ], ownerWake, { afterTools: state => { checkpoint ??= state } })
+  assert.equal(partial.ok, false)
+  assert.equal(partial.text.status, 'sent')
+  assert.deepEqual(partial.attachments.map(item => item.status), ['sent', 'unconfirmed'])
+  assert.ok(repeated.text.duplicate)
+  assert.ok(repeated.attachments.every(item => item.duplicate))
+  assert.equal(delivered.ok, true)
+  assert.deepEqual(outgoing.map(item => item[0]), ['/send_group_msg', '/upload_group_file', '/upload_private_file'])
+  assert.deepEqual(outgoing[0][1], { group_id: 30001, message: [
+    { type: 'text', data: { text: '请查收' } }, { type: 'image', data: { file: `base64://${jpeg.toString('base64')}` } },
+  ] })
+  assert.equal(outgoing[1][1].group_id, 30001)
+  assert.equal(outgoing[2][1].user_id, 8100)
+  assert.deepEqual(published[0].segs, ['text', 'image'])
+  const [resumed] = await run([mixed], ownerWake, { resume: JSON.parse(JSON.stringify(checkpoint)) })
+  assert.ok(resumed.text.duplicate)
+  assert.ok(resumed.attachments.every(item => item.duplicate))
+  assert.equal(outgoing.length, 3)
+
+  writable = false
+  const [noWrite] = await run([{ target, attachments: [attachments[0]] }])
+  assert.match(noWrite.attachments[0].error, /写权限/)
+  writable = true
+  history[1] = { ...image, recalled: true }
+  const [recalled] = await run([{ target, attachments: [attachments[0]] }])
+  assert.match(recalled.attachments[0].error, /撤回/)
+  assert.equal(outgoing.length, 3)
+
+  const groupPhoto = { ...image, chatId: 'group:30002', kind: 'group', uid: '9000', mid: '33' }
+  const scope = [{ kind: 'group', chatId: groupPhoto.chatId }]
+  const trigger = { type: 'semantic', instruction: '测试投递' }
+  const [configured] = await run([{ name: 'subscription', args: { title: '转发附件', scope, trigger,
+    triggerAction: '转发本条消息的图片', attachmentTarget: target } }])
+  assert.equal(configured.ok, true, configured.error)
+  history.push(groupPhoto)
+  const permitted = { type: 'image', source: { chatId: groupPhoto.chatId, messageId: '33', index: 1 } }
+  const attempts = [
+    { name: 'triggerSubscription', args: { id: configured.id, messageId: '33' } },
+    { target, attachments: [attachments[0]] },
+    { target: { kind: 'private', chatId: friend }, attachments: [permitted] },
+    { target, attachments: [permitted] },
+  ]
+  const [matched, anotherSource, anotherTarget, authorized] = await run(attempts, { kind: 'judge', rec: groupPhoto, subscriptionIds: [configured.id] })
+  assert.equal(matched.ok, true)
+  assert.match(anotherSource.attachments[0].error, /未授权/)
+  assert.match(anotherTarget.attachments[0].error, /未授权/)
+  assert.equal(authorized.ok, true)
+  assert.equal(outgoing.length, 4)
+  assert.deepEqual(outgoing[3][1].message.map(segment => segment.type), ['image'])
+
+  const [forwardedFile] = await run([{ target, attachments: [
+    { type: 'file', source: { chatId: ownerChat, messageId: '34', name: '附件.txt' } },
+  ] }])
+  assert.equal(forwardedFile.ok, true, JSON.stringify(forwardedFile))
+  assert.equal(outgoing.at(-1)[0], '/upload_group_file')
+  assert.throws(() => readFileSync(new URL(outgoing.at(-1)[1].file)), { code: 'ENOENT' })
+
+  const recipient = { kind: 'private', chatId: friend }
+  const [configuredDelivery] = await run([{ name: 'subscription', args: { title: '延后交付报告', scope, trigger,
+    jobId: job.id, triggerAction: '安排一次定时交付', attachmentTarget: recipient } }])
+  assert.equal(configuredDelivery.ok, true)
+  const timing = { title: '确认报告并发送', jobId: job.id, triggerAction: '把归档报告发给好友',
+    trigger: { type: 'once', at: now() + 1000 }, attachmentTarget: recipient }
+  const normalWake = { kind: 'judge', rec: groupPhoto, subscriptionIds: [configuredDelivery.id] }
+  const [deliveryMatch, rejectedDelegation, scheduled] = await run([
+    { name: 'triggerSubscription', args: { id: configuredDelivery.id, messageId: '33' } },
+    { name: 'scheduler', args: { ...timing, attachmentTarget: target } },
+    { name: 'scheduler', args: timing },
+  ], normalWake)
+  assert.equal(deliveryMatch.ok, true)
+  assert.equal(rejectedDelegation.ok, false)
+  assert.equal(scheduled.ok, true, scheduled.error)
+
+  let clock = timing.trigger.at
+  const wakes = []
+  const runner = createSchedulerRunner({ store, now: () => clock, dispatch: wake => wakes.push(wake), log() {} })
+  runner.tick()
+  assert.equal(store.scheduler(scheduled.id).status, 'ended')
+  const [scheduledWake] = wakes
+  const fileSend = { target: recipient, attachments: [attachments[1]] }
+  const [visible, ledger, wrongRecipient, result] = await run([
+    { name: 'queryJobs', args: { id: job.id } },
+    { name: 'queryJobs', args: { id: job.id, toolResultOffset: 0 } },
+    { ...fileSend, target },
+    fileSend,
+  ], scheduledWake)
+  assert.deepEqual(visible.job.dsh.artifacts, [artifactId])
+  assert.equal(ledger.ok, false)
+  assert.match(wrongRecipient.attachments[0].error, /未授权/)
+  assert.equal(result.attachments[0].status, 'sent')
+  assert.equal(outgoing.at(-1)[1].user_id, 8100)
+
+  const retry = { ...timing, trigger: { type: 'once', at: clock + 1000 } }
+  const [rescheduled] = await run([{ name: 'scheduler', args: retry }], scheduledWake, { now: () => clock })
+  assert.equal(rescheduled.ok, true, rescheduled.error)
+  clock = retry.trigger.at
+  runner.tick()
+  await run([{ name: 'subscription', args: { id: configuredDelivery.id, status: 'ended' } }])
+  const [revoked] = await run([fileSend], wakes[1])
+  assert.match(revoked.attachments[0].error, /未授权/)
+
+  const ownerTarget = { kind: 'private', chatId: ownerChat }
+  const [ownerDelivery] = await run([{ name: 'subscription', args: { title: '说天气时发最新版',
+    scope: [{ ...ownerTarget, senders: ['8000'] }], jobId: job.id,
+    trigger: { type: 'keyword', keywords: ['天气'] }, triggerAction: '把最新版发给主人', attachmentTarget: ownerTarget } }])
+  assert.equal(ownerDelivery.ok, true)
+  const ownerWakes = []
+  const router = createRouter({ provider, store, now, dispatch: wake => ownerWakes.push(wake), log() {} })
+  const message = { ...ownerRec, mid: '35', text: '天气' }
+  history.push(message)
+  router.handle(ownerRec)
+  router.handle(message)
+  assert.deepEqual(ownerWakes.map(wake => [wake.kind, wake.subscriptionIds]), [
+    ['master', []], ['master', [ownerDelivery.id]],
+  ])
+  const [wrongSource, matchedOwner, uploaded] = await run([
+    { name: 'triggerSubscription', args: { id: ownerDelivery.id, messageId: ownerRec.mid } },
+    { name: 'triggerSubscription', args: { id: ownerDelivery.id, messageId: message.mid } },
+    { target: ownerTarget, attachments: [{ type: 'file', source: { jobId: job.id } }] },
+  ], ownerWakes[1])
+  assert.equal(wrongSource.ok, false)
+  assert.equal(matchedOwner.ok, true)
+  assert.equal(store.subscription(ownerDelivery.id).triggeredCount, 1)
+  assert.equal(uploaded.attachments[0].status, 'sent')
+  assert.equal(outgoing.at(-1)[1].user_id, 8000)
+})
+
 test('实时和离线的纯图片、纯 @ 消息进入订阅，只有归属正确的图片会交给模型', async (t) => {
   const [{ createLiveChatProvider }, { createAgentLoop }, { createHostLlm }] = await Promise.all([
     loadModule('onebot/chat-provider'), loadModule('qq-agent-loop/index'), loadModule('qq-agent-loop/llm'),
@@ -1731,11 +2017,12 @@ test('重启后的逾期定时默认等待主人私聊决定，选择可跨重�
   const mock = createMockQQ(now)
   const script = scriptedLlm([say(''), say('')])
   const schedule = (id, title, trigger, nextRunAt) => ({
-    id, title, trigger, nextRunAt, jobId: null, triggerAction: title,
+    id, title, trigger, nextRunAt, jobId: `job-${id.slice(4)}`, triggerAction: title,
     status: 'active', lastRunAt: null, runCount: 0, createdAt: now() - 7200000,
   })
   writeFileSync(stateFile, JSON.stringify({
     lastOnlineAt: now() - 5400000,
+    jobs: [1, 2, 3, 4].map(id => reminderJob(`job-${id}`, now() - 7200000)),
     schedulers: [
       schedule('sch-1', '取快递', { type: 'once', at: missedAt }, missedAt),
       schedule('sch-2', '查询次日天气', { type: 'cron', expression: '0 22 * * *', timezone: 'Asia/Shanghai' }, missedAt),
@@ -1842,8 +2129,9 @@ test('离线定时支持主人自然语言确认，范围不清时追问并跨�
     },
   }
   writeFileSync(stateFile, JSON.stringify({
+    jobs: [1, 2].map(id => reminderJob(`job-${id}`, missedAt - 3600000)),
     schedulers: ['提醒取快递', '查询天气'].map((title, index) => ({
-      id: `sch-${index + 1}`, title, jobId: null, triggerAction: title,
+      id: `sch-${index + 1}`, title, jobId: `job-${index + 1}`, triggerAction: title,
       trigger: { type: 'once', at: missedAt }, status: 'active', nextRunAt: missedAt, lastRunAt: null, runCount: 0,
       createdAt: missedAt - 3600000,
     })),
@@ -1985,9 +2273,13 @@ test('keyword and semantic subscriptions share a fixed window and immediate mode
     t.mock.timers.tick(900)
     mock.send(chatId, '20001', 'hit two')
     assert.equal(calls.length, 0)
+    assert.equal(agent.snapshot().events.filter(event => event.kind === 'wake').length, 0)
     t.mock.timers.tick(100)
     await agent.idle()
     assert.equal(calls.length, 1)
+    const wakeEvents = agent.snapshot().events.filter(event => event.kind === 'wake')
+    assert.equal(wakeEvents.length, 1)
+    assert.match(wakeEvents[0].text, /group:30001 的订阅批次（4 项）/)
     assert.match(calls[0], /hit one/)
     assert.match(calls[0], /hit two/)
     writeFileSync(windowFile, JSON.stringify({ conversations: { [chatId]: 0 } }))
@@ -2047,8 +2339,8 @@ test('a correction in the same owner window reaches the missed-schedule decision
   const chatId = `private:${mock.provider.ownerUin}`
   const stateFile = join(dir, 'agent.json')
   const dueAt = Date.now() - 60_000
-  writeFileSync(stateFile, JSON.stringify({ schedulers: [{
-    id: 'sch-1', title: '发提醒', jobId: null, trigger: { type: 'once', at: dueAt }, nextRunAt: dueAt,
+  writeFileSync(stateFile, JSON.stringify({ jobs: [reminderJob('job-1', dueAt - 60_000)], schedulers: [{
+    id: 'sch-1', title: '发提醒', jobId: 'job-1', trigger: { type: 'once', at: dueAt }, nextRunAt: dueAt,
     status: 'active', triggerAction: '发提醒', runCount: 0, lastRunAt: null, createdAt: dueAt - 60_000,
   }] }))
   const decisions = []
@@ -2250,10 +2542,10 @@ test('已结束任务在 72 小时后移出热区，历史跨重启可查且任�
   const job = seed.store.createJob({ name: '旧报告', state: 'running', abstract: '已交付' })
   const subscription = seed.store.createSubscription({ jobId: job.id, title: '等复核', scope: [],
     trigger: { type: 'keyword', keywords: [] }, once: false, triggerAction: '原订阅动作' })
-  const scheduler = seed.store.createScheduler({ jobId: null, title: '独立提醒', trigger: { type: 'once', at: clock + 1000 },
-    triggerAction: '原定时动作', nextRunAt: clock + 1000 })
+  const scheduler = { id: 'sch-1', jobId: null, title: '独立提醒', trigger: { type: 'once', at: clock + 1000 },
+    triggerAction: '原定时动作', nextRunAt: null, status: 'ended', endedAt: clock, runCount: 1, lastRunAt: clock, createdAt: clock }
+  seed.store.replaceEntities({ ...seed.store.entities(), schedulers: [scheduler] })
   seed.store.updateJob(job.id, { state: 'done' })
-  seed.store.updateScheduler(scheduler.id, { status: 'ended', nextRunAt: null })
   const endedAt = clock
   clock += day
   seed.store.addToolResult(job.id, { name: 'job', params: {}, returns: { detail: '原始工具明细' }, at: clock })

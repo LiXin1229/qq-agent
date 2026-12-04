@@ -59,6 +59,7 @@ export function apply(ctx: HostContext): void {
   let dispatchLive: ((rec: FeedRecord) => void) | undefined
   let active = true
   const storeLog = logger.child('store')
+  // const historyLog = logger.child('history')
   const runtime: ReturnType<typeof createFeedRuntime> = createFeedRuntime({
     // 主人号每次现取：面板改号后权限短路与回补立即跟随（与 Policy 热生效口径一致）
     ownerUin: () => control.config().config.userQQ,
@@ -69,7 +70,10 @@ export function apply(ctx: HostContext): void {
     fetch: async (chatId, page) => {
       const endpoint = control.endpoint()
       if (chatId.startsWith('group:')) {
-        return fetchGroupHistory(endpoint, chatId.slice('group:'.length), page)
+        return fetchGroupHistory(endpoint, chatId.slice('group:'.length), {
+          ...page,
+          // trace: { source: 'store', log: historyLog },
+        })
       }
       if (chatId.startsWith('private:')) {
         const { botQQ, snowluma } = control.config().config
@@ -85,6 +89,7 @@ export function apply(ctx: HostContext): void {
               runtime.access.canRead(chatId)
           },
           log: storeLog,
+          // historyLog,
         })
       }
       throw new Error(`会话 id 不合法：${chatId}`)
@@ -97,6 +102,7 @@ export function apply(ctx: HostContext): void {
     endpoint: () => control.endpoint(),
     active: () => active,
     agentEnabled: () => control.config().config.agentEnabled,
+    // historyLog,
   })
 
   /** 真实和模拟 Agent 复用模型接入，各自管理状态和生命周期。 */
@@ -105,6 +111,7 @@ export function apply(ctx: HostContext): void {
       ...options,
       windowFile,
       ownerRoundBudget: () => control.config().config.ownerRoundBudget,
+      toolLogMaxChars: () => control.config().config.toolLogMaxChars,
       llm: () =>
         createHostLlm({
           getLlm: () => ctx.get('llm') as HostLlmService | undefined,
@@ -128,6 +135,7 @@ export function apply(ctx: HostContext): void {
       listSessionContacts: liveChat.listSessionContacts,
       messageWindows: () => liveWindows.snapshot(liveChat.provider.listContacts().filter(chat => chat.canRead).map(chat => chat.chatId),
         `private:${liveChat.provider.ownerUin}`),
+      setMessageWindow: (chatId, value) => liveWindows.setConversation(chatId, value),
       // 真实 agent 懒创建：事件接入并核对登录号后才存在
       liveAgent: () => liveAgent?.snapshot() ?? null,
     })

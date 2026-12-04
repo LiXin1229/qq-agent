@@ -60,11 +60,19 @@ export interface DshJob {
   result?: string
   /** 已归档的交付物路径，相对于本地任务目录。 */
   artifacts?: string[]
+  currentFile?: CurrentDshFile
   inputFiles?: TaskInputFile[]
   /** 自动回传只处理当前 DSH 轮次明确交付的 Word。 */
   wordDelivery?: WordDelivery
   notification?: string
   question?: { callId?: string; questions: DshQuestion[]; subscriptionId?: string }
+}
+
+/** 由工作区固定路径发布的当前版本，历史归档继续通过 artifacts 寻址。 */
+export interface CurrentDshFile {
+  path: string
+  status: 'ready' | 'updating' | 'unpublished'
+  artifactId?: string
 }
 
 export interface TaskInputFile extends GroupFileSource {
@@ -114,6 +122,12 @@ export interface Subscription {
   once: boolean
   /** 命中后交给 agent 的下一步指令。 */
   triggerAction: string
+  /** 主人在实时私聊中为本订阅指定的附件投递目标。 */
+  attachmentDelivery?: { chatId: string; ownerUin: string; botUin: string; revoked?: boolean }
+  /** 主人私聊设置的 DSH 续跑绑定。动作指令沿用 triggerAction。 */
+  dshContinue?: { ownerUin: string; botUin: string; revoked?: boolean } & (
+    { sessionId: string; location: DshLocation } | { sessionId?: undefined; location?: undefined }
+  )
   /** 订阅状态。 */
   status: 'active' | 'ended'
   /** 已触发次数。 */
@@ -143,8 +157,14 @@ export interface Scheduler {
   trigger: SchedulerTrigger
   /** 到点后交给 agent 的下一步指令。 */
   triggerAction: string
+  /** 定时只能把关联任务的附件发到授权会话。 */
+  attachmentDelivery?: NonNullable<Subscription['attachmentDelivery']> & {
+    subscriptionSource?: { id: string; message: Pick<FeedRecord, 'chatId' | 'mid' | 'at' | 'uid'> }
+  }
+  /** 主人在实时私聊中授权的工作区任务，与 QQ 交付动作分别保存。 */
+  dshTask?: { text: string; ownerUin: string; botUin: string; revoked?: boolean }
   /** 定时状态。 */
-  status: 'active' | 'ended'
+  status: 'active' | 'paused' | 'ended'
   /** 程序维护的下一次触发时间（ms）；已结束为 null。 */
   nextRunAt: number | null
   /** 离线期间到期、等待主人决定是否补执行的时间。 */
@@ -180,6 +200,7 @@ type SingleWake =
       schedulerId: string
       jobId: string | null
       triggerAction: string
+      firedAt?: number
       missedRunAt?: number
     }
 
@@ -200,7 +221,7 @@ export interface AgentEvent {
 
 /** 面板轮询拿到的一帧 agent 状态。 */
 export interface AgentSnapshot {
-  messageWindows?: Record<string, { recommendedSeconds: number; seconds: number }>
+  messageWindows?: Record<string, { recommendedSeconds: number; seconds: number; override?: number }>
   /** 队列里还有任务（含正在跑的那个）。 */
   busy: boolean
   /** 待执行任务数。 */

@@ -318,6 +318,25 @@ export function fetchSessionActivity(): Promise<{ ok: boolean; lastMessageAt?: R
   return callApi('/sessions/activity')
 }
 
+export type MessageWindows = Record<string, { recommendedSeconds: number; seconds: number; override?: number }>
+
+export function fetchMessageWindows(): Promise<{ ok: boolean; conversations?: MessageWindows }> {
+  return callApi('/message-windows')
+}
+
+/**
+ * 改某个会话的消息窗口。
+ * @param chatId 会话 id（group:123 / private:789）。
+ * @param seconds 'auto' 表示跟随推荐值，数字表示固定秒数。
+ * @returns 保存结果。
+ */
+export function setMessageWindow(chatId: string, seconds: number | 'auto'): Promise<{ ok: boolean; message?: string }> {
+  return callApi('/message-windows', {
+    method: 'POST',
+    body: JSON.stringify({ chatId, seconds }),
+  })
+}
+
 /**
  * 改某个会话的读 / 写开关；打开读权限会顺带启动历史回补。
  * @param chatId 会话 id（group:123 / private:789）。
@@ -493,6 +512,7 @@ export interface AgentSubscription {
     | { type: 'reply'; mid: string; instruction: string }
   once: boolean
   triggerAction: string
+  dshContinue?: { sessionId?: string; revoked?: boolean }
   status: 'active' | 'ended'
   triggeredCount: number
   lastTriggeredAt: number | null
@@ -506,8 +526,8 @@ export interface AgentScheduler {
   jobId: string | null
   trigger: { type: 'once'; at: number } | { type: 'cron'; expression: string; timezone: string }
   triggerAction: string
-  status: 'active' | 'ended'
-  /** 程序维护的下一次触发时间；已结束为 null。 */
+  status: 'active' | 'paused' | 'ended'
+  /** 程序维护的下一次触发时间；暂停或结束时为 null。 */
   nextRunAt: number | null
   lastRunAt: number | null
   runCount: number

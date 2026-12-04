@@ -26,6 +26,12 @@ export interface OwnerRoundBudget {
 }
 
 export const DEFAULT_OWNER_ROUND_BUDGET: OwnerRoundBudget = { softRounds: 8, hardRounds: 12, noProgressRounds: 3 }
+// 默认工具日志最大字符数，0 表示不截断。
+export const DEFAULT_TOOL_LOG_MAX_CHARS = 200
+
+function normalizeToolLogMaxChars(value: unknown, fallback = DEFAULT_TOOL_LOG_MAX_CHARS): number {
+  return typeof value === 'number' && Number.isSafeInteger(value) && value >= 0 ? value : fallback
+}
 
 function normalizeOwnerRoundBudget(raw: unknown, fallback = DEFAULT_OWNER_ROUND_BUDGET): OwnerRoundBudget {
   const src = (raw && typeof raw === 'object' ? raw : {}) as Record<string, unknown>
@@ -49,6 +55,8 @@ export interface LumaConfig {
   /** 插件装载（= 启动 DSH）时用已保存的机器人号自动接入；面板开关，默认关。 */
   autoAttach: boolean
   ownerRoundBudget: OwnerRoundBudget
+  /** Agent 工具日志的参数和结果摘要长度，0 表示不截断。 */
+  toolLogMaxChars: number
   snowluma: SnowLumaConfig
 }
 
@@ -59,6 +67,7 @@ export const DEFAULT_CONFIG: LumaConfig = {
   userQQ: '',
   autoAttach: false,
   ownerRoundBudget: DEFAULT_OWNER_ROUND_BUDGET,
+  toolLogMaxChars: DEFAULT_TOOL_LOG_MAX_CHARS,
   snowluma: { dir: '', autoStart: false, webuiPort: 5099, webuiPassword: '', passwordAuto: false },
 }
 
@@ -109,6 +118,7 @@ export function normalizeConfig(raw: unknown): LumaConfig {
     // 自动接入依赖 SnowLuma 在运行：没开自动启动时这个开关没有意义，统一收成 false
     autoAttach: autoStart ? asBoolean(src.autoAttach, DEFAULT_CONFIG.autoAttach) : false,
     ownerRoundBudget: normalizeOwnerRoundBudget(src.ownerRoundBudget),
+    toolLogMaxChars: normalizeToolLogMaxChars(src.toolLogMaxChars),
     snowluma: {
       dir: asString(snowluma.dir),
       autoStart,
@@ -147,6 +157,7 @@ export function mergeConfig(base: LumaConfig, patch: unknown): LumaConfig {
     // 自动接入依赖 SnowLuma 在运行：没开自动启动时这个开关没有意义，统一收成 false
     autoAttach: autoStart ? pickBoolean(src, 'autoAttach', base.autoAttach) : false,
     ownerRoundBudget: normalizeOwnerRoundBudget(src.ownerRoundBudget, base.ownerRoundBudget),
+    toolLogMaxChars: normalizeToolLogMaxChars(src.toolLogMaxChars, base.toolLogMaxChars),
     snowluma: {
       dir: pick(snowluma, 'dir', base.snowluma.dir),
       autoStart,
