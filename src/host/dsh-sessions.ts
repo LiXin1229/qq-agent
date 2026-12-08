@@ -31,14 +31,24 @@ interface SessionController {
   prompt(request: {
     sessionId: string; requestId: string; mode: 'followup'; content: { type: 'text'; text: string }[]
   }, signal: AbortSignal): Promise<{ accepted: boolean }>
-  inspect(sessionId: string): Promise<{ events: SessionEvent[] }>
+  inspect?(sessionId: string): Promise<{ events: SessionEvent[] }>
   resolveAgent(sessionId: string): Promise<{ agent: LiveAgent } | { error: unknown }>
+}
+
+interface SessionQuery {
+  observeSession(sessionId: string, options: { projectionMode: 'none' }): Promise<DisposableSessionObservation>
+}
+
+interface DisposableSessionObservation {
+  events: SessionEvent[]
+  [Symbol.dispose](): void
 }
 
 /** 用 DSH Desktop 宿主的 SessionController 运行普通会话。 */
 export function createDshSessions(ctx: HostContext): DshSessionPort {
   /** 动态读取服务，兼容 Desktop 启动时的挂载顺序。 */
   const controller = () => ctx.get('sessionController') as SessionController | undefined
+  const sessionQuery = () => ctx.get('sessionQuery') as SessionQuery | undefined
   const findAgent = (id: string) => (ctx.get('agents') as { get(id: string): LiveAgent | undefined } | undefined)?.get(id)
   const claimed = new Map<string, { turn: number; source: SessionSource }>()
   const watched = new Map<string, DshTurn>()
@@ -53,7 +63,8 @@ export function createDshSessions(ctx: HostContext): DshSessionPort {
   return {
     available() {
       const service = controller()
-      return Boolean(service && typeof service.create === 'function' && typeof service.inspect === 'function' && typeof service.prompt === 'function')
+      return Boolean(service && typeof service.create === 'function' && typeof service.prompt === 'function' &&
+        (typeof service.inspect === 'function' || typeof sessionQuery()?.observeSession === 'function'))
     },
     workspaces() {
       const registry = ctx.get('workspaceRegistry') as { list(): DshWorkspace[] } | undefined
@@ -79,7 +90,7 @@ export function createDshSessions(ctx: HostContext): DshSessionPort {
       watched.set(sessionId, turn)
       try {
         await findAgent(sessionId)?.whenIdle()
-        const { events } = await requireController().inspect(sessionId)
+        const events = await readEvents(sessionId)
         const remembered = claimed.get(sessionId)
         const number = readTurn(events, turn) ?? (remembered && matches(remembered.source, turn) ? remembered.turn : undefined)
         return turnResult(events, number)
@@ -179,6 +190,20 @@ export function createDshSessions(ctx: HostContext): DshSessionPort {
       }, { global: true })
       return () => { offClaimed(); offEvent(); claimed.clear(); watched.clear() }
     },
+  }
+
+  /** 新版从 sessionQuery 读取会话记录，也支持尚未恢复的会话。 */
+  async function readEvents(sessionId: string): Promise<SessionEvent[]> {
+    const service = requireController()
+    if (typeof service.inspect === 'function') return (await service.inspect(sessionId)).events
+    const query = sessionQuery()
+    if (typeof query?.observeSession !== 'function') throw new Error('DSH 宿主会话记录服务不可用')
+    const observation = await query.observeSession(sessionId, { projectionMode: 'none' })
+    try {
+      return observation.events
+    } finally {
+      observation[Symbol.dispose]()
+    }
   }
 
   /** 交互只接管由 QQ 提交的正在运行的轮次。 */

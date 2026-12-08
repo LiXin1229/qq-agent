@@ -1121,7 +1121,8 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   const req = { requestId: 'qq-luma-test' }
   const presetChanges = []
   const services = { agents: { get: () => agent }, sessionController: {
-    inspect: async () => ({ events }), prompt: async () => ({ accepted: true }),
+    create: async () => ({ sessionId: agent.id }), inspect: async () => ({ events }),
+    prompt: async () => ({ accepted: true }),
   }, permissionPresets: {
     resolve: name => ({ sandbox: name, approval: 'never' }),
     set: (session, name) => presetChanges.push({ session, name }),
@@ -1131,6 +1132,7 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
     return () => listeners.delete(name)
   } })
   let approvals = 0
+  assert.equal(port.available(), true)
   const offEvent = port.onApproval(() => { approvals += 1 })
   const offQuestion = port.onQuestion(async () => [{ id: 'x', selected: [] }])
   agent.status = 'idle'
@@ -1177,6 +1179,49 @@ test('DSH 宿主适配器只读取当前委派轮次，别的桌面轮次不被�
   offApprovalRequest()
   offEvent()
   assert.equal(listeners.size, 0)
+})
+
+test('新版 DSH 宿主创建会话并通过 sessionQuery 回读指定轮次', async () => {
+  const sessionId = 'new-session'
+  const requestId = 'qq-luma-new'
+  const signal = new AbortController().signal
+  let disposed = false
+  const services = { sessionController: {
+    async create(location) {
+      assert.deepEqual(location, { workspaceId: 'workspace-1' })
+      return { sessionId }
+    },
+    async prompt(request, abortSignal) {
+      assert.equal(abortSignal, signal)
+      assert.deepEqual(request, { sessionId, requestId, mode: 'followup', content: [{ type: 'text', text: '测试' }] })
+      return { accepted: true }
+    },
+  } }
+  const port = createDshSessions({ get: key => services[key] })
+  assert.equal(port.available(), false)
+  services.sessionQuery = {
+    async observeSession(id, options) {
+      assert.equal(id, sessionId)
+      assert.deepEqual(options, { projectionMode: 'none' })
+      return {
+        get events() {
+          assert.equal(disposed, false)
+          return [
+            { type: 'turn/start', data: { turn: 1 } },
+            { type: 'user/message', data: { source: { rpcId: requestId } } },
+            { type: 'assistant/message', data: { turn: 1, message: { content: [{ type: 'text', text: '测试完成' }] } } },
+            { type: 'turn/end', data: { turn: 1, reason: { kind: 'completed' } } },
+          ]
+        },
+        [Symbol.dispose]() { disposed = true },
+      }
+    },
+  }
+  assert.equal(port.available(), true)
+  assert.equal(await port.create({ workspaceId: 'workspace-1' }), sessionId)
+  await port.submit(sessionId, requestId, '测试', signal)
+  assert.deepEqual(await port.result(sessionId, { requestId }), { state: 'done', text: '测试完成' })
+  assert.equal(disposed, true)
 })
 
 test('暂停保留 DSH 正在等待的原问题，恢复后用同一任务回答', async t => {
