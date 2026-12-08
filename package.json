@@ -1,6 +1,6 @@
 {
   "name": "snowluma-qq-agent",
-  "version": "1.1.0",
+  "version": "1.1.1",
   "description": "QQ 助手：接进 QQ 的 DeepSeek Harness 插件",
   "license": "MIT",
   "private": true,
